@@ -644,6 +644,7 @@ async fn timeline_interleaves_items_and_restores_page_boundary_session_state() {
                 realtime_session_id: "voice-1".to_string(),
                 observed_at_ms: None,
                 content: RealtimeItemContent::RealtimeSessionClosed {
+                    final_frame_sequence: None,
                     outcome: RealtimeSessionOutcome::Ended,
                 },
             },
@@ -667,6 +668,28 @@ INSERT INTO thread_realtime_items (
         .await
         .expect("insert realtime item");
     }
+
+    // Older databases can still hold projections using the original receipt spelling.
+    let legacy_receipt = r#"{
+        "type": "session_end_input_saved",
+        "id": "legacy-receipt",
+        "realtime_session_id": "voice-1",
+        "source_event_ids": [],
+        "input_item_id": "saved-input",
+        "input": "Saved voice input"
+    }"#;
+    sqlx::query(
+        r#"
+INSERT INTO thread_realtime_items (
+    thread_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json
+) VALUES (?, 'legacy-receipt', 29, 29000, 'session_end_input_saved', ?)
+        "#,
+    )
+    .bind(thread_id.to_string())
+    .bind(legacy_receipt)
+    .execute(db)
+    .await
+    .expect("insert legacy model input receipt");
 
     let latest = store
         .list_timeline(ListTimelineParams {
@@ -920,6 +943,7 @@ async fn timeline_page_state_excludes_realtime_events_after_fork_cutoff() {
                 realtime_session_id: "voice".to_string(),
                 observed_at_ms: None,
                 content: RealtimeItemContent::RealtimeSessionClosed {
+                    final_frame_sequence: None,
                     outcome: RealtimeSessionOutcome::Ended,
                 },
             },

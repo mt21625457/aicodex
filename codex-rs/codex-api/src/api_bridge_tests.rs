@@ -800,23 +800,76 @@ fn map_api_error_keeps_other_400_errors_generic() {
 
 #[test]
 fn map_api_error_distinguishes_http_quota_errors_from_rate_limits() {
-    for error in [
-        serde_json::json!({"type": "insufficient_quota"}),
-        serde_json::json!({"code": "insufficient_quota"}),
-        serde_json::json!({"code": "credit_balance_exhausted"}),
-        serde_json::json!({"code": "organization_spend_limit_exceeded"}),
-        serde_json::json!({"code": "project_spend_limit_exceeded"}),
-        serde_json::json!({"code": "organization_usage_limit_exceeded"}),
-        serde_json::json!({"type": "rate_limit_error", "code": "rate_limit_exceeded"}),
-        serde_json::json!({"type": "rate_limit_error", "code": "slow_down"}),
+    use CodexErrorInfo::ApiKeySpendLimitExceeded;
+    use CodexErrorInfo::OrganizationSpendLimitExceeded;
+    use CodexErrorInfo::ProjectSpendLimitExceeded;
+    use CodexErrorInfo::UsageLimitExceeded;
+
+    let rate_limit = CodexErrorInfo::ResponseTooManyFailedAttempts {
+        http_status_code: Some(429),
+    };
+    for (error, expected) in [
+        (
+            serde_json::json!({"type": "insufficient_quota"}),
+            UsageLimitExceeded,
+        ),
+        (
+            serde_json::json!({"code": "insufficient_quota"}),
+            UsageLimitExceeded,
+        ),
+        (
+            serde_json::json!({"code": "credit_balance_exhausted"}),
+            UsageLimitExceeded,
+        ),
+        (
+            serde_json::json!({"type": "usage_not_included"}),
+            UsageLimitExceeded,
+        ),
+        (
+            serde_json::json!({"type": "insufficient_quota", "code": "api_key_spend_limit_exceeded"}),
+            ApiKeySpendLimitExceeded,
+        ),
+        (
+            serde_json::json!({"type": "insufficient_quota", "code": "organization_spend_limit_exceeded"}),
+            OrganizationSpendLimitExceeded,
+        ),
+        (
+            serde_json::json!({"type": "insufficient_quota", "code": "project_spend_limit_exceeded"}),
+            ProjectSpendLimitExceeded,
+        ),
+        (
+            serde_json::json!({"code": "organization_spend_limit_exceeded"}),
+            OrganizationSpendLimitExceeded,
+        ),
+        (
+            serde_json::json!({"code": "project_spend_limit_exceeded"}),
+            ProjectSpendLimitExceeded,
+        ),
+        (
+            serde_json::json!({"code": "organization_usage_limit_exceeded"}),
+            UsageLimitExceeded,
+        ),
+        (
+            serde_json::json!({"type": "usage_limit_reached", "code": "flex_unavailable"}),
+            CodexErrorInfo::FlexUnavailable,
+        ),
+        (
+            serde_json::json!({
+                "type": "usage_limit_reached",
+                "code": "insufficient_quota",
+                "resets_at": "invalid-timestamp",
+            }),
+            rate_limit.clone(),
+        ),
+        (
+            serde_json::json!({"type": "rate_limit_error", "code": "rate_limit_exceeded"}),
+            rate_limit.clone(),
+        ),
+        (
+            serde_json::json!({"type": "rate_limit_error", "code": "slow_down"}),
+            rate_limit,
+        ),
     ] {
-        let expected = if error["type"] == "rate_limit_error" {
-            CodexErrorInfo::ResponseTooManyFailedAttempts {
-                http_status_code: Some(429),
-            }
-        } else {
-            CodexErrorInfo::UsageLimitExceeded
-        };
         let err = map_api_error(ApiError::Transport(TransportError::Http {
             retry_after: None,
             status: http::StatusCode::TOO_MANY_REQUESTS,
@@ -831,37 +884,46 @@ fn map_api_error_distinguishes_http_quota_errors_from_rate_limits() {
 
 #[test]
 fn map_api_error_keeps_usage_limit_window_when_quota_code_is_also_present() {
-    let err = map_api_error(ApiError::Transport(TransportError::Http {
-        retry_after: None,
-        status: http::StatusCode::TOO_MANY_REQUESTS,
-        url: None,
-        headers: None,
-        body: Some(
-            serde_json::json!({
-                "error": {
-                    "type": "usage_limit_reached",
-                    "code": "insufficient_quota",
-                    "plan_type": "pro",
-                    "resets_at": 1_700_000_000
-                }
-            })
-            .to_string(),
-        ),
-    }));
+    for code in [
+        "insufficient_quota",
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+    ] {
+        let err = map_api_error(ApiError::Transport(TransportError::Http {
+            retry_after: None,
+            status: http::StatusCode::TOO_MANY_REQUESTS,
+            url: None,
+            headers: None,
+            body: Some(
+                serde_json::json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "code": code,
+                        "plan_type": "pro",
+                        "resets_at": 1_700_000_000,
+                        "limit_window_minutes": 300
+                    }
+                })
+                .to_string(),
+            ),
+        }));
 
-    let CodexErrorDetails::UsageLimitReached(usage_limit) = err.details() else {
-        panic!("expected usage-limit window, got {err:?}");
-    };
-    assert_eq!(
-        usage_limit.plan_type,
-        Some(codex_protocol::auth::PlanType::Known(
-            codex_protocol::auth::KnownPlan::Pro
-        ))
-    );
-    assert_eq!(
-        usage_limit.resets_at.map(|time| time.timestamp()),
-        Some(1_700_000_000)
-    );
+        let CodexErrorDetails::UsageLimitReached(usage_limit) = err.details() else {
+            panic!("expected usage-limit window for {code}, got {err:?}");
+        };
+        assert_eq!(
+            usage_limit.plan_type,
+            Some(codex_protocol::auth::PlanType::Known(
+                codex_protocol::auth::KnownPlan::Pro
+            ))
+        );
+        assert_eq!(
+            usage_limit.resets_at.map(|time| time.timestamp()),
+            Some(1_700_000_000)
+        );
+        assert_eq!(usage_limit.limit_window_minutes, Some(300));
+    }
 }
 
 #[test]
@@ -1003,6 +1065,7 @@ fn map_api_error_copies_rate_limit_reached_type_to_usage_limit_snapshot() {
         let body = serde_json::json!({
             "error": {
                 "type": "usage_limit_reached",
+                "code": active_limit.map(|_| "project_spend_limit_exceeded"),
                 "plan_type": "pro",
             }
         })
@@ -1234,7 +1297,7 @@ fn map_api_error_does_not_treat_unrelated_400_as_context_window() {
 // 网关可能用 402/403 返回额度错误；分类依据结构化代码，不匹配中文文案。
 #[test]
 fn quota_codes_on_payment_and_forbidden_responses_stop_usage() {
-    for status in [402, 403, 429] {
+    for status in [402, 403] {
         for error in [
             serde_json::json!({"type": "insufficient_quota"}),
             serde_json::json!({"code": "insufficient_quota"}),

@@ -14,11 +14,51 @@ pub struct RealtimeItem {
     #[ts(type = "number | null", optional)]
     pub observed_at_ms: Option<i64>,
     #[serde(flatten)]
+    #[serde(deserialize_with = "deserialize_persisted_item_content")]
     pub content: RealtimeItemContent,
 }
 
+fn deserialize_persisted_item_content<'de, D>(
+    deserializer: D,
+) -> Result<RealtimeItemContent, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum LegacyItemContent {
+        SessionEndInputSaved {
+            source_event_ids: Vec<String>,
+            input_item_id: String,
+            input: String,
+        },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PersistedItemContent {
+        Current(RealtimeItemContent),
+        Legacy(LegacyItemContent),
+    }
+
+    // Keep the 0.171.0 receipt readable without adding its discriminator to the current schema.
+    Ok(match PersistedItemContent::deserialize(deserializer)? {
+        PersistedItemContent::Current(content) => content,
+        PersistedItemContent::Legacy(LegacyItemContent::SessionEndInputSaved {
+            source_event_ids,
+            input_item_id,
+            input,
+        }) => RealtimeItemContent::SessionInputSaved {
+            reason: SessionInputReason::SessionEnd,
+            source_event_ids,
+            input_item_id,
+            input,
+        },
+    })
+}
+
 /// A frame holds one or more payloads, at most one per channel. They share one ID,
-/// observation time, and seal. V1 requires its only channel, `voice_transcript`.
+/// observation time, and seal. Currently, `voice_transcript` is required.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
 pub struct RealtimeFrameChannels {
     pub voice_transcript: RealtimeVoiceTranscript,
@@ -51,6 +91,10 @@ pub enum RealtimeItemContent {
     },
     RealtimeSessionClosed {
         outcome: RealtimeSessionOutcome,
+        /// Hosted frame-table sequence of the session's last frame (zero for a silent call).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number | null", optional)]
+        final_frame_sequence: Option<u64>,
     },
     /// Durable acceptance of the exact bounded input used by an agent turn.
     /// The enclosing item ID is the acceptance identity; source IDs never use
@@ -63,12 +107,21 @@ pub enum RealtimeItemContent {
         input_item_id: String,
         input: String,
     },
-    /// End-of-call input recorded in model history without starting or steering a turn.
-    SessionEndInputSaved {
+    /// Transcript input saved in model history without starting or steering an agent turn.
+    SessionInputSaved {
+        reason: SessionInputReason,
         source_event_ids: Vec<String>,
         input_item_id: String,
         input: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename_all = "snake_case")]
+pub enum SessionInputReason {
+    Chunk,
+    SessionEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
