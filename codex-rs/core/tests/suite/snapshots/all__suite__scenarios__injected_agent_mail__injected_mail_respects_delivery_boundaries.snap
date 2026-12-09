@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios_injected_agent_mail.rs
-assertion_line: 228
+assertion_line: 236
 expression: "context_snapshot::format_context_snapshot(\"Injected agent messages enter idle history, interrupt active sampling, and remain for the next task once the final answer closes delivery.\",\n&entries, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Injected agent messages enter idle history, interrupt active sampling, and remain for the next task once the final answer closes delivery.
@@ -14,19 +14,21 @@ Scenario: Injected agent messages enter idle history, interrupt active sampling,
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_MODE>
+03:message/user:
     <ENVIRONMENT_CONTEXT>
-03:agent_message
-04:message/user:
+04:agent_message
+05:message/user:
     Plan the next action.
 -- request 2 (request) --
-05:reasoning:summary=Preparing the plan:encrypted=true
-06:agent_message
+06:reasoning:summary=Preparing the plan:encrypted=true
+07:agent_message
 -- request 3 (request) --
-07:message/assistant:
+08:message/assistant:
     The worker update is included.
-08:reasoning:summary=Finishing:encrypted=true
-09:agent_message
+09:reasoning:summary=Finishing:encrypted=true
 10:agent_message
-11:message/user:
+11:agent_message
+12:message/user:
     Continue with the remaining worker updates.

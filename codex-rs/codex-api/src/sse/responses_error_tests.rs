@@ -31,6 +31,8 @@ async fn invalid_tool_schema_is_terminal_even_when_sse_has_started() {
         json!({"type": "response.error", "error": null, "code": "invalid_request_error", "message": message}),
         json!({"error": error}),
         json!({"type": "response.failed", "response": {"error": error}}),
+        json!({"type": "error", "error": {"type": "invalid_request_error", "code": "provider_extension", "message": message}}),
+        json!({"type": "response.failed", "response": {"error": {"type": "invalid_request_error", "code": "provider_extension", "message": message, "plan_type": 42}}}),
     ] {
         let completed = json!({"type": "response.completed", "response": {"id": "later"}});
         let bytes = stream::iter([Ok(Bytes::from(format!(

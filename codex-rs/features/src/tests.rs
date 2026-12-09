@@ -275,13 +275,25 @@ fn guardian_v3_feature_config_resolves_base_and_profile_toggles() {
 }
 
 #[test]
+fn guardian_v3_shadow_does_not_enable_live_review() {
+    let features: FeaturesToml =
+        toml::from_str("[guardianv3]\nshadow_enabled = true").expect("Guardian V3 shadow settings");
+    assert_eq!(
+        features.entries(),
+        BTreeMap::from([("guardianv3.shadow_enabled".to_owned(), true)])
+    );
+}
+
+#[test]
 fn guardian_v3_prompt_settings_do_not_implicitly_enable_the_feature() {
     let features: FeaturesToml = toml::from_str(
         r#"
 [guardianv3]
 message_board_in_memory = true
+shadow_board_limit_mib = 32
 [guardianv3.housekeeper]
 routing_instructions = "Group related deployment evidence."
+batch_limit = { mode = "tokens", limit = 50000 }
 batch_timeout_ms = 15000
 [guardianv3.reviewer]
 retrieval_instructions = "Search before assessing deployments."
@@ -293,10 +305,15 @@ retrieval_instructions = "Search before assessing deployments."
     assert_eq!(
         features.guardianv3,
         Some(FeatureToml::Config(crate::GuardianV3ConfigToml {
+            shadow_board_limit_mib: std::num::NonZeroU32::new(32),
+            shadow_enabled: None,
             enabled: None,
             message_board_in_memory: Some(true),
             housekeeper: Some(crate::GuardianV3HousekeeperConfigToml {
                 routing_instructions: Some("Group related deployment evidence.".to_owned()),
+                batch_limit: Some(crate::GuardianV3HousekeeperBatchLimit::Tokens(
+                    std::num::NonZeroU32::new(50_000).unwrap(),
+                )),
                 batch_timeout_ms: std::num::NonZeroU32::new(15_000),
             }),
             reviewer: Some(crate::GuardianV3ReviewerConfigToml {
@@ -308,7 +325,14 @@ retrieval_instructions = "Search before assessing deployments."
 }
 
 #[test]
-fn guardian_v3_rejects_a_zero_batch_timeout() {
+fn guardian_v3_rejects_zero_limits() {
+    assert!(
+        toml::from_str::<FeaturesToml>(
+            "[guardianv3.housekeeper]\nbatch_limit = { mode = 'tokens', limit = 0 }"
+        )
+        .is_err()
+    );
+    assert!(toml::from_str::<FeaturesToml>("[guardianv3]\nshadow_board_limit_mib = 0").is_err());
     assert!(
         toml::from_str::<FeaturesToml>("[guardianv3.housekeeper]\nbatch_timeout_ms = 0").is_err()
     );
@@ -820,10 +844,12 @@ fn from_sources_ignores_removed_apply_patch_freeform_feature_key() {
 }
 
 #[test]
-fn from_sources_accepts_and_ignores_removed_personality_feature_values() {
+fn from_sources_accepts_and_ignores_removed_boolean_feature_values() {
     for enabled in [false, true] {
-        let features_toml: FeaturesToml = toml::from_str(&format!("personality = {enabled}"))
-            .expect("legacy personality feature should deserialize");
+        let features_toml: FeaturesToml = toml::from_str(&format!(
+            "personality = {enabled}\nskill_search = {enabled}"
+        ))
+        .expect("legacy feature values should deserialize");
         let source = FeatureConfigSource {
             features: Some(&features_toml),
             ..Default::default()
@@ -919,6 +945,7 @@ multi_agent_mode_hint_text = "Custom mode guidance."
 tool_namespace = "agents"
 hide_spawn_agent_metadata = true
 expose_spawn_agent_model_overrides = true
+expose_spawn_agent_service_tier = true
 wait_agent_enabled = false
 disable_native_tools = true
 disable_direct_message = true
@@ -950,6 +977,7 @@ non_code_mode_only = true
             tool_namespace: Some("agents".to_string()),
             hide_spawn_agent_metadata: Some(true),
             expose_spawn_agent_model_overrides: Some(true),
+            expose_spawn_agent_service_tier: Some(true),
             wait_agent_enabled: Some(false),
             interrupt_at_item_boundary: None,
             disable_native_tools: Some(true),
@@ -1106,6 +1134,38 @@ fn async_compaction_materializes_absent_and_boolean_configs() {
             assert_eq!(config.async_compaction, Some(FeatureToml::Enabled(enabled)));
             assert_eq!(config.entries().get("async_compaction"), Some(&enabled));
         }
+    }
+}
+
+#[test]
+fn async_message_materialization_preserves_subagent_and_delivery_settings() {
+    let mut config: FeaturesToml =
+        toml::from_str("[send_message_to_user_async]\nsubagents = true\ndirect_only = false\n")
+            .expect("parse async message config");
+    let mut features = Features::with_defaults();
+    for enabled in [true, false] {
+        config
+            .entries
+            .insert("send_message_to_user_async".to_string(), !enabled);
+        features.set_enabled(Feature::SendMessageToUserAsync, enabled);
+        config.materialize_resolved_enabled(&features);
+        let serialized = toml::to_string(&config).expect("serialize resolved config");
+        let restored: FeaturesToml =
+            toml::from_str(&serialized).expect("round trip resolved config");
+        assert_eq!(
+            restored.send_message_to_user_async,
+            Some(FeatureToml::Config(
+                crate::SendMessageToUserAsyncConfigToml {
+                    root_agent: Some(enabled),
+                    subagents: Some(true),
+                    direct_only: Some(false),
+                }
+            ))
+        );
+        assert_eq!(
+            restored.entries().get("send_message_to_user_async"),
+            Some(&enabled)
+        );
     }
 }
 

@@ -45,21 +45,25 @@ pub fn persisted_rollout_item_with_mode(
         }
         RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. } => Some(Cow::Borrowed(item)),
-        RolloutItem::EventMsg(ev) => {
-            persisted_event_msg(ev, history_mode, event_mode).map(|event| match event {
-                Cow::Borrowed(_)
-                    if event_mode == EventPersistenceMode::Extended
-                        && matches!(ev, EventMsg::ExecCommandEnd(_)) =>
-                {
-                    Cow::Owned(sanitize_rollout_item_for_persistence(
-                        item.clone(),
-                        event_mode,
-                    ))
-                }
-                Cow::Borrowed(_) => Cow::Borrowed(item),
-                Cow::Owned(event) => Cow::Owned(RolloutItem::EventMsg(event)),
-            })
-        }
+        RolloutItem::EventMsg {
+            event: ev,
+            metadata,
+        } => persisted_event_msg(ev, history_mode, event_mode).map(|event| match event {
+            Cow::Borrowed(_)
+                if event_mode == EventPersistenceMode::Extended
+                    && matches!(ev, EventMsg::ExecCommandEnd(_)) =>
+            {
+                Cow::Owned(sanitize_rollout_item_for_persistence(
+                    item.clone(),
+                    event_mode,
+                ))
+            }
+            Cow::Borrowed(_) => Cow::Borrowed(item),
+            Cow::Owned(event) => Cow::Owned(RolloutItem::EventMsg {
+                event,
+                metadata: metadata.clone(),
+            }),
+        }),
         RolloutItem::RealtimeItem(_) => {
             matches!(history_mode, ThreadHistoryMode::Paginated).then_some(Cow::Borrowed(item))
         }
@@ -121,12 +125,18 @@ pub(crate) fn sanitize_rollout_item_for_persistence(
     }
 
     match item {
-        RolloutItem::EventMsg(EventMsg::ExecCommandEnd(mut event)) => {
+        RolloutItem::EventMsg {
+            event: EventMsg::ExecCommandEnd(mut event),
+            metadata,
+        } => {
             event.aggregated_output = truncate_middle_chars(
                 &event.aggregated_output,
                 PERSISTED_EXEC_AGGREGATED_OUTPUT_MAX_BYTES,
             );
-            RolloutItem::EventMsg(EventMsg::ExecCommandEnd(event))
+            RolloutItem::EventMsg {
+                event: EventMsg::ExecCommandEnd(event),
+                metadata,
+            }
         }
         _ => item,
     }
@@ -187,6 +197,9 @@ fn persisted_event_msg(
     event_mode: EventPersistenceMode,
 ) -> Option<Cow<'_, EventMsg>> {
     match ev {
+        EventMsg::RawResponseCompleted(event) => {
+            event.guardian.is_some().then_some(Cow::Borrowed(ev))
+        }
         EventMsg::ItemCompleted(event) => persisted_item_completed_event(ev, event, history_mode),
         EventMsg::TokenCount(_)
         | EventMsg::ThreadGoalUpdated(_)
@@ -249,7 +262,6 @@ fn persisted_event_msg(
         | EventMsg::AgentReasoningSectionBreak(_)
         | EventMsg::PrivateSessionEvent(_)
         | EventMsg::RawResponseItem(_)
-        | EventMsg::RawResponseCompleted(_)
         | EventMsg::SessionConfigured(_)
         | EventMsg::EnvironmentConnected(_)
         | EventMsg::EnvironmentDisconnected(_)

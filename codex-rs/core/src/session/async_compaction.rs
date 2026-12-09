@@ -44,9 +44,10 @@ pub(super) fn provider_auth_owner(turn_context: &TurnContext) -> Option<AuthOwne
     codex_model_provider::request_auth_owner(turn_context.provider.as_ref())
 }
 
-pub(super) fn enabled(turn_context: &TurnContext) -> bool {
+pub(super) fn enabled(sess: &Session, turn_context: &TurnContext) -> bool {
     let features = &turn_context.config.features;
     features.enabled(Feature::AsyncCompaction)
+        && sess.allows_auto_compaction()
         && !(features.enabled(Feature::AsyncCompactionRootOnly)
             && turn_context.session_source.is_non_root_agent())
         && !features.enabled(Feature::TokenBudget)
@@ -70,12 +71,7 @@ pub(super) async fn maybe_start(
     if matches!(phase, CompactionPhase::PreTurn) && turn_state.is_none() {
         return;
     }
-    if sess
-        .services
-        .thread_extension_data
-        .get::<crate::compact::AutoCompactionDisabled>()
-        .is_some()
-        || !enabled(turn_context)
+    if !enabled(sess, turn_context)
         || sess.work_budget().is_exhausted()
         || token_status.token_limit_reached
         || (matches!(phase, CompactionPhase::PostTurn)
@@ -168,7 +164,7 @@ pub(super) async fn take_ready(
     sess: &Session,
     turn_context: &TurnContext,
 ) -> Option<Box<BackgroundCompactionCandidate>> {
-    if !enabled(turn_context) {
+    if !enabled(sess, turn_context) {
         return None;
     }
     let mut state = sess.state.lock().await;
@@ -200,7 +196,7 @@ pub(crate) async fn wait_for_pending(
     step_context: &StepContext,
 ) -> Option<Box<BackgroundCompactionCandidate>> {
     let turn_context = &step_context.turn;
-    if !enabled(turn_context) {
+    if !enabled(sess, turn_context) {
         return None;
     }
     let result = {

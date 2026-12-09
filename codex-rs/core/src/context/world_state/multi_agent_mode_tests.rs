@@ -103,8 +103,8 @@ fn unchanged_mode_is_reemitted_after_usage_hint_migration() {
 #[test]
 fn catalog_role_updates_remain_separate_from_active_mode() {
     let catalog_role = |base: &str| MultiAgentRoleInstructions::Composed {
+        version: codex_protocol::protocol::MultiAgentVersion::V2,
         base: base.to_string(),
-        marked: true,
         omit_update_plan_instructions: false,
         max_concurrency: 2,
         wait_agent_enabled: false,
@@ -176,7 +176,7 @@ fn custom_mode_is_bounded_before_snapshot_and_rendering() {
 fn bounded_role_keeps_markers_and_tool_namespace() {
     let role = MultiAgentRoleInstructions::Composed {
         base: "catalog role instructions ".repeat(2_000),
-        marked: true,
+        version: codex_protocol::protocol::MultiAgentVersion::V2,
         omit_update_plan_instructions: false,
         max_concurrency: 4,
         wait_agent_enabled: true,

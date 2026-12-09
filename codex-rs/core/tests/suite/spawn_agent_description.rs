@@ -58,7 +58,7 @@ fn spawn_agent_exposes_agent_type(body: &Value, namespace: &str) -> bool {
 
 fn resolved_root_usage_hint(config: &Config, request: &ResponsesRequest) -> String {
     if let Some(configured) = config.multi_agent_v2.root_agent_usage_hint_text.as_deref() {
-        return configured.to_string();
+        return format!("<multi_agent_role>{configured}</multi_agent_role>");
     }
 
     request
@@ -104,6 +104,7 @@ fn test_model_info(
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers,
@@ -121,7 +122,6 @@ fn test_model_info(
         availability_nux: None,
         apply_patch_tool_type: None,
         web_search_tool_type: Default::default(),
-        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: Some(272_000),
@@ -377,7 +377,7 @@ pub(super) async fn model_catalog_refresh_requests(
     let body = request.body_json();
     let namespace = match multi_agent_version {
         MultiAgentVersion::V1 => MULTI_AGENT_V1_NAMESPACE,
-        MultiAgentVersion::V2 => MULTI_AGENT_V2_NAMESPACE,
+        MultiAgentVersion::V2 | MultiAgentVersion::V3 => MULTI_AGENT_V2_NAMESPACE,
         MultiAgentVersion::Disabled => unreachable!("this scenario requires spawning"),
     };
     let description = spawn_agent_description(&body, namespace)
@@ -666,11 +666,12 @@ async fn multi_agent_v2_cold_resume_refreshes_legacy_usage_hints_once(
     initial.submit_turn("before upgrading").await?;
 
     let initial_request = initial_response.single_request();
+    let tagged_legacy_hint = resolved_root_usage_hint(&initial.config, &initial_request);
     assert!(
         initial_request
             .message_input_text_groups("developer")
             .iter()
-            .any(|group| { group.len() == 1 && group[0] == legacy_root_agent_usage_hint_text }),
+            .any(|group| group.len() == 1 && group[0] == tagged_legacy_hint),
         "legacy usage hint should be its own developer message"
     );
     assert!(
@@ -692,6 +693,7 @@ async fn multi_agent_v2_cold_resume_refreshes_legacy_usage_hints_once(
     let mut removed_recorded_usage_hint = false;
     let mut removed_usage_hint_presence = false;
     let legacy_rollout = std::fs::read_to_string(&rollout_path)?
+        .replace(&tagged_legacy_hint, legacy_root_agent_usage_hint_text)
         .lines()
         .map(codex_rollout::parse_rollout_line)
         .collect::<std::result::Result<Vec<_>, _>>()?

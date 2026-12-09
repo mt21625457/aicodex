@@ -1,6 +1,7 @@
 use crate::rate_limits::RateLimitError;
 use codex_client::TransportError;
 use codex_http_client::RetryAfter;
+use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::error::ResponseIncompleteError;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::MisalignmentErrorDetails;
@@ -172,6 +173,7 @@ pub enum ApiError {
     ModelNotFound {
         message: String,
         status: Option<StatusCode>,
+        subreason: Option<CodexErrorSubreason>,
     },
     #[error("invalid prompt: {message}")]
     InvalidPrompt { message: String },
@@ -214,27 +216,7 @@ pub(crate) fn parse_terminal_provider_error(
     let code = error
         .get("code")
         .and_then(Value::as_str)
-        .filter(|code| !code.is_empty());
-    // 网关已建立 SSE 后也可能拒绝请求，code=null、type=invalid_request_error
-    // 是明确的参数错误，不是断网。仅在没有更具体错误码时使用 type，保留专用分类。
-    // HTTP 非 2xx 继续由原边界保留完整错误体；这里只补齐流内错误的终态分类。
-    if status.is_none()
-        && (matches!(code, Some("invalid_request_error" | "invalid_request"))
-            || (code.is_none() && error["type"] == "invalid_request_error"))
-    {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or("Invalid request.")
-            .to_owned();
-        // 保留既有媒体错误专用分类；通用参数错误不能覆盖图片修复等上层行为。
-        return Some(match ProviderMediaErrorKind::classify(None, &message) {
-            Some(kind) => ApiError::ProviderMedia { kind, message },
-            None => ApiError::InvalidRequest { message },
-        });
-    }
-    let code = code?;
+        .filter(|code| !code.is_empty())?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -339,6 +321,12 @@ pub(crate) fn parse_terminal_provider_error(
         ) => Some(ApiError::ModelNotFound {
             message: message.unwrap_or(code).to_owned(),
             status,
+            subreason: match (status, error.get("subreason").and_then(Value::as_str)) {
+                (Some(StatusCode::BAD_REQUEST), Some("model_not_in_accessible_catalog")) => {
+                    Some(CodexErrorSubreason::ModelNotInAccessibleCatalog)
+                }
+                _ => None,
+            },
         }),
         _ => None,
     }

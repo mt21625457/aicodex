@@ -129,15 +129,10 @@ pub(super) fn stored_thread_from_rollout_item(
     let updated_at = parse_rfc3339(item.updated_at.as_deref()).unwrap_or(created_at);
     let recency_at = parse_rfc3339(item.recency_at.as_deref()).unwrap_or(updated_at);
     let archived_at = archived.then_some(updated_at);
-    let git_info = git_info_from_parts(
-        item.git_sha.clone(),
-        item.git_branch.clone(),
-        item.git_origin_url.clone(),
-    );
+    let git_info = git_info_from_parts(item.git_sha, item.git_branch, item.git_origin_url);
     let source = item.source.unwrap_or(SessionSource::Unknown);
     let preview = item
         .preview
-        .clone()
         .or_else(|| item.first_user_message.clone())
         .unwrap_or_default();
     let rollout_path = codex_rollout::plain_rollout_path(item.path.as_path());
@@ -198,7 +193,11 @@ pub(super) async fn hydrate_stored_thread_runtime_metadata_from_rollout(thread: 
         if let RolloutItem::TurnContext(turn_ctx) = item {
             thread.model = Some(turn_ctx.model);
             thread.reasoning_effort = turn_ctx.effort;
-        } else if let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = item {
+        } else if let RolloutItem::EventMsg {
+            event: EventMsg::ThreadSettingsApplied(event),
+            ..
+        } = item
+        {
             thread.model = Some(event.thread_settings.model);
             thread.model_provider = event.thread_settings.model_provider_id;
             thread.reasoning_effort = event.thread_settings.reasoning_effort;

@@ -12,10 +12,14 @@ pub(crate) struct VersionInfo {
     // ISO-8601 timestamp (RFC3339)
     pub(crate) last_checked_at: DateTime<Utc>,
     #[serde(default)]
+    pub(crate) release_metadata_revision: u8,
+    #[serde(default)]
     pub(crate) dismissed_version: Option<String>,
 }
 
 const VERSION_FILENAME: &str = "version.json";
+// Unversioned entries may contain release metadata from upstream Codex.
+pub(crate) const RELEASE_METADATA_REVISION: u8 = 1;
 
 pub(crate) fn version_filepath(config: &Config) -> PathBuf {
     config.codex_home.join(VERSION_FILENAME).into_path_buf()
@@ -24,6 +28,13 @@ pub(crate) fn version_filepath(config: &Config) -> PathBuf {
 pub(crate) fn read_version_info(version_file: &Path) -> anyhow::Result<VersionInfo> {
     let contents = std::fs::read_to_string(version_file)?;
     Ok(serde_json::from_str(&contents)?)
+}
+
+#[cfg(any(not(debug_assertions), test))]
+pub(crate) fn read_current_version_info(version_file: &Path) -> Option<VersionInfo> {
+    read_version_info(version_file)
+        .ok()
+        .filter(|info| info.release_metadata_revision == RELEASE_METADATA_REVISION)
 }
 
 /// Persist a dismissal for the current latest version so we don't show
@@ -35,6 +46,7 @@ pub(crate) async fn dismiss_version(config: &Config, version: &str) -> anyhow::R
         Err(_) => VersionInfo {
             latest_version: version.to_string(),
             last_checked_at: DateTime::<Utc>::UNIX_EPOCH,
+            release_metadata_revision: RELEASE_METADATA_REVISION,
             dismissed_version: None,
         },
     };

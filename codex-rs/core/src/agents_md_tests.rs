@@ -404,6 +404,7 @@ fn resolved_local_environments<const N: usize>(
                             ),
                             shell_environment_policy: Default::default(),
                             exec_policy: None,
+                            plugins: Default::default(),
                             mcp_policy: None,
                             network_policy: None,
                             selected_capability_roots: Vec::new(),
@@ -1342,7 +1343,7 @@ async fn project_doc_byte_limit_is_shared_across_environments() {
 }
 
 #[tokio::test]
-async fn full_primary_environment_budget_skips_later_files_and_environments() {
+async fn exhausted_instruction_budget_skips_later_files_and_environments() {
     const LIMIT: usize = 8;
     let primary = tempfile::tempdir().expect("primary tempdir");
     let secondary = tempfile::tempdir().expect("secondary tempdir");

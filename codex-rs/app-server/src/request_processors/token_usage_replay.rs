@@ -98,10 +98,13 @@ async fn send_thread_token_usage_update(
 pub(super) fn latest_token_usage_info_from_rollout_items(
     rollout_items: &[RolloutItem],
 ) -> Option<TokenUsageInfo> {
-    rollout_items.iter().rev().find_map(|item| match item {
-        RolloutItem::EventMsg(EventMsg::TokenCount(event)) => event.info.clone(),
-        _ => None,
-    })
+    rollout_items
+        .iter()
+        .rev()
+        .find_map(|item| match item.event_msg() {
+            Some(EventMsg::TokenCount(event)) => event.info.clone(),
+            _ => None,
+        })
 }
 
 pub(super) fn restored_token_usage_turn_id(
@@ -112,59 +115,59 @@ pub(super) fn restored_token_usage_turn_id(
         .unwrap_or_else(|| latest_token_usage_turn_id(turns))
 }
 
-/// Identifies the turn that was active when the latest `TokenCount` record appeared.
-///
-/// The id is preferred when it still appears in the rebuilt thread. The position is a
-/// fallback for histories whose implicit turn ids are regenerated during reconstruction.
+#[cfg(test)]
 struct TokenUsageTurnOwner {
     id: String,
     position: Option<usize>,
     has_explicit_id: bool,
 }
 
+/// Identifies the turn that was active when the latest usable `TokenCount` appeared.
+///
+/// The position is a fallback for histories whose implicit turn IDs are regenerated.
 pub(super) fn latest_token_usage_turn_id_from_rollout_items(
     rollout_items: &[RolloutItem],
     turns: &[Turn],
 ) -> Option<String> {
     let mut builder = ThreadHistoryBuilder::new();
-    let mut token_usage_turn_owner = None;
     let mut explicit_turn_id = None;
 
     // 最后一个有效 usage 之后的事件不会再改变已捕获的归属；返回值仍使用调用方
     // 提供的完整 turns 进行显式 id / position 回退，因此无需重放尾部的大正文。
     let last_usage_index = rollout_items.iter().rposition(|item| {
         matches!(
-            item, RolloutItem::EventMsg(EventMsg::TokenCount(event)) if event.info.is_some()
+            item.event_msg(), Some(EventMsg::TokenCount(event)) if event.info.is_some()
         )
     })?;
-    for item in &rollout_items[..=last_usage_index] {
-        if let RolloutItem::EventMsg(EventMsg::TurnStarted(event)) = item {
+    for item in &rollout_items[..last_usage_index] {
+        if let Some(EventMsg::TurnStarted(event)) = item.event_msg() {
             explicit_turn_id = Some(event.turn_id.as_str());
-        }
-        if matches!(
-            item,
-            RolloutItem::EventMsg(EventMsg::TokenCount(event)) if event.info.is_some()
-        ) {
-            // 归属判断只读取 id 和位置；借用访问器保留完整快照的最后完成 turn 回退，
-            // 避免每条 TokenCount 都复制此前累计的正文。事件重放顺序保持不变。
-            token_usage_turn_owner = builder.active_turn_id().map(|turn_id| TokenUsageTurnOwner {
-                has_explicit_id: explicit_turn_id == Some(turn_id),
-                id: turn_id.to_owned(),
-                position: builder.active_turn_position(),
-            });
         }
         builder.handle_rollout_item(item);
     }
 
-    let owner = token_usage_turn_owner?;
-    if owner.has_explicit_id || turns.iter().any(|turn| turn.id == owner.id) {
-        Some(owner.id)
-    } else {
-        owner
-            .position
-            .and_then(|position| turns.get(position))
-            .map(|turn| turn.id.clone())
+    // Borrow metadata, including the last completed turn, without cloning transcript items.
+    let active_turn_id = builder.active_turn_id()?;
+    if explicit_turn_id == Some(active_turn_id)
+        || turns.iter().any(|turn| turn.id == active_turn_id)
+    {
+        return Some(active_turn_id.to_owned());
     }
+    if turns.is_empty() {
+        // Checkpoints can cut off TurnStarted. Only trust context from the same turn.
+        let start = builder.active_turn_start_index()?;
+        let [RolloutItem::Compacted(_), rest @ ..] = &rollout_items[start..last_usage_index] else {
+            return None;
+        };
+        return rest.iter().rev().find_map(|item| match item {
+            RolloutItem::TurnContext(context) => Some(context.turn_id.clone()),
+            _ => None,
+        })?;
+    }
+    builder
+        .active_turn_position()
+        .and_then(|position| turns.get(position))
+        .map(|turn| turn.id.clone())
 }
 
 /// 在 Thread 移入响应之前解析通知归属；Some("") 也是明确给定的 id，不能触发回退。
@@ -319,10 +322,10 @@ mod tests {
         let mut owner = None;
         let mut explicit_turn_id = None;
         for item in items {
-            if let RolloutItem::EventMsg(EventMsg::TurnStarted(event)) = item {
+            if let Some(EventMsg::TurnStarted(event)) = item.event_msg() {
                 explicit_turn_id = Some(event.turn_id.as_str());
             }
-            if matches!(item, RolloutItem::EventMsg(EventMsg::TokenCount(event)) if event.info.is_some())
+            if matches!(item.event_msg(), Some(EventMsg::TokenCount(event)) if event.info.is_some())
             {
                 owner = builder
                     .active_turn_snapshot()

@@ -15,12 +15,15 @@ use codex_features::Feature;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::StreamErrorEvent;
+use http::StatusCode;
 use tokio::time::Instant;
 use tracing::warn;
 
 // 恢复预算从首次可重试失败开始，跨传输切换保留；不限制正常工具执行时间。
 const MAX_RECOVERY_WAIT: Duration = Duration::from_secs(15 * 60);
-
+const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -175,10 +178,7 @@ pub(crate) async fn handle_response_stream_error(
 
     let requires_http_fallback = err.requires_http_fallback();
     let switched = (requires_http_fallback || retry_state.retries >= max_retries)
-        && client_session.try_switch_fallback_transport(
-            &turn_context.session_telemetry,
-            turn_context.model_info(),
-        );
+        && client_session.try_switch_fallback_transport(&turn_context.session_telemetry, &err);
     if switched || requires_http_fallback {
         return retry_after_transport_switch(
             retry_state,
@@ -213,13 +213,25 @@ pub(crate) async fn handle_response_stream_error(
         let recovery =
             retry_state.recovery_status(retry_count, Some(max_retries), retry_at, deadline, reason);
         // 首次断流也必须可见；使用错误生命周期事件，不添加额外横幅或重发轮次。
-        sess.notify_stream_error(
-            turn_context,
-            format!("Reconnecting... {retry_count}/{max_retries}"),
-            &err,
-            Some(recovery),
-        )
-        .await;
+        let message = format!("Reconnecting... {retry_count}/{max_retries}");
+        if should_report_first_websocket_retry(request, &err, delay)
+            && matches!(err.details(), CodexErrorDetails::ServerOverloaded)
+        {
+            // Preserve the typed overload during a server-directed wait.
+            sess.send_event(
+                turn_context,
+                EventMsg::StreamError(StreamErrorEvent {
+                    message,
+                    codex_error_info: Some(err.to_codex_protocol_error()),
+                    additional_details: Some(err.to_string()),
+                    recovery: Some(recovery),
+                }),
+            )
+            .await;
+        } else {
+            sess.notify_stream_error(turn_context, message, &err, Some(recovery))
+                .await;
+        }
         // Use one clock sample so local backoff telemetry retains the selected delay.
         let now = Instant::now();
         let delay = retry_at.saturating_duration_since(now);
@@ -360,6 +372,21 @@ async fn record_content_filter_guidance(sess: &Session, step_context: &StepConte
         &[ContextualUserFragment::into(guidance)],
     )
     .await;
+}
+
+fn should_report_first_websocket_retry(
+    request: ResponsesStreamRequest,
+    err: &CodexErr,
+    delay: Duration,
+) -> bool {
+    matches!(request, ResponsesStreamRequest::Sampling)
+        && err.retry_after().is_some()
+        && delay >= LONG_RETRY_WAIT
+        && match err.details() {
+            CodexErrorDetails::ServerOverloaded => true,
+            CodexErrorDetails::RetryLimit(limit) => limit.status == StatusCode::TOO_MANY_REQUESTS,
+            _ => false,
+        }
 }
 
 fn log_retry(

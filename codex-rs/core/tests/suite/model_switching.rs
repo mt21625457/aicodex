@@ -136,6 +136,7 @@ fn test_model_info(
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -153,7 +154,6 @@ fn test_model_info(
         availability_nux: None,
         apply_patch_tool_type: None,
         web_search_tool_type: Default::default(),
-        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: Some(272_000),
@@ -414,7 +414,7 @@ async fn model_change_respects_personality_opt_out_updates(
                 .expect("test model should have instruction metadata")
                 .instructions_template = Some(
                 "Catalog instructions.\n# Personality\nCatalog style.\n# Rules\nKeep the rules."
-                    .to_string(),
+                    .into(),
             );
         })
         .with_model("gpt-5.5")
@@ -1292,6 +1292,7 @@ async fn model_switch_to_smaller_model_updates_token_context_window() -> Result<
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1309,7 +1310,6 @@ async fn model_switch_to_smaller_model_updates_token_context_window() -> Result<
         availability_nux: None,
         apply_patch_tool_type: None,
         web_search_tool_type: Default::default(),
-        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: Some(large_context_window),

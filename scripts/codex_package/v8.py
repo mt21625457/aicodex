@@ -64,6 +64,8 @@ def fetch_codex_v8_artifacts(
     release_url = (
         f"https://github.com/openai/codex/releases/download/rusty-v8-v{version}"
     )
+    # A fresh query avoids cached GitHub redirects with expired signatures.
+    query = f"cache_bust={time.time_ns()}"
     target = spec.target
     cache_dir = (cache_root or default_cache_root()) / f"rusty-v8-{version}-{target}"
 
@@ -90,14 +92,14 @@ def fetch_codex_v8_artifacts(
     except (OSError, RuntimeError, ValueError):
         pass
     if not cached_manifest_valid:
-        download_file(f"{release_url}/{checksums.name}", checksums)
+        download_file(f"{release_url}/{checksums.name}?{query}", checksums)
         verify_release_checksum_manifest(checksums, version=version)
     expected_checksums = load_checksums(checksums, {archive.name, binding.name})
     for artifact in [archive, binding]:
         ensure_valid_artifact(
             artifact,
             expected_checksums[artifact.name],
-            f"{release_url}/{artifact.name}",
+            f"{release_url}/{artifact.name}?{query}",
         )
 
     return RustyV8ArtifactPair(archive=archive, binding=binding)

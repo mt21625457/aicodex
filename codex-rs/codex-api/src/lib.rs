@@ -22,6 +22,7 @@ pub const AICODEX_USER_AGENT: &str = concat!("aicodex/", env!("CARGO_PKG_VERSION
 /// Path of the Responses endpoint, relative to a provider's base URL.
 pub const RESPONSES_PATH: &str = "/responses";
 
+pub use crate::requests::headers::X_CODEX_TURN_METADATA_HEADER;
 pub use crate::requests::headers::build_realtime_thread_headers;
 pub use crate::requests::headers::build_session_headers;
 pub use codex_client::RequestTelemetry;
@@ -64,6 +65,7 @@ pub use crate::common::WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY;
 pub use crate::common::WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY;
 pub use crate::common::create_text_param_for_request;
 pub use crate::common::response_create_client_metadata;
+pub use crate::endpoint::CurrentUserSpend;
 pub use crate::endpoint::ImageRequestError;
 pub use crate::endpoint::ImagesClient;
 pub use crate::endpoint::MOONSHOT_SEARCH_MAX_ERROR_BYTES;
@@ -99,6 +101,7 @@ pub use crate::endpoint::ResponsesWebsocketProbeError;
 pub use crate::endpoint::ResponsesWebsocketProbeFailureStage;
 pub use crate::endpoint::SearchClient;
 pub use crate::endpoint::build_moonshot_search_http_client;
+pub use crate::endpoint::get_current_user_usage;
 pub use crate::endpoint::session_update_session_json;
 pub use crate::error::ApiError;
 pub use crate::error::ProviderMediaErrorKind;

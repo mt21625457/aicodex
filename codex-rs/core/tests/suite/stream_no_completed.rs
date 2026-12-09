@@ -48,6 +48,7 @@ async fn retries_on_early_close() {
         name: "openai".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Environment variable that should exist in the test environment.
         // ModelClient will return an error if the environment variable for the
         // provider is not set.
@@ -138,6 +139,7 @@ async fn grok_retries_after_responses_stream_idle_timeout() {
         capabilities: None,
         gateway_oauth: None,
         model_catalog_url: None,
+        usage_url: None,
         project_id: None,
         location: None,
         credential_file: None,

@@ -18,10 +18,14 @@ pub struct EncodedJsonBody {
     trace_bytes: Option<Bytes>,
     prepared: bool,
     private: bool,
+    omit_from_logs: bool,
 }
 
 impl fmt::Debug for EncodedJsonBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.omit_from_logs {
+            return f.write_str("<redacted>");
+        }
         let mut body = f.debug_struct("EncodedJsonBody");
         if self.private {
             return body
@@ -43,6 +47,7 @@ impl EncodedJsonBody {
             trace_bytes: None,
             prepared: false,
             private: false,
+            omit_from_logs: false,
         })
     }
 
@@ -63,11 +68,20 @@ impl EncodedJsonBody {
             trace_bytes: Some(self.bytes.clone()),
             prepared: false,
             private: true,
+            omit_from_logs: self.omit_from_logs,
         }
     }
 
-    pub(crate) fn trace_bytes(&self) -> &[u8] {
-        self.trace_bytes.as_ref().unwrap_or(&self.bytes)
+    /// Suppress body diagnostics without changing the wire bytes or redirect policy.
+    pub fn omit_from_logs(&mut self) {
+        self.omit_from_logs = true;
+    }
+
+    pub(crate) fn trace_bytes(&self) -> Option<&[u8]> {
+        if self.omit_from_logs {
+            return None;
+        }
+        Some(self.trace_bytes.as_deref().unwrap_or(&self.bytes))
     }
 }
 
@@ -143,11 +157,6 @@ impl Request {
         self
     }
 
-    pub fn with_raw_body(mut self, body: impl Into<Bytes>) -> Self {
-        self.body = Some(RequestBody::Raw(body.into()));
-        self
-    }
-
     pub fn with_compression(mut self, compression: RequestCompression) -> Self {
         self.compression = compression;
         self
@@ -163,6 +172,8 @@ impl Request {
             self.body,
             Some(RequestBody::Json(_) | RequestBody::EncodedJson(_))
         );
+        let omit_from_logs =
+            matches!(&self.body, Some(RequestBody::EncodedJson(body)) if body.omit_from_logs);
         let private_trace = match &self.body {
             Some(RequestBody::EncodedJson(body)) if body.private => body.trace_bytes.clone(),
             _ => None,
@@ -170,7 +181,8 @@ impl Request {
         let private = private_trace.is_some();
         let trace_bytes = if private {
             private_trace
-        } else if self.compression != RequestCompression::None
+        } else if !omit_from_logs
+            && self.compression != RequestCompression::None
             && tracing::enabled!(target: "codex_http_client::transport", tracing::Level::TRACE)
         {
             match self.body.as_ref() {
@@ -191,6 +203,7 @@ impl Request {
                 trace_bytes,
                 prepared: true,
                 private,
+                omit_from_logs,
             })),
             (false, Some(body)) => Some(RequestBody::Raw(body)),
             (_, None) => None,
@@ -461,7 +474,7 @@ mod tests {
                     format!("EncodedJsonBody {{ byte_len: {len}, .. }}")
                 );
             }
-            assert_eq!(body.trace_bytes(), canonical.as_bytes());
+            assert_eq!(body.trace_bytes(), Some(canonical.as_bytes()));
             let wire_body = prepared.prepare_wire_body().expect("wire body");
             let bytes = wire_body.body.as_deref().expect("wire bytes");
             assert_eq!(bytes, body.as_bytes());

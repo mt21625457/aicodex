@@ -1,14 +1,14 @@
 ---
 source: core/tests/suite/scenarios.rs
-assertion_line: 1388
+assertion_line: 1614
 expression: snapshot
 ---
-Scenario: Astra sees two environments with different permissions. Only the second environment's workspace and permissions change for the next step; the original defaults return on the next turn.
+Scenario: Astra sees two environments with different permissions. One workspace changes for a step. Reordering the restored selection keeps its context and tool definitions.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=043570a877d86e29):
-        - namespace/functions; hash=ebc92fe078f78ade
+00:additional_tools/developer (3; hash=061032fd2e1dbba9):
+        - namespace/functions; hash=2fe558858648756e
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -40,7 +40,7 @@ Scenario: Astra sees two environments with different permissions. Only the secon
 
     A user can also tag a plugin using `[@plugin-name](plugin://{{plugin_id}})` or an app using `[$app-name]... app, prefer its relevant capabilities for that turn. [hash=8730f69f41534f8f]
 
-02:message/developer[4]:
+02:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
@@ -78,22 +78,6 @@ Scenario: Astra sees two environments with different permissions. Only the secon
         - ["cargo", "test"]
          The writable root is `<CWD 2>`.
         </environment></permissions instructions>
-    [04] <collaboration_mode># Collaboration Mode: Default
-
-        You are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.
-
-        Your active mode changes only when new developer instructions with a different `<collaboration_mode>...<...by themselves. Known mode names are Default and Plan. [hash=e75f6b12fc52d812]
-
-        ## request_user_input availability
-
-        Use the `request_user_input` tool only when it is listed in the available tools for this turn.
-
-        Use the `request_user_input` tool only for optional questions where the answer would materially improve the quality of the work.
-
-        If `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.
-
-        Never use the `request_user_input` tool for permission requests or permission-related escalations.
-        </collaboration_mode>
 03:message/developer:
     <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
@@ -117,13 +101,13 @@ Scenario: Astra sees two environments with different permissions. Only the secon
 05:message/user:
     <environment_context>
       <environments>
-        <environment id="environment-a" primary="true">
+        <environment id="environment-a">
           <cwd><CWD></cwd>
           <shell><HOST_SHELL></shell>
           <network access="restricted" />
           <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed...ntry></file_system></permission_profile></filesystem> [hash=63cf3068a193704d]
         </environment>
-        <environment id="environment-b" primary="false">
+        <environment id="environment-b">
           <cwd><CWD 2></cwd>
           <shell><HOST_SHELL></shell>
           <network access="enabled" />
@@ -160,7 +144,7 @@ Scenario: Astra sees two environments with different permissions. Only the secon
 11:message/user:
     <environment_context>
       <environments>
-        <environment id="environment-b" primary="false">
+        <environment id="environment-b">
           <cwd><CWD 2>/other-workspace</cwd>
           <shell><HOST_SHELL></shell>
           <network access="restricted" />
@@ -194,7 +178,7 @@ Scenario: Astra sees two environments with different permissions. Only the secon
 14:message/user:
     <environment_context>
       <environments>
-        <environment id="environment-b" primary="false">
+        <environment id="environment-b">
           <cwd><CWD 2></cwd>
           <shell><HOST_SHELL></shell>
           <network access="enabled" />
@@ -206,3 +190,8 @@ Scenario: Astra sees two environments with different permissions. Only the secon
     </environment_context>
 15:message/user:
     Which workspace are you using now?
+-- request 4 (turn) --
+16:message/assistant:
+    I am back in the original workspace.
+17:message/user:
+    Check the same workspaces again.

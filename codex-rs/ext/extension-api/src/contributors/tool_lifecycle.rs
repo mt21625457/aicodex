@@ -60,11 +60,25 @@ pub enum McpToolSource {
     Other,
 }
 
+/// In-memory attribution for the inputs that prompted a tool call. `Voice`
+/// identifies the media attachment attested by the embedding host, not the
+/// thread's currently active connection or a client-selected logical session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NativeRealtimeOrigin {
+    Typed,
+    Voice {
+        media_call_id: String,
+    },
+    #[default]
+    Ambiguous,
+}
+
 /// Read-only metadata and provenance captured from the MCP call that will execute.
 #[derive(Clone, Debug)]
 pub struct McpToolContext {
     tool: crate::McpToolInfo,
     source: McpToolSource,
+    native_realtime_origin: Option<(String, NativeRealtimeOrigin)>,
     /// Package ID of the plugin that registered this call's MCP server.
     pub plugin_id: Option<String>,
 }
@@ -105,8 +119,26 @@ impl McpToolContext {
         Self {
             tool,
             source,
+            native_realtime_origin: None,
             plugin_id: call.plugin_id().map(str::to_owned),
         }
+    }
+
+    /// Supplies the host's snapshot for the model step that issued the call.
+    pub fn with_native_realtime_origin(
+        mut self,
+        call_id: &str,
+        origin: NativeRealtimeOrigin,
+    ) -> Self {
+        self.native_realtime_origin = Some((call_id.to_owned(), origin));
+        self
+    }
+
+    /// Returns the invocation ID and input origin, as captured by the execution host.
+    pub fn native_realtime_origin(&self) -> Option<(&str, &NativeRealtimeOrigin)> {
+        self.native_realtime_origin
+            .as_ref()
+            .map(|(call_id, origin)| (call_id.as_str(), origin))
     }
 
     /// Returns frozen metadata for the exact model-visible MCP tool being executed.
@@ -122,9 +154,14 @@ impl McpToolContext {
 
 /// Input supplied when the host starts executing one tool call.
 pub struct ToolStartInput<'a> {
+    /// Model that issued this call or its enclosing code cell, preserved across yields and waits.
+    pub sampling_model: &'a str,
     /// Final serving assessment for the unchanged action, including its code cell's value.
     /// When present, replaces asynchronous scoring; it does not grant execution permission.
     pub serving_assessment: Option<bool>,
+    /// Existing serving review flag for this action or its enclosing code cell, in shadow mode.
+    /// Absence means no flag was reported, not that the action was scored as low risk.
+    pub guardian_probe: Option<bool>,
     /// Store scoped to the host session runtime.
     pub session_store: &'a ExtensionData,
     /// Store scoped to this thread runtime.

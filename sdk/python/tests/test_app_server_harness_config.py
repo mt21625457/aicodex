@@ -47,6 +47,16 @@ def test_harness_requires_checkout_binary_without_installed_fallback(tmp_path, m
             harness.app_server_config()
 
 
+def test_harness_can_explicitly_select_installed_runtime(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("CODEX_EXEC_PATH", raising=False)
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    with AppServerHarness(tmp_path) as harness:
+        config = harness.app_server_config(use_installed_runtime=True)
+    assert config.codex_bin is None
+    assert config.env["CODEX_HOME"] == str(harness.codex_home)
+    assert config.env["AICODEX_HOME"] == str(harness.codex_home)
+
+
 def test_harness_rejects_empty_binary_override(tmp_path, monkeypatch) -> None:
     """空的显式覆盖属于错误配置，不能转换成默认运行时。"""
     monkeypatch.setenv("CODEX_EXEC_PATH", "")

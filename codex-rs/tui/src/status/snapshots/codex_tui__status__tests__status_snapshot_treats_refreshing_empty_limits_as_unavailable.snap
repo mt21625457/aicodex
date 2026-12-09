@@ -3,11 +3,9 @@ source: tui/src/status/tests.rs
 assertion_line: 1836
 expression: sanitized
 ---
-/status
-
   >_ OpenAI Codex (v0.2.11)
 
-  Visit https://chatgpt.com/codex/settings/usage for up-to-date
+  Visit https://chatgpt.com/settings/usage for up-to-date
   information on rate limits and credits
 
   Model:           gpt-5.1-codex-max (reasoning none, summaries auto)

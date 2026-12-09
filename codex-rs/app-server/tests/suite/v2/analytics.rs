@@ -695,7 +695,6 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
             .with_network_policy(blocked_network.clone()),
         service_name: "codex-app-server".into(),
         service_version: SERVICE_VERSION.into(),
-        codex_home: codex_home.path().to_path_buf(),
         environment: config.otel.environment.to_string(),
         exporter: codex_otel::OtelExporter::None,
         trace_exporter: codex_otel::OtelExporter::None,

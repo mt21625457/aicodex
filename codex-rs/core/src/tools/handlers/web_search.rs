@@ -262,10 +262,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
         self.spec.clone()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a> {
         Box::pin(async move {
             let ToolInvocation {
                 session,
@@ -291,7 +288,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
                     .unwrap_or(WebSearchAction::Other);
                 let query_detail = web_search_action_detail(&action);
                 let started_item = ProtocolTurnItem::WebSearch(WebSearchItem {
-                    id: call_id.clone(),
+                    id: call_id.to_string(),
                     query: query_detail.clone(),
                     action: action.clone(),
                     results: None,
@@ -317,7 +314,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
                     .emit_turn_item_completed(
                         turn.as_ref(),
                         ProtocolTurnItem::WebSearch(WebSearchItem {
-                            id: call_id,
+                            id: call_id.into(),
                             query: query_detail,
                             action,
                             results,
@@ -334,7 +331,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
             let action = command_action(&commands);
             let query_detail = web_search_action_detail(&action);
             let item = ProtocolTurnItem::WebSearch(WebSearchItem {
-                id: call_id.clone(),
+                id: call_id.to_string(),
                 query: query_detail,
                 action,
                 results: None,

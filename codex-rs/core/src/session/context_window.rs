@@ -33,7 +33,6 @@ pub(crate) async fn context_window_token_status(
     context_window_token_status_with_config(
         sess,
         turn_context.config.as_ref(),
-        turn_context,
         turn_context.model_info().as_ref(),
     )
     .await
@@ -42,22 +41,24 @@ pub(crate) async fn context_window_token_status(
 pub(crate) async fn context_window_token_status_for_model(
     sess: &Session,
     config: &Config,
-    turn_context: &TurnContext,
+    actor_turn: Option<&TurnContext>,
     model_info: &ModelInfo,
 ) -> ContextWindowTokenStatus {
+    let Some(actor_turn) = actor_turn else {
+        return context_window_token_status_with_config(sess, config, model_info).await;
+    };
     let mut config = config.clone();
     config.token_budget = super::token_budget::resolve_token_budget(
-        turn_context.configured_token_budget.as_ref(),
-        turn_context.use_model_token_budget_defaults,
+        actor_turn.configured_token_budget.as_ref(),
+        actor_turn.use_model_token_budget_defaults,
         model_info,
     );
-    context_window_token_status_with_config(sess, &config, turn_context, model_info).await
+    context_window_token_status_with_config(sess, &config, model_info).await
 }
 
 async fn context_window_token_status_with_config(
     sess: &Session,
     config: &Config,
-    turn_context: &TurnContext,
     model_info: &ModelInfo,
 ) -> ContextWindowTokenStatus {
     let active_context_tokens = recorded_context_tokens_for_context_window(sess).await;
@@ -69,7 +70,7 @@ async fn context_window_token_status_with_config(
             .unwrap_or(limit)
     };
     let explicit_auto_compact_token_limit = config.model_auto_compact_token_limit.map(|limit| {
-        if should_use_remote_compact_task(turn_context.provider.info()) {
+        if should_use_remote_compact_task(&config.model_provider) {
             limit
         } else {
             clamp_to_auto_compact_context(limit)

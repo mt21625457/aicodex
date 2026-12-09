@@ -10,7 +10,7 @@ pub enum TransportImageEncoding {
     Jpeg65,
 }
 
-type TransportCache = BlockingLruCache<([u8; 20], TransportImageEncoding), String>;
+type TransportCache = BlockingLruCache<(blake3::Hash, TransportImageEncoding), String>;
 static CACHE: LazyLock<TransportCache> =
     LazyLock::new(|| BlockingLruCache::new(NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN)));
 const MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
@@ -29,7 +29,7 @@ pub fn optimize_data_url_for_transport(
 /// 最多保留 32 张图片、合计 64 MiB 像素与元数据；超限仍即时处理，不丢弃图片。
 #[derive(Default)]
 pub struct TransportImagePreparationCache {
-    entries: std::collections::HashMap<[u8; 20], PreparedTransportImage>,
+    entries: std::collections::HashMap<blake3::Hash, PreparedTransportImage>,
     retained_bytes: usize,
 }
 
@@ -54,7 +54,7 @@ impl TransportImagePreparationCache {
         url: &str,
         encoding: TransportImageEncoding,
     ) -> Result<String, String> {
-        let key = (sha1_digest(url.as_bytes()), encoding);
+        let key = (blake3::hash(url.as_bytes()), encoding);
         if let Some(encoded) = CACHE.get(&key) {
             return Ok(encoded);
         }
@@ -198,7 +198,7 @@ fn prepare_transport_image(
 fn encode_prepared_transport_image(
     url: &str,
     encoding: TransportImageEncoding,
-    key: ([u8; 20], TransportImageEncoding),
+    key: (blake3::Hash, TransportImageEncoding),
     prepared: &PreparedTransportImage,
 ) -> Result<String, String> {
     let PreparedTransportImage {

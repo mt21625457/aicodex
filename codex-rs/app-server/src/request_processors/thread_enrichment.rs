@@ -1,8 +1,9 @@
-use super::apply_live_thread_settings;
+use super::apply_thread_view_settings;
 use crate::thread_status::ThreadWatchManager;
 use crate::thread_status::resolve_thread_status;
 use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::Thread;
+use codex_app_server_protocol::ThreadEnvironment;
 use codex_app_server_protocol::ThreadStatus;
 use codex_core::ThreadManager;
 use codex_protocol::ThreadId;
@@ -54,8 +55,24 @@ async fn enrich_loaded_thread(
     let Ok(loaded_thread) = thread_manager.get_thread(thread_id).await else {
         return;
     };
-    let config_snapshot = loaded_thread.config_snapshot().await;
-    apply_live_thread_settings(thread, &loaded_thread, &config_snapshot);
+    let settings = loaded_thread.thread_view_settings().await;
+    apply_thread_view_settings(
+        thread,
+        &loaded_thread,
+        settings.model_provider_id,
+        settings.model,
+        settings.wire_api.to_string(),
+        settings.reasoning_effort,
+        settings
+            .environments
+            .into_iter()
+            .map(|env| ThreadEnvironment {
+                environment_id: env.environment_id,
+                cwd: env.cwd.into(),
+                runtime_workspace_roots: env.workspace_roots.into_iter().map(Into::into).collect(),
+            })
+            .collect(),
+    );
     if !matches!(
         &thread.source,
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
@@ -79,6 +96,7 @@ async fn enrich_loaded_thread(
         }
         AgentStatus::Shutdown | AgentStatus::NotFound => {
             thread.status = ThreadStatus::NotLoaded;
+            thread.can_accept_direct_input = None;
         }
     }
 }

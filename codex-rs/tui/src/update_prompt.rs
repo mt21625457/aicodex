@@ -13,11 +13,14 @@ use crate::render::renderable::FlexRenderable;
 use crate::render::renderable::Renderable;
 use crate::render::renderable::RenderableExt as _;
 use crate::render::renderable::RenderableItem;
+#[cfg(not(debug_assertions))]
+use crate::terminal_program_status::StartupDialog;
 use crate::tui::FrameRequester;
 #[cfg(not(debug_assertions))]
 use crate::tui::Tui;
 #[cfg(not(debug_assertions))]
 use crate::tui::TuiEvent;
+use crate::update_action::RELEASE_NOTES_URL;
 use crate::update_action::UpdateAction;
 #[cfg(not(debug_assertions))]
 use crate::updates;
@@ -38,8 +41,6 @@ use ratatui::widgets::WidgetRef;
 use ratatui::widgets::Wrap;
 #[cfg(not(debug_assertions))]
 use tokio_stream::StreamExt;
-
-const RELEASE_NOTES_URL: &str = "https://github.com/openai/codex/releases/latest";
 
 #[cfg(not(debug_assertions))]
 pub(crate) enum UpdatePromptOutcome {
@@ -66,14 +67,16 @@ pub(crate) async fn run_update_prompt_if_needed(
     })?;
 
     tui.discard_pending_input_before_interactive_screen()?;
-    let events = tui.event_stream();
-    tokio::pin!(events);
+    let mut events = tui.input_stream();
 
     while !screen.is_done() {
+        events.dialog_status.set(Some(StartupDialog::Update));
         if let Some(event) = events.next().await {
             tui.screen_size_for_event(&event)?;
             match event {
-                TuiEvent::Key(key_event) => screen.handle_key(key_event),
+                TuiEvent::Key(key_event) => screen.handle_key(
+                    crate::key_hint::base_layout_shortcut(key_event).unwrap_or(key_event),
+                ),
                 TuiEvent::Paste(_) | TuiEvent::FocusLost | TuiEvent::Mouse(_) => {}
                 TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
                     tui.draw(u16::MAX, |frame| {
@@ -86,6 +89,7 @@ pub(crate) async fn run_update_prompt_if_needed(
         }
     }
 
+    drop(events);
     match screen.selection() {
         Some(UpdateSelection::UpdateNow) => {
             tui.terminal.clear()?;

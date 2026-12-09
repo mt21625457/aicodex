@@ -102,15 +102,22 @@ async fn older_cache_update_preserves_newer_network_catalog() {
             &mut current,
             latest.clone(),
             CatalogLoadMode::Refresh(RefreshStrategy::Online),
-            CatalogUpdateSource::Network
-        ));
-        assert!(manager.apply_remote_models(
-            &mut current,
-            older,
-            CatalogLoadMode::Refresh(RefreshStrategy::OnlineIfUncached),
-            CatalogUpdateSource::Cache
         ));
     }
+    manager
+        .settings
+        .cache
+        .as_ref()
+        .unwrap()
+        .store(&older)
+        .await
+        .unwrap();
+    assert!(matches!(
+        manager
+            .try_load_cache(CatalogLoadMode::Refresh(RefreshStrategy::OnlineIfUncached))
+            .await,
+        Some(Resolution::Snapshot)
+    ));
     assert_eq!(manager.remote_models.read().await.entry, latest);
     assert!(
         manager

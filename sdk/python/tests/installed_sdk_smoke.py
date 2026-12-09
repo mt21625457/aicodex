@@ -1,6 +1,5 @@
 """Exercise a built SDK's default runtime in an otherwise isolated environment."""
 
-from dataclasses import replace
 from importlib.metadata import distribution, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +18,7 @@ def main() -> None:
 
     with TemporaryDirectory() as directory, AppServerHarness(Path(directory)) as harness:
         harness.responses.enqueue_assistant_message("Installed SDK works")
-        config = replace(harness.app_server_config(), codex_bin=None)
+        config = harness.app_server_config(use_installed_runtime=True)
         with Codex(config=config) as codex:
             thread = codex.thread_start()
             result = thread.run(

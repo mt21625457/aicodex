@@ -26,10 +26,13 @@ struct Error {
 pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
     let error = response.as_ref().and_then(|response| response.get("error"));
     let retry_after_header = stream_retry_after(error, /*envelope_headers*/ None);
-    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
-        return error;
+    let parsed = error.and_then(|error| Error::deserialize(error).ok());
+    if let Some(classified) =
+        classify_structured_stream_error(error, retry_after_header, parsed.is_some())
+    {
+        return classified;
     }
-    let Some(error) = error.and_then(|error| Error::deserialize(error).ok()) else {
+    let Some(parsed) = parsed else {
         let message = "response.failed event received".to_string();
         return match retry_after_header {
             Some(_) => ApiError::Retryable {
@@ -40,14 +43,7 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
         };
     };
 
-    if let Some(classified) = classify_retryable_stream_error(
-        error.code.as_deref(),
-        error.message.as_deref(),
-        retry_after_header,
-    ) {
-        return classified;
-    }
-    let message = error.message.unwrap_or_default();
+    let message = parsed.message.unwrap_or_default();
     if let Some(kind) = ProviderMediaErrorKind::classify(/*status*/ None, &message) {
         return ApiError::ProviderMedia { kind, message };
     }
@@ -75,15 +71,42 @@ pub(super) fn classify_stream_error(
     error: Option<&Value>,
     retry_after_header: Option<RetryAfter>,
 ) -> Option<ApiError> {
+    classify_structured_stream_error(
+        error,
+        retry_after_header,
+        /*allow_retryable_codes*/ true,
+    )
+}
+
+fn classify_structured_stream_error(
+    error: Option<&Value>,
+    retry_after_header: Option<RetryAfter>,
+    allow_retryable_codes: bool,
+) -> Option<ApiError> {
     if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
         return Some(error);
     }
     let error = error?;
-    classify_retryable_stream_error(
-        error.get("code").and_then(Value::as_str),
-        error.get("message").and_then(Value::as_str),
-        retry_after_header,
-    )
+    let code = error.get("code").and_then(Value::as_str);
+    let message = error.get("message").and_then(Value::as_str);
+    if let Some(classified) = classify_retryable_stream_error(code, message, retry_after_header) {
+        return allow_retryable_codes.then_some(classified);
+    }
+    // An explicit request rejection is terminal even when the provider supplies
+    // an unfamiliar code. Known codes retain their more specific categories.
+    if matches!(code, Some("invalid_request_error" | "invalid_request"))
+        || error["type"] == "invalid_request_error"
+    {
+        let message = message
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or("Invalid request.")
+            .to_owned();
+        return Some(match ProviderMediaErrorKind::classify(None, &message) {
+            Some(kind) => ApiError::ProviderMedia { kind, message },
+            None => ApiError::InvalidRequest { message },
+        });
+    }
+    None
 }
 
 fn classify_retryable_stream_error(

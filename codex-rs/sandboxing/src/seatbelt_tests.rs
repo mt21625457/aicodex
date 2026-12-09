@@ -72,6 +72,31 @@ fn seatbelt_policy_arg(args: &[String]) -> &str {
         .expect("seatbelt args should include policy text")
 }
 
+fn assert_writable_root_exclusions(args: &[String], root: &str, expected: &[&Path]) {
+    let policy = seatbelt_policy_arg(args);
+    let prefix = format!("{root}_EXCLUDED_");
+    let mut paths = Vec::new();
+    for arg in args {
+        let Some((name, path)) = arg.strip_prefix("-D").and_then(|arg| arg.split_once('=')) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        for filter in ["literal", "subpath"] {
+            assert!(
+                policy.contains(&format!("(require-not ({filter} (param \"{name}\")))")),
+                "missing {filter} exclusion for {path} from {root}:\n{policy}",
+            );
+        }
+        paths.push(Path::new(path));
+    }
+    let mut expected = expected.to_vec();
+    paths.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(paths, expected, "unexpected writable exclusions for {root}");
+}
+
 #[cfg(unix)]
 fn restricted_write_policy(paths: &[&Path]) -> FileSystemSandboxPolicy {
     let mut entries = vec![FileSystemSandboxEntry::new(
@@ -1561,7 +1586,7 @@ async fn create_seatbelt_args_merges_proxy_and_explicit_unix_socket_paths() -> a
         network_sandbox_policy: NetworkSandboxPolicy::Restricted,
         sandbox_policy_cwd: cwd.path(),
         enforce_managed_network: false,
-        managed_network: Some(&prepared.sandbox_context),
+        managed_network: Some(&prepared.sandbox_context.portable),
 
         extra_allow_unix_sockets: &extra_allow_unix_sockets,
     })
@@ -1802,22 +1827,6 @@ fn create_seatbelt_args_with_read_only_git_and_codex_subpaths() {
         "expected cwd writable root to carry protected carveouts:\n{policy_text}",
     );
     assert!(
-        policy_text.contains("WRITABLE_ROOT_0_EXCLUDED_0"),
-        "expected cwd metadata carveouts in policy:\n{policy_text}",
-    );
-    assert!(
-        policy_text.contains("WRITABLE_ROOT_0_EXCLUDED_1")
-            && policy_text.contains("WRITABLE_ROOT_0_EXCLUDED_2")
-            && policy_text.contains("WRITABLE_ROOT_0_EXCLUDED_3")
-            && policy_text.contains("WRITABLE_ROOT_0_EXCLUDED_4"),
-        "expected symbolic cwd .git/.agents/.aicodex/.aws carveouts in policy:\n{policy_text}",
-    );
-    assert!(
-        policy_text.contains("WRITABLE_ROOT_1_EXCLUDED_0")
-            && policy_text.contains("WRITABLE_ROOT_1_EXCLUDED_1"),
-        "expected explicit writable root .git/.codex carveouts in policy:\n{policy_text}",
-    );
-    assert!(
         policy_text.contains(&seatbelt_protected_metadata_name_requirements(
             &cwd.canonicalize().expect("canonicalize cwd")
         )),
@@ -1836,74 +1845,38 @@ fn create_seatbelt_args_with_read_only_git_and_codex_subpaths() {
         "expected empty root metadata protection regex requirements in policy:\n{policy_text}",
     );
 
-    let expected_definitions = [
-        format!(
-            "-DWRITABLE_ROOT_0={}",
-            cwd.canonicalize()
-                .expect("canonicalize cwd")
-                .to_string_lossy()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_0_EXCLUDED_0={}",
-            cwd.canonicalize()
-                .expect("canonicalize cwd")
-                .join(".git")
-                .display()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_0_EXCLUDED_1={}",
-            cwd.canonicalize()
-                .expect("canonicalize cwd")
-                .join(".agents")
-                .display()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_0_EXCLUDED_2={}",
-            cwd.canonicalize()
-                .expect("canonicalize cwd")
-                .join(".codex")
-                .display()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_0_EXCLUDED_3={}",
-            cwd.canonicalize()
-                .expect("canonicalize cwd")
-                .join(".aicodex")
-                .display()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_0_EXCLUDED_4={}",
-            cwd.canonicalize()
-                .expect("canonicalize cwd")
-                .join(".aws")
-                .display()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_1={}",
-            vulnerable_root_canonical.to_string_lossy()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_1_EXCLUDED_0={}",
-            dot_git_canonical.to_string_lossy()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_1_EXCLUDED_1={}",
-            dot_codex_canonical.to_string_lossy()
-        ),
-        format!(
-            "-DWRITABLE_ROOT_2={}",
-            empty_root_canonical.to_string_lossy()
-        ),
+    let cwd = cwd.canonicalize().expect("canonicalize cwd");
+    let expected_roots = [
+        format!("-DWRITABLE_ROOT_0={}", cwd.display()),
+        format!("-DWRITABLE_ROOT_1={}", vulnerable_root_canonical.display()),
+        format!("-DWRITABLE_ROOT_2={}", empty_root_canonical.display()),
     ];
-    let writable_definitions: Vec<String> = args
+    let writable_roots: Vec<&str> = args
         .iter()
-        .filter(|arg| arg.starts_with("-DWRITABLE_ROOT_"))
-        .cloned()
+        .filter_map(|arg| {
+            let (name, _) = arg.split_once('=')?;
+            (name.starts_with("-DWRITABLE_ROOT_") && !name.contains("_EXCLUDED_"))
+                .then_some(arg.as_str())
+        })
         .collect();
-    assert_eq!(
-        writable_definitions, expected_definitions,
-        "unexpected writable-root parameter definitions in {args:#?}"
+    assert_eq!(writable_roots, expected_roots);
+    assert_writable_root_exclusions(
+        &args,
+        "WRITABLE_ROOT_0",
+        &[
+            &cwd.join(".git"),
+            &cwd.join(".agents"),
+            &cwd.join(".codex"),
+            &cwd.join(".aicodex"),
+            &cwd.join(".aws"),
+        ],
     );
+    assert_writable_root_exclusions(
+        &args,
+        "WRITABLE_ROOT_1",
+        &[&dot_git_canonical, &dot_codex_canonical],
+    );
+    assert_writable_root_exclusions(&args, "WRITABLE_ROOT_2", &[]);
     let command_index = args
         .iter()
         .position(|arg| arg == "--")
@@ -2997,17 +2970,17 @@ fn create_seatbelt_args_for_cwd_as_git_repo() {
         args.contains(&expected_root),
         "missing {expected_root}: {args:#?}"
     );
-    let expected_exclusions = [
-        dot_git_canonical.clone(),
-        dot_agents_canonical.clone(),
-        dot_codex_canonical.clone(),
-        vulnerable_root_canonical.join(".aicodex"),
-        vulnerable_root_canonical.join(".aws"),
-    ];
-    for (index, path) in expected_exclusions.iter().enumerate() {
-        let expected = format!("-DWRITABLE_ROOT_0_EXCLUDED_{index}={}", path.display());
-        assert!(args.contains(&expected), "missing {expected}: {args:#?}");
-    }
+    assert_writable_root_exclusions(
+        &args,
+        "WRITABLE_ROOT_0",
+        &[
+            &dot_git_canonical,
+            &dot_agents_canonical,
+            &dot_codex_canonical,
+            &vulnerable_root_canonical.join(".aicodex"),
+            &vulnerable_root_canonical.join(".aws"),
+        ],
+    );
     let expected_slash_tmp = format!("-DWRITABLE_ROOT_1={}", slash_tmp.to_string_lossy());
     assert!(
         args.contains(&expected_slash_tmp),

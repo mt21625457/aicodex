@@ -8,7 +8,9 @@ use crate::update_action::UpdateAction;
 use crate::update_versions::extract_version_from_latest_tag;
 use crate::update_versions::is_newer;
 use crate::update_versions::is_source_build_version;
+use crate::updates_cache::RELEASE_METADATA_REVISION;
 use crate::updates_cache::VersionInfo;
+use crate::updates_cache::read_current_version_info;
 use crate::updates_cache::read_version_info;
 use crate::updates_cache::version_filepath;
 use chrono::Duration;
@@ -31,7 +33,7 @@ pub fn get_upgrade_version(config: &Config) -> Option<String> {
 
     let action = update_action::get_update_action();
     let version_file = version_filepath(config);
-    let info = read_version_info(&version_file).ok();
+    let info = read_current_version_info(&version_file);
 
     if match &info {
         None => true,
@@ -59,7 +61,7 @@ pub fn get_upgrade_version(config: &Config) -> Option<String> {
 
 // We use the latest version from the cask if installation is via homebrew - homebrew does not immediately pick up the latest release and can lag behind.
 const HOMEBREW_CASK_API_URL: &str = "https://formulae.brew.sh/api/cask/codex.json";
-const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/openai/codex/releases/latest";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/leagsoft/aicodex/releases/latest";
 
 #[derive(Deserialize, Debug, Clone)]
 struct ReleaseInfo {
@@ -120,6 +122,7 @@ async fn check_for_update(
     let info = VersionInfo {
         latest_version,
         last_checked_at: Utc::now(),
+        release_metadata_revision: RELEASE_METADATA_REVISION,
         dismissed_version: prev_info.and_then(|p| p.dismissed_version),
     };
 

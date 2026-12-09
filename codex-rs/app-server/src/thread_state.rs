@@ -1,4 +1,3 @@
-use crate::bespoke_event_handling::CommandExecutionCompletionItem;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use codex_app_server_protocol::RequestId;
@@ -6,6 +5,7 @@ use codex_app_server_protocol::ThreadGoal;
 use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::ThreadHistoryTurnMetadata;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemEntry;
 #[cfg(test)]
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadRuntimeLifecycle;
@@ -16,6 +16,11 @@ use codex_app_server_protocol::TurnError;
 use codex_app_server_protocol::TurnItemsView;
 use codex_core::CodexThread;
 use codex_core::ThreadConfigSnapshot;
+use codex_core::UsageAttributionPolicy;
+use codex_core::config::Config;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ThreadLifecycleContributor;
+use codex_extension_api::ThreadStartInput;
 use codex_file_watcher::WatchRegistration;
 use codex_protocol::ThreadId;
 #[cfg(test)]
@@ -90,11 +95,6 @@ pub(crate) enum ThreadListenerCommand {
     // EmitThreadGoalSnapshot is used to read and emit the latest goal state in the listener order.
     EmitThreadGoalSnapshot {
         state_db: StateDbHandle,
-    },
-    CompleteLateCommandApproval {
-        turn_id: String,
-        item_id: String,
-        completion_item: Box<CommandExecutionCompletionItem>,
     },
     // ResolveServerRequest is used to notify the client that the request has been resolved.
     // It is executed in the thread listener's context to ensure that the resolved notification is ordered with regard to the request itself.
@@ -261,6 +261,10 @@ impl ThreadState {
         if let Some(metadata) = metadata {
             item.set_transcript_metadata(metadata);
         }
+    }
+
+    pub(crate) fn release_saved_mcp_results(&mut self, entries: &[ThreadItemEntry]) {
+        self.current_turn_history.release_saved_mcp_results(entries);
     }
 
     /// Returns the same turn ID as `active_turn_snapshot` without cloning its items.
@@ -874,9 +878,17 @@ mod tests {
     }
 }
 
+async fn stop_replay(stop: Option<watch::Sender<()>>) {
+    if let Some(stop) = stop {
+        let _ = stop.send(());
+        // The worker drops its receiver once it can no longer enqueue requests.
+        stop.closed().await;
+    }
+}
+
 struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
-    connection_ids: HashSet<ConnectionId>,
+    subscriptions: HashMap<ConnectionId, Option<watch::Sender<()>>>,
     has_connections_watcher: watch::Sender<bool>,
 }
 
@@ -890,7 +902,7 @@ impl ThreadEntry {
     fn new(state: Arc<Mutex<ThreadState>>) -> Self {
         Self {
             state,
-            connection_ids: HashSet::new(),
+            subscriptions: HashMap::new(),
             has_connections_watcher: watch::channel(false).0,
         }
     }
@@ -898,7 +910,7 @@ impl ThreadEntry {
     fn update_has_connections(&self) {
         let _ = self.has_connections_watcher.send_if_modified(|current| {
             let prev = *current;
-            *current = !self.connection_ids.is_empty();
+            *current = !self.subscriptions.is_empty();
             prev != *current
         });
     }
@@ -936,6 +948,25 @@ impl ListenerStateCandidate {
         match self {
             Self::Existing(state) | Self::Unpublished(state) => state,
         }
+    }
+}
+
+impl ThreadLifecycleContributor<Config> for ThreadStateManager {
+    /// Restore attribution for raw-event subscriptions that outlive a Core runtime.
+    fn on_thread_start<'a>(
+        &'a self,
+        input: ThreadStartInput<'a, Config>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            let thread_id = ThreadId::from_string(input.thread_store.level_id()).ok();
+            let parent_id = input.session_source.parent_thread_id();
+            for id in [thread_id, parent_id].into_iter().flatten() {
+                if self.raw_events_enabled(id).await {
+                    input.thread_store.insert(UsageAttributionPolicy::Retain);
+                    break;
+                }
+            }
+        })
     }
 }
 
@@ -986,8 +1017,8 @@ impl ThreadStateManager {
         state
             .threads
             .get(&thread_id)?
-            .connection_ids
-            .iter()
+            .subscriptions
+            .keys()
             .filter_map(|connection_id| {
                 state
                     .live_connections
@@ -1020,7 +1051,7 @@ impl ThreadStateManager {
         state
             .threads
             .get(&thread_id)
-            .map(|thread_entry| thread_entry.connection_ids.iter().copied().collect())
+            .map(|thread_entry| thread_entry.subscriptions.keys().copied().collect())
             .unwrap_or_default()
     }
 
@@ -1038,6 +1069,13 @@ impl ThreadStateManager {
             .threads
             .get(&thread_id)
             .map(|thread_entry| thread_entry.state.clone())
+    }
+
+    pub(crate) async fn raw_events_enabled(&self, thread_id: ThreadId) -> bool {
+        let Some(thread_state) = self.thread_state_if_present(thread_id).await else {
+            return false;
+        };
+        thread_state.lock().await.experimental_raw_events
     }
 
     pub(crate) async fn created_listener_state(
@@ -1124,7 +1162,7 @@ impl ThreadStateManager {
         let mut state = self.state.lock().await;
         if thread_state.listener_generation != generation
             || !state.threads.get(&thread_id).is_some_and(|entry| {
-                Arc::ptr_eq(&entry.state, expected) && entry.connection_ids.is_empty()
+                Arc::ptr_eq(&entry.state, expected) && entry.subscriptions.is_empty()
             })
         {
             return false;
@@ -1159,12 +1197,27 @@ impl ThreadStateManager {
         }
     }
 
+    pub(crate) async fn begin_resume_replay(
+        &self,
+        thread_id: ThreadId,
+        connection_id: ConnectionId,
+    ) -> Option<watch::Receiver<()>> {
+        let (stop, stopped) = watch::channel(());
+        let previous = {
+            let mut state = self.state.lock().await;
+            let entry = state.threads.get_mut(&thread_id)?;
+            entry.subscriptions.get_mut(&connection_id)?.replace(stop)
+        };
+        stop_replay(previous).await;
+        Some(stopped)
+    }
+
     pub(crate) async fn unsubscribe_connection_from_thread(
         &self,
         thread_id: ThreadId,
         connection_id: ConnectionId,
     ) -> bool {
-        {
+        let stop = {
             let mut state = self.state.lock().await;
             if !state
                 .thread_ids_by_connection
@@ -1180,12 +1233,13 @@ impl ThreadStateManager {
                     state.thread_ids_by_connection.remove(&connection_id);
                 }
             }
-            if let Some(thread_entry) = state.threads.get_mut(&thread_id) {
-                thread_entry.connection_ids.remove(&connection_id);
+            state.threads.get_mut(&thread_id).and_then(|thread_entry| {
+                let stop = thread_entry.subscriptions.remove(&connection_id);
                 thread_entry.update_has_connections();
-            }
+                stop.flatten()
+            })
         };
-
+        stop_replay(stop).await;
         true
     }
 
@@ -1195,7 +1249,7 @@ impl ThreadStateManager {
             .await
             .threads
             .get(&thread_id)
-            .is_some_and(|thread_entry| !thread_entry.connection_ids.is_empty())
+            .is_some_and(|thread_entry| !thread_entry.subscriptions.is_empty())
     }
 
     /// Publishes a new state only when listener installation succeeds, or reuses a current state.
@@ -1230,7 +1284,7 @@ impl ThreadStateManager {
                     .entry(connection_id)
                     .or_default()
                     .insert(thread_id);
-                entry.connection_ids.insert(connection_id);
+                entry.subscriptions.entry(connection_id).or_default();
             }
         }
         entry.update_has_connections();
@@ -1256,7 +1310,7 @@ impl ThreadStateManager {
             .or_default()
             .insert(thread_id);
         let thread_entry = state.threads.entry(thread_id).or_default();
-        thread_entry.connection_ids.insert(connection_id);
+        thread_entry.subscriptions.entry(connection_id).or_default();
         thread_entry.update_has_connections();
         true
     }
@@ -1271,7 +1325,7 @@ impl ThreadStateManager {
                 .unwrap_or_default();
             for thread_id in &thread_ids {
                 if let Some(thread_entry) = state.threads.get_mut(thread_id) {
-                    thread_entry.connection_ids.remove(&connection_id);
+                    thread_entry.subscriptions.remove(&connection_id);
                     thread_entry.update_has_connections();
                 }
             }
@@ -1281,7 +1335,7 @@ impl ThreadStateManager {
                     state
                         .threads
                         .get(thread_id)
-                        .is_some_and(|thread_entry| thread_entry.connection_ids.is_empty())
+                        .is_some_and(|thread_entry| thread_entry.subscriptions.is_empty())
                 })
                 .collect::<Vec<_>>()
         }

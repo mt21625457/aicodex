@@ -226,19 +226,23 @@ class AppServerHarness:
         shutil.rmtree(self.codex_home, ignore_errors=True)
         shutil.rmtree(self.workspace, ignore_errors=True)
 
-    def app_server_config(self) -> CodexConfig:
-        """只使用明确的被测二进制；隔离配置读取、认证写入及宿主 API Key。"""
-        binary_name = "aicodex.exe" if os.name == "nt" else "aicodex"
-        release_binary = (
-            Path(__file__).resolve().parents[3] / "codex-rs/target/release" / binary_name
-        )
-        codex_bin = os.environ.get("CODEX_EXEC_PATH")
-        if codex_bin is not None and not codex_bin.strip():
-            raise ValueError("CODEX_EXEC_PATH must not be empty")
-        if codex_bin is None and release_binary.is_file():
-            codex_bin = str(release_binary)
-        if codex_bin is None:
-            raise FileNotFoundError("Build the checkout runtime or set CODEX_EXEC_PATH explicitly")
+    def app_server_config(self, *, use_installed_runtime: bool = False) -> CodexConfig:
+        """Select the test runtime and isolate its configuration and authentication."""
+        codex_bin = None
+        if not use_installed_runtime:
+            binary_name = "aicodex.exe" if os.name == "nt" else "aicodex"
+            release_binary = (
+                Path(__file__).resolve().parents[3] / "codex-rs/target/release" / binary_name
+            )
+            codex_bin = os.environ.get("CODEX_EXEC_PATH")
+            if codex_bin is not None and not codex_bin.strip():
+                raise ValueError("CODEX_EXEC_PATH must not be empty")
+            if codex_bin is None and release_binary.is_file():
+                codex_bin = str(release_binary)
+            if codex_bin is None:
+                raise FileNotFoundError(
+                    "Build the checkout runtime or set CODEX_EXEC_PATH explicitly"
+                )
         return CodexConfig(
             codex_bin=codex_bin,
             cwd=str(self.workspace),

@@ -23,7 +23,11 @@ impl PersistedResumeSettings {
         // owner is known, including a legacy update following that owner's checkpoint.
         let mut latest_legacy = None;
         for item in history.iter().rev() {
-            let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = item else {
+            let RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(event),
+                ..
+            } = item
+            else {
                 continue;
             };
             match event.thread_id {
@@ -58,20 +62,6 @@ impl From<&ThreadSettingsSnapshot> for PersistedResumeSettings {
     }
 }
 
-pub(super) fn latest_owned_thread_settings(
-    history: &[RolloutItem],
-    thread_id: ThreadId,
-) -> Option<&ThreadSettingsSnapshot> {
-    history.iter().rev().find_map(|item| match item {
-        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
-            if event.thread_id == Some(thread_id) =>
-        {
-            Some(&event.thread_settings)
-        }
-        _ => None,
-    })
-}
-
 fn latest_persisted_resume_settings(history: &[RolloutItem]) -> Option<PersistedResumeSettings> {
     history
         .iter()
@@ -82,18 +72,16 @@ fn latest_persisted_resume_settings(history: &[RolloutItem]) -> Option<Persisted
                 let updated_settings = turn_context.turn_id.as_ref().and_then(|turn_id| {
                     let turn_start = history[..index].iter().rposition(|item| {
                         matches!(
-                            item,
-                            RolloutItem::EventMsg(EventMsg::TurnStarted(event))
+                            item.event_msg(),
+                            Some(EventMsg::TurnStarted(event))
                                 if &event.turn_id == turn_id
                         )
                     })?;
                     history[turn_start + 1..index]
                         .iter()
                         .rev()
-                        .find_map(|item| match item {
-                            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => {
-                                Some(event)
-                            }
+                        .find_map(|item| match item.event_msg() {
+                            Some(EventMsg::ThreadSettingsApplied(event)) => Some(event),
                             _ => None,
                         })
                         // An explicitly owned snapshot bounds the legacy lookback.
@@ -111,7 +99,10 @@ fn latest_persisted_resume_settings(history: &[RolloutItem]) -> Option<Persisted
                             RolloutItem::TurnContext(turn_context) => {
                                 turn_context.approvals_reviewer
                             }
-                            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => Some(
+                            RolloutItem::EventMsg {
+                                event: EventMsg::ThreadSettingsApplied(event),
+                                ..
+                            } => Some(
                                 event
                                     .thread_settings
                                     .requested_approvals_reviewer
@@ -127,9 +118,10 @@ fn latest_persisted_resume_settings(history: &[RolloutItem]) -> Option<Persisted
                     ),
                 })
             }
-            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => {
-                Some(resume_settings_without_ownership(event))
-            }
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(event),
+                ..
+            } => Some(resume_settings_without_ownership(event)),
             _ => None,
         })
 }
@@ -175,7 +167,11 @@ pub(super) fn latest_persisted_model_settings(
     };
     let mut crossed_foreign_snapshot = false;
     for item in history.history.iter().rev() {
-        let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = item else {
+        let RolloutItem::EventMsg {
+            event: EventMsg::ThreadSettingsApplied(event),
+            ..
+        } = item
+        else {
             continue;
         };
         match event.thread_id {

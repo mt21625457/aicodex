@@ -26,6 +26,8 @@ use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
+use sha1::Digest;
+use sha1::Sha1;
 use test_case::test_case;
 
 const NO_SPAWN_TEXT: &str = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.";
@@ -59,13 +61,13 @@ fn set_multi_agent_mode(
     if let Some(model_messages) = model_info.model_messages.as_mut() {
         model_messages.multi_agent = Some(MultiAgentMessages {
             role: root_role.map(|root| MultiAgentRoleMessages {
-                root: Some(root.to_string()),
+                root: Some(root.into()),
                 subagent: None,
             }),
             mode: Some(MultiAgentModeMessages {
-                explicit: Some(explicit.to_string()),
-                proactive: proactive.map(str::to_string),
-                hint_text: hint_text.map(str::to_string),
+                explicit: Some(explicit.into()),
+                proactive: proactive.map(Into::into),
+                hint_text: hint_text.map(Into::into),
             }),
         });
     }
@@ -241,30 +243,52 @@ async fn mode_hints_override_reasoning_effort(
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    let initial_world_state_mode = rollout_values
+    let initial_world_state = rollout_values
         .iter()
         .find(|value| {
             value.get("type").and_then(Value::as_str) == Some("world_state")
                 && value.pointer("/payload/full").and_then(Value::as_bool) == Some(true)
         })
-        .and_then(|value| value.pointer("/payload/state/multi_agent_mode"));
+        .expect("initial full world state");
     let hosted_default = disable_native_tools && matches!(source, ModeHintSource::CatalogHint);
     let initial_hint = if hosted_default {
         format!("\n{NO_SPAWN_TEXT}\n\n{HOSTED_SKILL_GUIDANCE}\n")
+    } else if disable_native_tools {
+        format!("{expected_hint}\n\n{HOSTED_SKILL_GUIDANCE}\n")
     } else {
         expected_hint.to_owned()
     };
-    let mut expected_world_state_mode = json!({"mode": {"custom": initial_hint}});
-    if !disable_native_tools {
-        expected_world_state_mode["usage_hint_hash"] =
-            json!("77b72c45a2e2f65e31467b2ddeb5f0333a755e8f");
+    assert!(first_texts.iter().any(|text| {
+        text.strip_prefix(MULTI_AGENT_MODE_OPEN_TAG)
+            .and_then(|body| body.strip_suffix(MULTI_AGENT_MODE_CLOSE_TAG))
+            .is_some_and(|body| body.trim() == initial_hint.trim())
+    }));
+    let usage_hint = first_texts
+        .iter()
+        .find(|text| text.contains("available concurrency slots, meaning that up to"))
+        .expect("rendered multi-agent usage hint");
+    // Hash the transmitted role with the versioned rollout fingerprint framing.
+    let mut digest = Sha1::new_with_prefix(b"codex-world-state-fragment-v1\0");
+    for component in ["developer", *usage_hint] {
+        let component = component.replace("\r\n", "\n");
+        digest.update((component.len() as u64).to_be_bytes());
+        digest.update(component);
     }
-    assert_eq!(initial_world_state_mode, Some(&expected_world_state_mode));
+    let usage_hint_hash = json!(format!("{:x}", digest.finalize()));
+    assert_eq!(
+        initial_world_state.pointer("/payload/state/multi_agent_usage_hint"),
+        Some(&usage_hint_hash)
+    );
+    assert_eq!(
+        initial_world_state.pointer("/payload/state/multi_agent_mode"),
+        Some(&json!({"mode": {"custom": initial_hint}, "usage_hint_hash": usage_hint_hash}))
+    );
     for (index, texts) in [&first_texts, &second_texts].into_iter().enumerate() {
         let proactive = usize::from(hosted_default && index == 1);
         assert_eq!(
             (
                 count_containing(texts, expected_hint),
+                count_containing(texts, "read the full multi-agent skill"),
                 count_containing(texts, NO_SPAWN_TEXT),
                 count_containing(texts, PROACTIVE_TEXT),
                 count_containing(texts, "using multi-agent tools"),
@@ -273,6 +297,7 @@ async fn mode_hints_override_reasoning_effort(
             ),
             (
                 1 + proactive,
+                usize::from(disable_native_tools) + proactive,
                 usize::from(hosted_default),
                 proactive,
                 proactive,
@@ -476,10 +501,14 @@ async fn model_switch_refreshes_catalog_role_and_mode(
     Ok(())
 }
 
-#[test_case(ReasoningEffort::High; "explicit mode")]
-#[test_case(ReasoningEffort::Ultra; "proactive mode")]
+#[test_case(ReasoningEffort::High, false; "explicit mode")]
+#[test_case(ReasoningEffort::Ultra, false; "proactive mode")]
+#[test_case(ReasoningEffort::Ultra, true; "hosted skill guidance only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_configured_mode_hint_emits_no_mode_message(effort: ReasoningEffort) -> Result<()> {
+async fn empty_configured_mode_hint_suppresses_delegation_policy(
+    effort: ReasoningEffort,
+    hosted: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -499,8 +528,9 @@ async fn empty_configured_mode_hint_emits_no_mode_message(effort: ReasoningEffor
                 /*root_role*/ None,
             );
         })
-        .with_config(|config| {
+        .with_config(move |config| {
             configure_multi_agent_v2(config);
+            config.multi_agent_v2.disable_native_tools = hosted;
             config.multi_agent_v2.multi_agent_mode_hint_text = Some(String::new());
         })
         .build_with_auto_env(&server)
@@ -513,10 +543,11 @@ async fn empty_configured_mode_hint_emits_no_mode_message(effort: ReasoningEffor
     assert_eq!(
         (
             count_containing(&texts, MULTI_AGENT_MODE_OPEN_TAG),
+            count_containing(&texts, "read the full multi-agent skill"),
             count_containing(&texts, NO_SPAWN_TEXT),
             count_containing(&texts, PROACTIVE_TEXT),
         ),
-        (0, 0, 0)
+        (usize::from(hosted), usize::from(hosted), 0, 0)
     );
 
     Ok(())

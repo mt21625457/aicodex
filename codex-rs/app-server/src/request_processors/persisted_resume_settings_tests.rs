@@ -34,7 +34,9 @@ fn settings_item(
         ThreadSettingsAppliedEvent {
             thread_id,
             thread_settings: ThreadSettingsSnapshot {
+                spawn_service_tier_override: None,
                 disabled_plugin_ids: Vec::new(),
+                guardian_retention: None,
                 model: "gpt-5".to_string(),
                 model_provider_id: "openai".to_string(),
                 service_tier: None,
@@ -278,7 +280,11 @@ fn settings_applied_during_turn_do_not_restore_stale_read_only_permissions() {
         ApprovalsReviewer::User,
         /*active_permission_profile*/ None,
     );
-    let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = &mut update else {
+    let RolloutItem::EventMsg {
+        event: EventMsg::ThreadSettingsApplied(event),
+        ..
+    } = &mut update
+    else {
         unreachable!("fixture must be a settings update");
     };
     event.thread_settings.permission_profile = PermissionProfile::Disabled;
@@ -389,7 +395,11 @@ fn an_unattributed_snapshot_restores_only_portable_read_only_permissions() {
         PersistedResumeSettings::from_history(std::slice::from_ref(&item), thread_id),
         Some(expected)
     );
-    let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = &mut item else {
+    let RolloutItem::EventMsg {
+        event: EventMsg::ThreadSettingsApplied(event),
+        ..
+    } = &mut item
+    else {
         unreachable!("fixture must be a settings update");
     };
     event.thread_settings.permission_profile = PermissionProfile::Disabled;

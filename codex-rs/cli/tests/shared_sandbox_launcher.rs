@@ -49,17 +49,17 @@ fn sandbox_available() -> Result<bool> {
         home.path().join("config.toml"),
         "default_permissions = \"p\"\n[permissions.p.filesystem]\n\"/\" = \"read\"\n[permissions.p.network]\nenabled = false\n",
     )?;
-    let probe = std::process::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?)
+    let probe = std::process::Command::new(codex_utils_cargo_bin::cargo_bin("aicodex")?)
         .args(["sandbox", "--", "/usr/bin/true"])
+        .env("AICODEX_HOME", home.path())
         .env("CODEX_HOME", home.path())
         .output()?;
+    let stderr = String::from_utf8_lossy(&probe.stderr);
     if !probe.status.success()
-        && String::from_utf8_lossy(&probe.stderr).contains("Operation not permitted")
+        && (stderr.contains("Operation not permitted")
+            || stderr.contains("bwrap: Failed to make / slave: Permission denied"))
     {
-        eprintln!(
-            "skipping helper test: Linux sandbox is unavailable: {}",
-            String::from_utf8_lossy(&probe.stderr)
-        );
+        eprintln!("skipping helper test: Linux sandbox is unavailable: {stderr}");
         return Ok(false);
     }
     anyhow::ensure!(
@@ -75,8 +75,9 @@ fn spawn_launcher(home: &TempDir, stdin: Stdio, stdout: Stdio) -> Result<Child> 
         home.path().join("config.toml"),
         "default_permissions = \"p\"\n[permissions.p.filesystem]\n\"/\" = \"read\"\n[permissions.p.network]\nenabled = false\n",
     )?;
-    Ok(Command::new(codex_utils_cargo_bin::cargo_bin("codex")?)
+    Ok(Command::new(codex_utils_cargo_bin::cargo_bin("aicodex")?)
         .arg("--codex-run-as-sandbox-launcher")
+        .env("AICODEX_HOME", home.path())
         .env("CODEX_HOME", home.path())
         .stdin(stdin)
         .stdout(stdout)

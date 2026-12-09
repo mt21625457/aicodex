@@ -103,7 +103,7 @@ impl ResponseDelivery {
                 session
                     .record_incomplete_response_usage(
                         &step.turn,
-                        &step.settings,
+                        Some(&step.settings),
                         incomplete,
                         SamplingCharge::default(),
                     )
