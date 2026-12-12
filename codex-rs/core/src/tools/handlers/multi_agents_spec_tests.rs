@@ -513,3 +513,34 @@ fn wait_timeout_preserves_reserved_number_schema_for_both_tool_versions() {
         assert_eq!(function["parameters"]["additionalProperties"], false);
     }
 }
+
+#[test]
+fn wait_timeout_repairs_only_reserved_legacy_catalog_parameters() {
+    use crate::tools::handlers::multi_agents_v2::WaitAgentHandler;
+    use crate::tools::multi_agent_tool::multi_agent_v2_handler;
+
+    for (namespace, catalog_type, wire_type) in [
+        ("collaboration", "integer", "number"),
+        ("multi_agent_v1", "integer", "number"),
+        ("collaboration", "number", "number"),
+        ("collaboration", "string", "string"),
+        ("custom", "integer", "integer"),
+    ] {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "timeout_ms": { "type": catalog_type, "description": "catalog timeout" },
+            },
+            "additionalProperties": false,
+        });
+        let tool = multi_agent_v2_handler(
+            WaitAgentHandler::default(),
+            Some(namespace),
+            None,
+            Some(&parameters.to_string()),
+        );
+        let wire = serde_json::to_value(tool.spec()).expect("serialize catalog wait tool");
+        parameters["properties"]["timeout_ms"]["type"] = json!(wire_type);
+        assert_eq!(wire["tools"][0]["parameters"], parameters);
+    }
+}

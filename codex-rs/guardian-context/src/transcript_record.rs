@@ -34,6 +34,8 @@ pub struct TranscriptRecord {
     #[serde(skip)]
     pub(crate) is_audio_transcript: bool,
     #[serde(skip)]
+    pub(crate) is_reasoning: bool,
+    #[serde(skip)]
     prefix: &'static str,
     #[serde(skip)]
     suffix: &'static str,
@@ -84,6 +86,7 @@ impl TranscriptRecord {
                 ConversationTranscriptEntryKind::UserAudioTranscript(_)
                     | ConversationTranscriptEntryKind::ToolAudioTranscript(_)
             ),
+            is_reasoning: kind == &ConversationTranscriptEntryKind::Reasoning,
             prefix: "",
             suffix,
             rendered: RenderedTranscriptRecord {

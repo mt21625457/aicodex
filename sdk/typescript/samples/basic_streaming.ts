@@ -1,4 +1,4 @@
-#!/usr/bin/env -S NODE_NO_WARNINGS=1 pnpm ts-node-esm --files
+#!/usr/bin/env node
 
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
@@ -9,7 +9,7 @@ import { codexPathOverride } from "./helpers.ts";
 
 const codex = new Codex({ codexPathOverride: codexPathOverride() });
 const thread = codex.startThread();
-const rl = createInterface({ input, output });
+const rl = createInterface({ input, output, prompt: ">" });
 
 const handleItemCompleted = (item: ThreadItem): void => {
   switch (item.type) {
@@ -67,15 +67,19 @@ const handleEvent = (event: ThreadEvent): void => {
 
 const main = async (): Promise<void> => {
   try {
-    while (true) {
-      const inputText = await rl.question(">");
+    if (input.isTTY) {
+      rl.prompt();
+    }
+    for await (const inputText of rl) {
       const trimmed = inputText.trim();
-      if (trimmed.length === 0) {
-        continue;
+      if (trimmed.length > 0) {
+        const { events } = await thread.runStreamed(inputText);
+        for await (const event of events) {
+          handleEvent(event);
+        }
       }
-      const { events } = await thread.runStreamed(inputText);
-      for await (const event of events) {
-        handleEvent(event);
+      if (input.isTTY) {
+        rl.prompt();
       }
     }
   } finally {

@@ -760,7 +760,7 @@ async fn load_input_image(
             image_url: image.into_data_url(),
         },
         identity: ImageGenerationInputImage {
-            path: path.clone(),
+            path: path.clone().into(),
             sha256,
         },
     })

@@ -56,6 +56,7 @@ Scenario: Readiness waits for prewarm; unchanged turns reuse inventory or errors
         </environments_instructions>
     [04] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:

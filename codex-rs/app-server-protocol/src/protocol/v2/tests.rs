@@ -443,6 +443,52 @@ fn thread_turns_list_params_accepts_items_view() {
 }
 
 #[test]
+fn thread_turns_list_keeps_flat_turns_and_local_item_metadata() {
+    let legacy_turn = json!({
+        "id": "turn-1",
+        "status": "completed",
+        "items": [{
+            "type": "reasoning",
+            "id": "item-1",
+            "summary": ["summary"],
+            "content": [],
+            "transcriptMetadata": {
+                "turnId": "turn-1",
+                "backendItemId": "item-1",
+                "orderIndex": 0,
+                "eventSequence": 1
+            }
+        }]
+    });
+    let legacy: ThreadTurnsListTurn =
+        serde_json::from_value(legacy_turn.clone()).expect("decode the legacy flat turn");
+    assert_eq!(legacy.turn.id, "turn-1");
+    assert_eq!(legacy.turn.client_turn_id, None);
+    assert_eq!(legacy.metadata, None);
+    let expected_metadata = &legacy_turn["items"][0]["transcriptMetadata"];
+
+    let mut current_turn = legacy_turn.clone();
+    current_turn["clientTurnId"] = json!("from-client");
+    current_turn["metadata"] = json!({"data": [], "nextCursor": null});
+    let current: ThreadTurnsListTurn =
+        serde_json::from_value(current_turn).expect("decode an experimental flat turn");
+    assert_eq!(current.turn.client_turn_id.as_deref(), Some("from-client"));
+    assert_eq!(current.metadata, Some(ThreadTurnMetadataPage::default()));
+
+    let serialized = serde_json::to_value(current).expect("encode the experimental turn");
+    assert_eq!(serialized["id"], "turn-1");
+    assert_eq!(
+        serialized["items"][0]["transcriptMetadata"],
+        *expected_metadata
+    );
+    assert_eq!(
+        serialized["metadata"],
+        json!({"data": [], "nextCursor": null})
+    );
+    assert!(serialized.get("turn").is_none(), "turn remains flattened");
+}
+
+#[test]
 fn thread_read_params_accepts_items_view() {
     let params = serde_json::from_value::<ThreadReadParams>(json!({
         "threadId": "thr_123",
@@ -2485,6 +2531,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
     let reason =
         crate::experimental_api::ExperimentalApi::experimental_reason(&ConfigRequirements {
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             allowed_login_methods: None,
             application: None,
@@ -2872,9 +2919,9 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
                         type_: McpElicitationNumberType::Integer,
                         title: Some("Count".to_string()),
                         description: Some("How many items to create".to_string()),
-                        minimum: Some(1.0),
-                        maximum: Some(5.0),
-                        default: Some(3.0),
+                        minimum: Some(1.into()),
+                        maximum: Some(5.into()),
+                        default: Some(3.into()),
                     }),
                 ),
                 (
@@ -2910,40 +2957,23 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
 
 #[test]
 fn mcp_elicitation_preserves_integer_and_number_schema_wire_values() {
-    for (number_type, expected_type, expected_minimum, expected_maximum, expected_default) in [
+    let integers = json!({
+        "type": "integer",
+        "minimum": i64::MIN + 1,
+        "maximum": u64::MAX,
+        "default": 9_007_199_254_740_993_i64,
+    });
+    let numbers = json!({"type": "number", "minimum": 1.0, "maximum": 99.0, "default": 30.0});
+    for (input, expected) in [
+        (integers.clone(), integers),
+        (numbers.clone(), numbers),
         (
-            McpElicitationNumberType::Integer,
-            "integer",
-            json!(1),
-            json!(99),
-            json!(30),
-        ),
-        (
-            McpElicitationNumberType::Number,
-            "number",
-            json!(1.0),
-            json!(99.0),
-            json!(30.0),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99.0, "default": 30.0}),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99, "default": 30}),
         ),
     ] {
-        let schema = McpElicitationPrimitiveSchema::Number(McpElicitationNumberSchema {
-            type_: number_type,
-            title: None,
-            description: None,
-            minimum: Some(1.0),
-            maximum: Some(99.0),
-            default: Some(30.0),
-        });
-
-        assert_eq!(
-            serde_json::to_value(schema).expect("numeric elicitation schema must serialize"),
-            json!({
-                "type": expected_type,
-                "minimum": expected_minimum,
-                "maximum": expected_maximum,
-                "default": expected_default,
-            })
-        );
+        let schema: McpElicitationPrimitiveSchema = serde_json::from_value(input).unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap(), expected);
     }
 }
 
@@ -3008,6 +3038,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -3026,6 +3057,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
                 "runtimeStatus": null,
                 "pluginId": null,
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverInfo": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
@@ -3063,6 +3095,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -3147,6 +3180,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
             runtime_status: None,
             plugin_id: Some("lookup@test".to_string()),
             http_origin: None,
+            http_url: None,
             server_info: Some(McpServerInfo {
                 name: "lookup-server".to_string(),
                 title: None,
@@ -3172,6 +3206,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
                 "runtimeStatus": null,
                 "pluginId": "lookup@test",
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
                 "serverInfo": {

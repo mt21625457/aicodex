@@ -119,13 +119,19 @@ export class Thread {
   async run(input: Input, turnOptions: TurnOptions = {}): Promise<Turn> {
     const generator = this.runStreamedInternal(input, turnOptions);
     const items: ThreadItem[] = [];
-    let finalResponse: string = "";
+    let finalResponse: string | undefined;
+    let unclassifiedResponse = "";
     let usage: Usage | null = null;
     let turnFailure: ThreadError | null = null;
     for await (const event of generator) {
       if (event.type === "item.completed") {
         if (event.item.type === "agent_message") {
-          finalResponse = event.item.text;
+          if (event.item.phase === "final_answer") {
+            finalResponse = event.item.text;
+          } else if (event.item.phase === undefined) {
+            // Older CLIs did not report a phase.
+            unclassifiedResponse = event.item.text;
+          }
         }
         items.push(event.item);
       } else if (event.type === "turn.completed") {
@@ -138,7 +144,7 @@ export class Thread {
     if (turnFailure) {
       throw new Error(turnFailure.message);
     }
-    return { items, finalResponse, usage };
+    return { items, finalResponse: finalResponse ?? unclassifiedResponse, usage };
   }
 }
 

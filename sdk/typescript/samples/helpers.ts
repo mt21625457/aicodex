@@ -1,8 +1,9 @@
-import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function codexPathOverride() {
+  const binaryName = process.platform === "win32" ? "aicodex.exe" : "aicodex";
   return (
     process.env.CODEX_EXECUTABLE ??
-    path.join(process.cwd(), "..", "..", "codex-rs", "target", "debug", "codex")
+    fileURLToPath(new URL(`../../../codex-rs/target/debug/${binaryName}`, import.meta.url))
   );
 }

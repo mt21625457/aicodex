@@ -18,6 +18,7 @@ Scenario: A live MCP denial and a direct approval render the same action; neithe
     [04] <tools>
         Deferred tool namespaces:
         - mcp__codex_apps__calendar: Plan events and manage your calendar.
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:
@@ -111,6 +112,7 @@ Scenario: A live MCP denial and a direct approval render the same action; neithe
     [04] <tools>
         Deferred tool namespaces:
         - mcp__codex_apps__calendar: Plan events and manage your calendar.
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:

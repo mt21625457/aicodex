@@ -3,6 +3,8 @@ use super::thread_input::can_accept_direct_input;
 use super::*;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
 use codex_app_server_protocol::ReviewDelivery as ApiReviewDelivery;
+use codex_app_server_protocol::ThreadEnvironmentAttachParams;
+use codex_app_server_protocol::ThreadEnvironmentAttachResponse;
 use codex_app_server_protocol::ThreadGuardianAssessment;
 use codex_app_server_protocol::ThreadGuardianReviewParams;
 use codex_app_server_protocol::ThreadGuardianReviewResponse;
@@ -216,7 +218,7 @@ impl TurnRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
         self.config_manager
-            .check_thread_model_provider(thread.config().await.as_ref())
+            .check_thread_model_provider(thread.provider_config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
         match self
@@ -313,6 +315,36 @@ impl TurnRequestProcessor {
         self.thread_settings_update_inner(request_id, params)
             .await
             .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_environment_attach(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadEnvironmentAttachParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        let environment = resolve_turn_environment_requests(
+            self.thread_manager.as_ref(),
+            Some(vec![TurnEnvironmentParams {
+                environment_id: params.environment_id,
+                cwd: params.cwd,
+                runtime_workspace_roots: None,
+            }]),
+        )?
+        .and_then(|mut requests| requests.pop())
+        .ok_or_else(|| internal_error("missing resolved environment for attach"))?;
+        thread
+            .attach_environment(
+                params.turn_id,
+                environment,
+                self.request_trace_context(request_id).await,
+            )
+            .await
+            .map_err(|err| match err.details() {
+                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+                _ => internal_error(format!("failed to attach environment: {err}")),
+            })?;
+        Ok(Some(ThreadEnvironmentAttachResponse {}.into()))
     }
 
     pub(crate) async fn turn_settings_update(
@@ -647,8 +679,9 @@ impl TurnRequestProcessor {
                 .inspect_err(|error| {
                     self.track_error_response(&request_id, error, /*error_type*/ None);
                 })?;
-        self.config_manager
-            .check_thread_model_provider(thread.config().await.as_ref())
+        let requirements = self
+            .config_manager
+            .check_thread_model_provider(thread.provider_config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
         if let Some(tool_output) = &params.tool_output {
@@ -767,6 +800,7 @@ impl TurnRequestProcessor {
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
+                Some(&requirements),
                 ThreadSettingsBuildParams {
                     method: if start_if_idle {
                         "turn/startIfIdle"
@@ -885,6 +919,7 @@ impl TurnRequestProcessor {
             .await;
         let turn = Turn {
             id: turn_id,
+            client_turn_id: None,
             root_turn_id: Some(root_turn_id),
             items: vec![],
             items_view: TurnItemsView::NotLoaded,
@@ -959,6 +994,7 @@ impl TurnRequestProcessor {
     async fn build_thread_settings_overrides(
         &self,
         thread: &CodexThread,
+        requirements: Option<&codex_config::ConfigRequirementsToml>,
         params: ThreadSettingsBuildParams,
     ) -> Result<codex_protocol::protocol::ThreadSettingsOverrides, JSONRPCErrorError> {
         let ThreadSettingsBuildParams {
@@ -1015,10 +1051,66 @@ impl TurnRequestProcessor {
             approval_policy.map(codex_app_server_protocol::AskForApproval::to_core);
         let approvals_reviewer =
             approvals_reviewer.map(codex_app_server_protocol::ApprovalsReviewer::to_core);
-        let sandbox_policy = sandbox_policy
-            .map(|policy| policy.try_to_core())
-            .transpose()
-            .map_err(|err| invalid_request(format!("invalid sandboxPolicy: {err}")))?;
+        let sandbox_policy = if let Some(mut policy) = sandbox_policy {
+            let requirements = match requirements {
+                Some(requirements) => requirements,
+                None => &self
+                    .config_manager
+                    .load_managed_requirements()
+                    .await
+                    .map_err(|err| config_load_error(&err))?,
+            };
+            if ConfigManager::legacy_profile_id(requirements, &policy)?.is_some()
+                && let codex_app_server_protocol::SandboxPolicy::WorkspaceWrite {
+                    writable_roots,
+                    ..
+                } = &mut policy
+                && !writable_roots.is_empty()
+            {
+                let selections;
+                let (id, roots) = match &environment_requests {
+                    Some(requests) => requests
+                        .environment_requests
+                        .as_slice()
+                        .as_array()
+                        .map(|[env]| (&env.environment_id, &env.workspace_roots)),
+                    None => {
+                        selections = thread.environment_selections().await;
+                        selections
+                            .as_slice()
+                            .as_array()
+                            .map(|[env]| (&env.environment_id, &env.workspace_roots))
+                    }
+                }
+                .ok_or_else(|| {
+                    invalid_request("sandboxPolicy.writableRoots requires one selected environment")
+                })?;
+                // The legacy response can expand /var to /private/var. Only
+                // resolve system aliases for local roots, never mutable symlinks.
+                let aliases = roots
+                    .iter()
+                    .filter(|_| id == LOCAL_ENVIRONMENT_ID)
+                    .filter_map(|root| root.to_abs_path().ok()?.normalize_system_aliases().ok())
+                    .map(|root| PathUri::from_abs_path(&root))
+                    .collect::<Vec<_>>();
+                if writable_roots.iter().any(|root| {
+                    root.to_inferred_path_uri()
+                        .is_none_or(|path| !roots.contains(&path) && !aliases.contains(&path))
+                }) {
+                    return Err(invalid_request(
+                        "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                    ));
+                }
+                // Echoed folders must follow the environment, not become absolute grants.
+                writable_roots.clear();
+            }
+            let policy = policy
+                .try_to_core()
+                .map_err(|err| invalid_request(format!("invalid sandboxPolicy: {err}")))?;
+            Some(policy)
+        } else {
+            None
+        };
         let (permission_profile, active_permission_profile, profile_workspace_roots) =
             if let Some(permissions) = permissions {
                 let Some(snapshot) = snapshot.as_ref() else {
@@ -1036,6 +1128,17 @@ impl TurnRequestProcessor {
                     .load_permission_config_for_thread(&thread_config, cwd, permissions)
                     .await
                     .map_err(|error| config_load_error(&error))?;
+                if requirements.is_some_and(|checked| {
+                    let resolved = config.config_layer_stack.requirements_toml();
+                    checked.model_provider != resolved.model_provider
+                        || checked.model_providers != resolved.model_providers
+                        || checked.allowed_model_providers != resolved.allowed_model_providers
+                        || checked.chatgpt_base_url != resolved.chatgpt_base_url
+                }) {
+                    return Err(invalid_request(
+                        "provider requirements changed during turn/start, please retry",
+                    ));
+                }
                 // Startup config is allowed to fall back when requirements
                 // disallow a configured profile. An explicit settings update
                 // is different: reject it before accepting the request.
@@ -1054,19 +1157,44 @@ impl TurnRequestProcessor {
             } else {
                 (None, None, None)
             };
-        let model_provider = super::remap_oauth_gateway_provider_for_deepseek(
-            model.as_deref(),
-            model_provider,
-            self.config.model_provider_id.as_str(),
-        );
-        let model_provider = if let Some(provider_id) = model_provider {
-            let config = thread.config().await;
-            if !config.model_providers.contains_key(&provider_id) {
-                return Err(invalid_request(format!(
-                    "invalid thread settings override: model provider `{provider_id}` not found"
-                )));
+        // StepSettings::apply prefers the complete collaboration mode over a
+        // sparse model update. Route and validate the model core will use.
+        let selected_model = collaboration_mode
+            .as_ref()
+            .map(CollaborationMode::model)
+            .or(model.as_deref());
+        let model_provider = if selected_model.is_some() || model_provider.is_some() {
+            let mut config = thread.provider_config().await;
+            let selected = super::remap_oauth_gateway_provider_for_deepseek(
+                selected_model,
+                model_provider,
+                &config.model_provider_id,
+            );
+            if let Some(provider_id) = &selected {
+                // Core switches routes from the retained provider map. Check the
+                // selected definition against the same policy as the current one.
+                if provider_id != &config.model_provider_id {
+                    let provider = config.model_providers.get(provider_id).cloned().ok_or_else(|| {
+                        invalid_request(format!(
+                            "invalid thread settings override: model provider `{provider_id}` not found"
+                        ))
+                    })?;
+                    let target = Arc::make_mut(&mut config);
+                    target.model_provider_id = provider_id.clone();
+                    target.model_provider = provider;
+                }
+                let requirements = match requirements {
+                    Some(requirements) => requirements,
+                    None => &self
+                        .config_manager
+                        .load_managed_requirements()
+                        .await
+                        .map_err(|err| config_load_error(&err))?,
+                };
+                ConfigManager::validate_provider_route(requirements, &config)
+                    .map_err(|err| config_load_error(&err))?;
             }
-            Some(provider_id)
+            selected
         } else {
             None
         };
@@ -1144,6 +1272,7 @@ impl TurnRequestProcessor {
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
+                /*requirements*/ None,
                 ThreadSettingsBuildParams {
                     method: "thread/settings/update",
                     disabled_plugin_ids: params.disabled_plugin_ids,
@@ -1268,7 +1397,7 @@ impl TurnRequestProcessor {
                 self.track_error_response(request_id, error, /*error_type*/ None);
             })?;
         self.config_manager
-            .check_thread_model_provider(thread.config().await.as_ref())
+            .check_thread_model_provider(thread.provider_config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
 
@@ -1637,6 +1766,7 @@ impl TurnRequestProcessor {
 
         Turn {
             id: turn_id,
+            client_turn_id: None,
             root_turn_id: None,
             items,
             items_view: TurnItemsView::NotLoaded,
@@ -1674,21 +1804,28 @@ impl TurnRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         parent_thread: Arc<CodexThread>,
+        checked_config: Arc<Config>,
         prompt: &str,
     ) -> Result<ReviewStartResponse, JSONRPCErrorError> {
         // The legacy fork needs full history. Paginated threads require a bounded fork path.
+        let snapshot = parent_thread.configured_snapshot().await;
         if matches!(
-            parent_thread.configured_snapshot().await.history_mode,
+            snapshot.history_mode,
             codex_protocol::protocol::ThreadHistoryMode::Paginated
         ) {
             return Err(invalid_request(
                 "paginated threads do not support detached review",
             ));
         }
-        let mut config = parent_thread.config().await.as_ref().clone();
-        if let Some(review_model) = &config.review_model {
-            config.model = Some(review_model.clone());
+        // The model and provider ID come from a single session snapshot. Never
+        // combine a concurrent route switch with the previously checked route.
+        if snapshot.model_provider_id != checked_config.model_provider_id {
+            return Err(invalid_request(
+                "model provider changed during review/start, please retry",
+            ));
         }
+        let mut config = Arc::unwrap_or_clone(checked_config);
+        config.model = Some(config.review_model.clone().unwrap_or(snapshot.model));
 
         let parent_trace = self.request_trace_context(request_id).await;
         let NewThread {
@@ -1798,8 +1935,9 @@ impl TurnRequestProcessor {
         } = params;
 
         let (_, parent_thread) = self.load_thread(&thread_id).await?;
+        let checked_config = parent_thread.provider_config().await;
         self.config_manager
-            .check_thread_model_provider(parent_thread.config().await.as_ref())
+            .check_thread_model_provider(&checked_config)
             .await
             .map_err(|error| config_load_error(&error))?;
         let (review_request, display_text, target_prompt) =
@@ -1827,7 +1965,7 @@ impl TurnRequestProcessor {
                 if actual_chars > MAX_USER_INPUT_TEXT_CHARS {
                     return Err(Self::input_too_large_error(actual_chars));
                 }
-                self.start_detached_review(request_id, parent_thread, &prompt)
+                self.start_detached_review(request_id, parent_thread, checked_config, &prompt)
                     .await
             }
         }

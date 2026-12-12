@@ -1,12 +1,35 @@
 """保护 SDK 测试的认证写入边界；所有宿主数据均由临时 canary 模拟。"""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 from app_server_harness import AppServerHarness
 
 from openai_codex import Codex
+
+
+def test_harness_excludes_ambient_auth_even_when_identity_markers_are_empty(
+    tmp_path, monkeypatch
+) -> None:
+    ambient = {
+        "OPENAI_API_KEY": "fixture-key",
+        "CODEX_API_KEY": "fixture-key",
+        "CODEX_ACCESS_TOKEN": "fixture-token",
+        "OPENAI_FEDERATION_RULE_ID": "",
+        "OPENAI_IDENTITY_TOKEN_FILE": "fixture-file",
+        "OPENAI_IDENTITY_TOKEN_SOURCE": "spiffe",
+        "OPENAI_SPIFFE_AUDIENCE": "fixture-audience",
+        "OPENAI_SPIFFE_ID": "fixture-id",
+        "OPENAI_WORKLOAD_IDENTITY_CONTEXT": "fixture-context",
+        "SPIFFE_ENDPOINT_SOCKET": "fixture-socket",
+    }
+    for key, value in ambient.items():
+        monkeypatch.setenv(key, value)
+    with AppServerHarness(tmp_path):
+        assert [key for key in ambient if key in os.environ] == []
+    assert {key: os.environ[key] for key in ambient} == ambient
 
 
 def test_api_key_login_preserves_ambient_home(tmp_path, monkeypatch) -> None:

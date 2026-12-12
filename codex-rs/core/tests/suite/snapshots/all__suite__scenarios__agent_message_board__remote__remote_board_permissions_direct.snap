@@ -7,18 +7,18 @@ Scenario: Permission discovery preserves legacy output, exposes reply-only acces
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=f96e12ed5d05525d):
-        - namespace/functions; hash=c39a9fd756ad9f5b
+00:additional_tools/developer (4; hash=321de9004a40258a):
+        - namespace/functions; hash=0fd0b8b78d51899b
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - function/request_user_input_async
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=a80435c7a3a3943f
           - function/curr_time
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=d6e6bd5f1d27240b
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=fd9ff0f6d91f5220
           - function/create_channel
           - function/followup_task
           - function/get_channels
@@ -34,13 +34,18 @@ Scenario: Permission discovery preserves legacy output, exposes reply-only acces
           - function/subscribe
           - function/unsubscribe
           - function/wait_agent
+        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=0b1310f523e8d5fb
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[2]:
+02:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:

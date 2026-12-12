@@ -129,6 +129,91 @@ fn entry_caps_bound_required_and_optional_text_preserving_metadata_and_opaque_pa
 }
 
 #[test]
+fn elastic_reasoning_is_delivered_whole_or_omitted() {
+    const ENTRY_TOKENS: usize = 128;
+    let text = "reasoning evidence with a material middle. ".repeat(250);
+    let limit = ElasticSectionLimits::new(ENTRY_TOKENS, ENTRY_TOKENS).unwrap();
+    let make_config = |limit| {
+        crate::budget::tests::complete_minimum_budget(ElasticBudgetConfig {
+            sections: [(ElasticSection::TranscriptMessages, limit)].into(),
+            ..Default::default()
+        })
+    };
+    let roomy = make_config(limit);
+    let tight = make_config(limit.with_max_total_section_tokens(ENTRY_TOKENS).unwrap());
+    let budget = crate::RequestBudget {
+        max_input_tokens: 100_000,
+        existing_context_tokens: 0,
+    };
+    for format in [TranscriptFormat::Line, TranscriptFormat::Json] {
+        let record = TranscriptRecord::new(
+            &ConversationTranscriptEntryKind::Reasoning,
+            /*index*/ 1,
+            text.clone(),
+            /*retained_source_order*/ None,
+            format,
+            "\n",
+        );
+        let expected = record.to_string();
+        let context = ComposedContext {
+            sections: vec![SectionOutput {
+                id: "conversation_transcript",
+                delivery: SectionDelivery::UserContent(vec![Budgeted::optional(
+                    record.into(),
+                    BudgetPriority::Commentary,
+                )]),
+            }],
+            ..Default::default()
+        };
+
+        let delivered = context
+            .clone()
+            .prepare_elastic_entries(&roomy)
+            .unwrap()
+            .enforce_budget(budget, "omitted".to_owned())
+            .unwrap();
+        let SectionDelivery::UserContent(items) = &delivered.sections[0].delivery else {
+            panic!("expected transcript");
+        };
+        let [item] = items.as_slice() else {
+            panic!("expected a single reasoning record");
+        };
+        let content = match &item.content {
+            SectionContent::Other(content) => content,
+            SectionContent::Transcript(record) => &record.rendered().content,
+        };
+        assert!(
+            matches!(content, ContentItem::InputText { text } if text == &expected),
+            "{format:?} delivered only a fragment of the reasoning record"
+        );
+        assert_eq!(delivered.truncated, crate::TruncatedBytes::default());
+
+        let omitted = context
+            .prepare_elastic_entries(&tight)
+            .unwrap()
+            .enforce_budget(budget, "omitted".to_owned())
+            .unwrap();
+        assert!(matches!(
+            &omitted.sections[0].delivery,
+            SectionDelivery::UserContent(items) if items.is_empty()
+        ));
+        assert!(
+            omitted
+                .sections
+                .iter()
+                .any(|section| section.id == "budget_omission")
+        );
+        assert_eq!(
+            omitted.truncated,
+            crate::TruncatedBytes {
+                per_item: Default::default(),
+                holistic: [(ElasticSection::TranscriptMessages, expected.len())].into(),
+            }
+        );
+    }
+}
+
+#[test]
 fn dropping_a_capped_tool_result_charges_only_the_remaining_bytes() {
     let text = "évidence ".repeat(1000);
     let item = Budgeted::optional(SectionContent::from(text.clone()), BudgetPriority::Tool);

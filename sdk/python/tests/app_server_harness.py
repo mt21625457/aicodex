@@ -16,6 +16,20 @@ from openai_codex import CodexConfig
 Json = dict[str, Any]
 
 
+_AUTH_ENV = (
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
+    "OPENAI_SPIFFE_AUDIENCE",
+    "OPENAI_SPIFFE_ID",
+    "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+    "SPIFFE_ENDPOINT_SOCKET",
+)
+
+
 @dataclass(frozen=True)
 class CapturedResponsesRequest:
     """Recorded request sent by app-server to the mock Responses API."""
@@ -219,12 +233,19 @@ class AppServerHarness:
         self.workspace.mkdir()
         self.responses.__enter__()
         self._write_config()
+        # The SDK overlays config.env on os.environ at launch. Even an empty
+        # workload identity marker selects that login path, so remove the keys.
+        self._auth_env = {key: os.environ.pop(key) for key in _AUTH_ENV if key in os.environ}
         return self
 
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
-        self.responses.__exit__(_exc_type, _exc, _tb)
-        shutil.rmtree(self.codex_home, ignore_errors=True)
-        shutil.rmtree(self.workspace, ignore_errors=True)
+        try:
+            self.responses.__exit__(_exc_type, _exc, _tb)
+            shutil.rmtree(self.codex_home, ignore_errors=True)
+            shutil.rmtree(self.workspace, ignore_errors=True)
+        finally:
+            os.environ.update(self._auth_env)
+            self._auth_env.clear()
 
     def app_server_config(self, *, use_installed_runtime: bool = False) -> CodexConfig:
         """Select the test runtime and isolate its configuration and authentication."""
@@ -453,7 +474,9 @@ def ev_output_text_delta(delta: str) -> Json:
     }
 
 
-def ev_function_call(call_id: str, name: str, arguments: str) -> Json:
+def ev_function_call(
+    call_id: str, name: str, arguments: str, *, namespace: str | None = None
+) -> Json:
     """Return a completed function-call output item."""
     return {
         "type": "response.output_item.done",
@@ -461,6 +484,7 @@ def ev_function_call(call_id: str, name: str, arguments: str) -> Json:
             "type": "function_call",
             "call_id": call_id,
             "name": name,
+            **({"namespace": namespace} if namespace is not None else {}),
             "arguments": arguments,
         },
     }

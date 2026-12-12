@@ -107,7 +107,28 @@ async fn grok_budget_limited_goal_allows_new_user_tool_turn(mode: FollowUpMode) 
     )
     .await??;
     assert_eq!(completed.turn.status, TurnStatus::Interrupted);
-    assert_eq!(response_mock.requests().len(), 2);
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 2);
+    let first_request = requests[0].body_json();
+    let tools = first_request["tools"].as_array().context("Grok tools")?;
+    for name in ["create_goal", "get_goal", "update_goal"] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["type"] == "function" && tool["name"] == name)
+        );
+    }
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["type"] == "namespace" && tool["name"] == "goals")
+    );
+    let calls = requests[1].inputs_of_type("function_call");
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["name"] == "create_goal" && call["namespace"].is_null())
+    );
     let request_id = app
         .send_raw_request("thread/goal/get", Some(json!({"threadId": thread.id})))
         .await?;

@@ -35,6 +35,7 @@ use crate::config_types::Verbosity;
 use crate::protocol::MultiAgentVersion;
 
 mod access_programs;
+mod catalog_selection;
 mod incremental_tools;
 pub use incremental_tools::IncrementalToolMessages;
 #[path = "openai_models/memento_v2.rs"]
@@ -62,6 +63,8 @@ mod reasoning_effort;
 pub use access_programs::DaybreakAvailability;
 pub use access_programs::ModelAccessPrograms;
 pub use access_programs::SavedDaybreakChoice;
+pub use catalog_selection::ensure_reasoning_effort_supported;
+pub use catalog_selection::find_model;
 pub use guardian_v2::AsyncClassifierMode;
 pub use guardian_v2::GuardianV2ModelConfig;
 pub use guardian_v2::GuardianV2TranscriptModelConfig;
@@ -496,6 +499,9 @@ pub struct ModelInfo {
     pub input_modalities: Vec<InputModality>,
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Opt in to the message_user namespace and tool search for asynchronous messaging.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_message_user_tools: bool,
     /// Whether experimental context management may be activated at session startup.
     #[serde(default)]
     pub supports_experimental_context: bool,
@@ -535,6 +541,9 @@ pub struct ModelInfo {
     /// Select structured ALL_TOOLS entries; when absent, preserve the runtime feature setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_all_tools_schema: Option<bool>,
+    /// Abbreviate host skill paths when enabled. If absent, use the runtime feature setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_skill_paths: Option<bool>,
 }
 
 /// Where model metadata was obtained during local catalog resolution.
@@ -641,6 +650,9 @@ impl ModelInfo {
 /// retained for model catalog compatibility.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelMessages {
+    /// Optional time budget for each root Persistent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_turn_budget: Option<PersistentTurnBudget>,
     /// Model-owned Apps usage guidance, subject to existing Apps availability and authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<AppsMessages>,
@@ -670,6 +682,26 @@ pub struct ModelMessages {
     /// Replacement confirmation-policy documents forwarded in actor MCP request metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_policies: Option<ConfirmationPolicies>,
+}
+
+/// Instructions and duration for one root Persistent turn.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
+pub struct PersistentTurnBudget {
+    /// Body enclosed in `<developer_instructions>` for this turn.
+    pub instructions: CodexCachedStr,
+    /// Text following the tagged instructions. `{{ deadline }}` expands to a UTC timestamp.
+    pub deadline_template: CodexCachedStr,
+    pub budget_seconds: u32,
+    /// Renew the deadline on the first model request at least this many seconds after
+    /// the turn started or last renewed. Missing, null, or zero keeps the deadline fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_interval_seconds: Option<u32>,
+}
+
+impl PersistentTurnBudget {
+    pub fn effective_refresh_interval_seconds(&self) -> Option<u32> {
+        self.refresh_interval_seconds.filter(|seconds| *seconds > 0)
+    }
 }
 
 /// Literal model-owned Apps guidance inside the existing developer fragment markers.
@@ -942,6 +974,9 @@ pub struct CollaborationModeMessages {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct AutoReviewMessages {
+    /// When set, synchronous reviews deny at or above this probability (0–10,000 basis points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_threshold_basis_points: Option<u16>,
     pub policy: Option<CodexCachedStr>,
     pub policy_template: Option<CodexCachedStr>,
     /// Extra developer policy for `node_repl` and `cua_repl` reviews.
@@ -1066,8 +1101,21 @@ struct ModelInfoWithLegacyBaseInstructionsRef<'a> {
 struct ModelInfoWithLegacyBaseInstructions {
     #[serde(default)]
     base_instructions: Option<CodexCachedStr>,
+    // Some catalog producers emit both spellings. Capture them separately before flattening into
+    // ModelInfo so an alias does not shadow or collide with the canonical value.
+    #[serde(default, deserialize_with = "deserialize_present_bool")]
+    supports_reasoning_summary_parameter: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present_bool")]
+    supports_reasoning_summaries: Option<bool>,
     #[serde(flatten)]
     model: ModelInfo,
+}
+
+fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 /// Serializes catalog models with the deprecated top-level instruction field required by older
@@ -1121,8 +1169,13 @@ where
         .map(|legacy_model| {
             let ModelInfoWithLegacyBaseInstructions {
                 base_instructions,
+                supports_reasoning_summary_parameter,
+                supports_reasoning_summaries,
                 mut model,
             } = legacy_model;
+            model.supports_reasoning_summary_parameter = supports_reasoning_summary_parameter
+                .or(supports_reasoning_summaries)
+                .unwrap_or(model.supports_reasoning_summary_parameter);
             if let Some(base_instructions) = base_instructions
                 && model
                     .model_messages
@@ -1303,6 +1356,7 @@ mod tests {
             experimental_supported_tools: vec![],
             input_modalities: default_input_modalities(),
             supports_search_tool: false,
+            deferred_message_user_tools: false,
             supports_experimental_context: false,
             use_responses_lite: false,
             supports_reasoning_effort_updates: false,
@@ -1316,6 +1370,7 @@ mod tests {
             multi_agent_reasoning_effort: None,
             multi_agent_tools_in_code_mode: None,
             code_mode_all_tools_schema: None,
+            compress_skill_paths: None,
         }
     }
     #[test]
@@ -1595,6 +1650,7 @@ mod tests {
         assert_eq!(
             missing_template.auto_review,
             Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: None,
                 node_repl_policy: None,
@@ -1605,6 +1661,7 @@ mod tests {
         assert_eq!(
             empty_template.auto_review,
             Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: Some("".into()),
                 node_repl_policy: Some("".into()),
@@ -1830,6 +1887,43 @@ mod tests {
     }
 
     #[test]
+    fn models_response_prefers_canonical_reasoning_summary_capability() {
+        for (canonical, legacy, expected) in [
+            (None, None, true),
+            (None, Some(false), false),
+            (Some(false), None, false),
+            (Some(true), Some(true), true),
+            (Some(false), Some(true), false),
+            (Some(true), Some(false), true),
+        ] {
+            let mut value = serde_json::to_value(ModelsResponse {
+                models: vec![test_model(/*spec*/ None)],
+            })
+            .expect("serialize models response");
+            if let Some(canonical) = canonical {
+                value["models"][0]["supports_reasoning_summary_parameter"] = canonical.into();
+            }
+            if let Some(legacy) = legacy {
+                value["models"][0]["supports_reasoning_summaries"] = legacy.into();
+            }
+
+            let response: ModelsResponse =
+                serde_json::from_value(value).expect("deserialize model capability");
+            assert_eq!(
+                response.models[0].supports_reasoning_summary_parameter,
+                expected
+            );
+            let serialized = serde_json::to_value(response).expect("serialize models response");
+            let model = &serialized["models"][0];
+            assert!(model.get("supports_reasoning_summaries").is_none());
+            assert_eq!(
+                model.get("supports_reasoning_summary_parameter"),
+                (!expected).then_some(&serde_json::Value::Bool(false))
+            );
+        }
+    }
+
+    #[test]
     fn models_response_rejects_model_without_instruction_source() {
         let mut value = serde_json::to_value(ModelsResponse {
             models: vec![test_model(/*spec*/ None)],
@@ -1873,6 +1967,34 @@ mod tests {
     }
 
     #[test]
+    fn persistent_deadline_renewal_requires_a_positive_catalog_interval() {
+        for (duration, interval, expected) in [
+            (86_400, None, None),
+            (86_400, Some(0), None),
+            (3600, Some(900), Some(900)),
+        ] {
+            let mut value = serde_json::json!({
+                "instructions": "Check the report.",
+                "deadline_template": "Finish by {{ deadline }}.",
+                "budget_seconds": duration,
+            });
+            if let Some(seconds) = interval {
+                value["refresh_interval_seconds"] = seconds.into();
+            }
+            let budget: PersistentTurnBudget = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(budget.effective_refresh_interval_seconds(), expected);
+            assert_eq!(serde_json::to_value(&budget).unwrap(), value);
+            if interval.is_none() {
+                value["refresh_interval_seconds"] = serde_json::Value::Null;
+                assert_eq!(
+                    serde_json::from_value::<PersistentTurnBudget>(value).unwrap(),
+                    budget
+                );
+            }
+        }
+    }
+
+    #[test]
     fn models_response_prefers_template_and_preserves_message_siblings() {
         let messages = ModelMessages {
             apps: Some(AppsMessages {
@@ -1881,6 +2003,12 @@ mod tests {
             plugins: None,
             content_filter_guidance: Some("Offer a permitted alternative.".into()),
             persistent_instructions: Some("Persistent catalog instructions".into()),
+            persistent_turn_budget: Some(PersistentTurnBudget {
+                instructions: "Check the report.".into(),
+                deadline_template: "Finish by {{ deadline }}.".into(),
+                budget_seconds: 3600,
+                refresh_interval_seconds: Some(1800),
+            }),
             tools: Some(ToolMessages {
                 send_user_message_async: Some(ToolMessage {
                     description: Some("Catalog description".into()),
@@ -1914,6 +2042,7 @@ mod tests {
                 plan: Some("plan collaboration".into()),
             }),
             auto_review: Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: None,
                 node_repl_policy: None,

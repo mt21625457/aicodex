@@ -123,6 +123,7 @@ async fn budget_context_follows_persisted_status_without_changing_goal() -> anyh
         thread_id,
         GoalExtensionConfig {
             enabled: false,
+            deferred: false,
             max_goal_token_budget: None,
         },
     )

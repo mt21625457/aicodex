@@ -265,6 +265,7 @@ mod tests {
         let rollout_items = vec![
             RolloutItem::EventMsg(EventMsg::TurnStarted(
                 codex_protocol::protocol::TurnStartedEvent {
+                    client_turn_id: None,
                     turn_attribution: None,
                     root_turn_id: None,
                     turn_id: "persisted-turn-id".to_string(),
@@ -365,6 +366,7 @@ mod tests {
         items.extend(token_usage_history());
         items.push(RolloutItem::EventMsg(EventMsg::TurnStarted(
             TurnStartedEvent {
+                client_turn_id: None,
                 turn_attribution: None,
                 root_turn_id: None,
                 turn_id: "explicit-turn".to_string(),
@@ -387,6 +389,7 @@ mod tests {
         items.push(usage());
         items.push(RolloutItem::EventMsg(EventMsg::TurnAborted(
             TurnAbortedEvent {
+                client_turn_id: None,
                 root_turn_id: None,
                 turn_id: Some("explicit-turn".to_string()),
                 reason: TurnAbortReason::Replaced,

@@ -19,6 +19,7 @@ fn composed_role_is_bounded_after_runtime_guidance_is_added() {
         version: codex_protocol::protocol::MultiAgentVersion::V2,
         omit_update_plan_instructions: false,
         max_concurrency: 4,
+        config_tools_enabled: false,
         wait_agent_enabled: true,
         expose_model_overrides: true,
     };

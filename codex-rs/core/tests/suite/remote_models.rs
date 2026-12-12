@@ -395,6 +395,17 @@ async fn grok_remote_model_exposes_plain_multi_agent_v2_tools() -> Result<()> {
         /*priority*/ 1_000,
     );
     remote_model.multi_agent_version = None;
+    remote_model.deferred_message_user_tools = true;
+    remote_model
+        .supported_reasoning_levels
+        .push(ReasoningEffortPreset {
+            effort: ReasoningEffort::Persistent,
+            description: "Persistent".to_string(),
+        });
+    remote_model.experimental_supported_tools = vec![
+        "request_user_input_async".to_string(),
+        "send_message_to_user_async".to_string(),
+    ];
     mount_models_once(
         &server,
         ModelsResponse {
@@ -411,6 +422,7 @@ async fn grok_remote_model_exposes_plain_multi_agent_v2_tools() -> Result<()> {
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
             config.model = Some(requested_model.to_string());
+            config.model_reasoning_effort = Some(ReasoningEffort::Persistent);
         })
         .build(&server)
         .await?;
@@ -430,6 +442,10 @@ async fn grok_remote_model_exposes_plain_multi_agent_v2_tools() -> Result<()> {
     wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
 
     let request = response_mock.single_request();
+    assert!(request.message_input_texts("developer").iter().any(|text| {
+        text.starts_with("<persistent_mode>")
+            && text.contains("via functions.send_message_to_user_async")
+    }));
     let request_body = request.body_json();
     let tools = request_body["tools"]
         .as_array()
@@ -441,6 +457,9 @@ async fn grok_remote_model_exposes_plain_multi_agent_v2_tools() -> Result<()> {
         "wait_agent",
         "interrupt_agent",
         "list_agents",
+        "request_user_input",
+        "request_user_input_async",
+        "send_message_to_user_async",
     ] {
         assert!(
             tools.iter().any(|tool| {
@@ -450,10 +469,14 @@ async fn grok_remote_model_exposes_plain_multi_agent_v2_tools() -> Result<()> {
         );
     }
     assert!(
-        !tools
-            .iter()
-            .any(|tool| tool["type"] == "namespace" && tool["name"] == "collaboration"),
-        "Grok must not receive the unsupported collaboration namespace: {tools:?}"
+        !tools.iter().any(|tool| {
+            tool["type"] == "namespace"
+                && matches!(
+                    tool["name"].as_str(),
+                    Some("collaboration" | "message_user" | "goals")
+                )
+        }),
+        "Grok needs top-level collaboration, messaging, and goal functions: {tools:?}"
     );
 
     Ok(())
@@ -987,6 +1010,7 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1000,6 +1024,7 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1264,6 +1289,7 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1277,6 +1303,7 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1855,6 +1882,7 @@ fn test_remote_model_with_policy(
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1868,6 +1896,7 @@ fn test_remote_model_with_policy(
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),

@@ -21,6 +21,10 @@ pub use codex_core::test_support::TestCodexResponsesRequestKind;
 pub use codex_core::test_support::responses_metadata;
 pub use codex_exec_server::LOCAL_FS;
 use codex_features::Feature;
+use codex_protocol::request_permissions::RequestPermissionsEvent;
+use codex_protocol::request_permissions::RequestPermissionsResponse;
+use codex_protocol::request_user_input::RequestUserInputEvent;
+use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_utils_absolute_path::AbsolutePathBuf;
 pub use codex_utils_absolute_path::test_support::PathBufExt;
 pub use codex_utils_absolute_path::test_support::PathExt;
@@ -28,6 +32,7 @@ use regex_lite::Regex;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -335,7 +340,7 @@ fn default_test_overrides() -> ConfigOverrides {
 // starts. Use the CLI and sandbox binaries that Bazel provides as runfiles.
 pub fn exec_server_helper_exe() -> std::io::Result<PathBuf> {
     if cfg!(target_env = "musl")
-        && let Ok(exe) = codex_utils_cargo_bin::cargo_bin("codex")
+        && let Ok(exe) = codex_utils_cargo_bin::cargo_bin("aicodex")
     {
         return Ok(exe);
     }
@@ -373,6 +378,46 @@ where
 {
     use tokio::time::Duration;
     wait_for_event_with_timeout(codex, predicate, Duration::from_secs(1)).await
+}
+
+/// Answers a live request observed on this test thread.
+pub trait AnswerPrompt {
+    fn answer_question(
+        &self,
+        request: &RequestUserInputEvent,
+        response: RequestUserInputResponse,
+    ) -> impl Future<Output = codex_protocol::error::Result<()>> + Send;
+    fn answer_permissions(
+        &self,
+        request: &RequestPermissionsEvent,
+        response: RequestPermissionsResponse,
+    ) -> impl Future<Output = codex_protocol::error::Result<()>> + Send;
+}
+
+impl AnswerPrompt for Arc<CodexThread> {
+    async fn answer_question(
+        &self,
+        request: &RequestUserInputEvent,
+        response: RequestUserInputResponse,
+    ) -> codex_protocol::error::Result<()> {
+        self.question_reply(request)
+            .await
+            .expect("expected a live prompt")
+            .send(response)
+            .await
+    }
+
+    async fn answer_permissions(
+        &self,
+        request: &RequestPermissionsEvent,
+        response: RequestPermissionsResponse,
+    ) -> codex_protocol::error::Result<()> {
+        self.permissions_reply(request)
+            .await
+            .expect("expected a live prompt")
+            .send(response)
+            .await
+    }
 }
 
 pub async fn wait_for_successful_turn(codex: &CodexThread) {

@@ -50,6 +50,33 @@ describe("Codex", () => {
     }
   });
 
+  it("preserves message phases through exec and returns only the final answer", async () => {
+    const { url, close } = await startResponsesTestProxy({
+      responseBodies: [
+        sse(
+          responseStarted(),
+          assistantMessage("Working", "item_1", "commentary"),
+          assistantMessage("Draft", "item_2", "partial_answer"),
+          assistantMessage("Done", "item_3", "final_answer"),
+          responseCompleted(),
+        ),
+      ],
+    });
+    const { client, cleanup } = createMockClient(url);
+    try {
+      const result = await client.startThread().run("Describe the result");
+      expect(result.items).toMatchObject([
+        { type: "agent_message", text: "Working", phase: "commentary" },
+        { type: "agent_message", text: "Draft", phase: "partial_answer" },
+        { type: "agent_message", text: "Done", phase: "final_answer" },
+      ]);
+      expect(result.finalResponse).toBe("Done");
+    } finally {
+      cleanup();
+      await close();
+    }
+  });
+
   it("sends previous items when run is called twice", async () => {
     const { url, close, requests } = await startResponsesTestProxy({
       statusCode: 200,

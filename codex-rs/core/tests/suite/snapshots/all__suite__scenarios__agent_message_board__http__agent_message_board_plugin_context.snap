@@ -18,6 +18,7 @@ Scenario: A child posts through the HTTP MCP executable; its restarted parent di
     [04] <tools>
         Deferred tool namespaces:
         - mcp__codex_message_board
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
     <MULTI_AGENT_ROLE>
@@ -52,6 +53,7 @@ Scenario: A child posts through the HTTP MCP executable; its restarted parent di
     [04] <tools>
         Deferred tool namespaces:
         - mcp__codex_message_board
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
     <MULTI_AGENT_ROLE>

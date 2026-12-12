@@ -30,9 +30,11 @@ class PnpmLinksTest(unittest.TestCase):
     def repair(self, linker="hoisted"):
         with (
             patch.object(build.sys, "platform", "win32"),
-            patch.object(build, "run", return_value=subprocess.CompletedProcess(
-                [], 0, stdout=linker + "\n"
-            )),
+            patch.object(
+                build,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=linker + "\n"),
+            ),
         ):
             build.remove_legacy_pnpm_links()
 
@@ -109,10 +111,12 @@ class PnpmLinksTest(unittest.TestCase):
         with (
             patch.object(build, "node_available", return_value=True),
             patch.object(build, "pnpm_available", return_value=True),
-            patch.object(build, "remove_legacy_pnpm_links",
-                         side_effect=lambda: calls.append("repair")),
-            patch.object(build, "run",
-                         side_effect=lambda *a, **kw: calls.append(a[0])),
+            patch.object(
+                build,
+                "remove_legacy_pnpm_links",
+                side_effect=lambda: calls.append("repair"),
+            ),
+            patch.object(build, "run", side_effect=lambda *a, **kw: calls.append(a[0])),
         ):
             build.build_ts()
         self.assertEqual(calls, ["repair", ["pnpm", "install"]])

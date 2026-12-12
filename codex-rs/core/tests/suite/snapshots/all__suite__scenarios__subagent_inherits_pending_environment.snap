@@ -25,12 +25,16 @@ Scenario: A parent spawns a child before the selected environment is configured.
     - Before performing file edits of any kind, you provide updates explaining what edits you are making.
     - Tone of your updates must match your personality.
 
-01:message/developer[3]:
+01:message/developer[4]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <ENVIRONMENTS_INSTRUCTIONS>
+    [04] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
     You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
     <STANDARD_MULTI_AGENT_INSTRUCTIONS>
@@ -73,12 +77,16 @@ Scenario: A parent spawns a child before the selected environment is configured.
     - Before performing file edits of any kind, you provide updates explaining what edits you are making.
     - Tone of your updates must match your personality.
 
-01:message/developer[3]:
+01:message/developer[4]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <ENVIRONMENTS_INSTRUCTIONS>
+    [04] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
     You are an agent in a team of agents collaborating to complete a task.
     <STANDARD_MULTI_AGENT_INSTRUCTIONS>
@@ -128,12 +136,16 @@ Scenario: A parent spawns a child before the selected environment is configured.
     - Before performing file edits of any kind, you provide updates explaining what edits you are making.
     - Tone of your updates must match your personality.
 
-01:message/developer[3]:
+01:message/developer[4]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <ENVIRONMENTS_INSTRUCTIONS>
+    [04] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
     You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
     <STANDARD_MULTI_AGENT_INSTRUCTIONS>

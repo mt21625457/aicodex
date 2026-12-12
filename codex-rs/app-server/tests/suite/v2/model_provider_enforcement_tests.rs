@@ -130,7 +130,13 @@ async fn default_provider_change_preserves_saved_thread_route(restart: bool) -> 
         );
     }
     assert_eq!(requests.requests().len(), 2);
-    assert!(replacement.received_requests().await.unwrap().is_empty());
+    assert!(
+        replacement
+            .received_requests()
+            .await
+            .expect("replacement request recording enabled")
+            .is_empty()
+    );
     server.shutdown_gracefully().await?;
     Ok(())
 }

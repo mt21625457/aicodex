@@ -107,6 +107,7 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
         base: base.to_string(),
         omit_update_plan_instructions: false,
         max_concurrency: 2,
+        config_tools_enabled: false,
         wait_agent_enabled: false,
         expose_model_overrides: false,
     };
@@ -179,6 +180,7 @@ fn bounded_role_keeps_markers_and_tool_namespace() {
         version: codex_protocol::protocol::MultiAgentVersion::V2,
         omit_update_plan_instructions: false,
         max_concurrency: 4,
+        config_tools_enabled: false,
         wait_agent_enabled: true,
         expose_model_overrides: true,
     };

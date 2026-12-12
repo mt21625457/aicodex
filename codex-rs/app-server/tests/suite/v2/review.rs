@@ -490,8 +490,21 @@ async fn review_start_with_detached_delivery_returns_new_thread_id() -> Result<(
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 2);
     let review_request = &requests[1];
+    assert_eq!(requests[0].body_json()["model"], "updated-model");
+    assert_eq!(review_request.body_json()["model"], "updated-model");
     assert_eq!(review_request.header("x-openai-subagent"), None);
-    assert!(review_request.body_contains_text("Colliding user review skill."));
+    // The default skill catalog can omit descriptions. Verify that the user
+    // skill was advertised even though the explicit system path wins lookup.
+    assert!(
+        review_request
+            .message_input_texts("developer")
+            .iter()
+            .any(|text| {
+                text.lines().any(|line| {
+                    line.contains("review-agent:") && line.contains("review-agent-collision")
+                })
+            })
+    );
     let user_messages = review_request.message_input_texts("user");
     assert!(user_messages.iter().any(|text| text == &expected_prompt));
     assert!(user_messages.iter().any(|text| {
@@ -601,6 +614,7 @@ async fn materialize_thread_rollout(mcp: &mut TestAppServer, thread_id: &str) ->
             request_id,
             params: TurnStartParams {
                 thread_id: thread_id.to_string(),
+                model: Some("updated-model".to_string()),
                 client_user_message_id: None,
                 input: vec![V2UserInput::Text {
                     text: "materialize rollout".to_string(),

@@ -18,6 +18,59 @@ use std::sync::Arc;
 use tracing_subscriber::prelude::*;
 
 #[tokio::test]
+async fn local_context_estimates_do_not_replay_provider_usage_to_extensions() {
+    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::Ordering;
+
+    struct UsageRecorder(AtomicI64);
+
+    impl codex_extension_api::TokenUsageContributor for UsageRecorder {
+        fn on_token_usage<'a>(
+            &'a self,
+            _session_store: &'a ExtensionData,
+            _thread_store: &'a ExtensionData,
+            _turn_store: &'a ExtensionData,
+            token_usage: &'a codex_protocol::protocol::TokenUsageInfo,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .fetch_add(token_usage.last_token_usage.input_tokens, Ordering::Relaxed);
+            })
+        }
+    }
+
+    let (mut session, turn_context) = make_session_and_context().await;
+    let recorder = Arc::new(UsageRecorder(AtomicI64::new(0)));
+    let mut builder = codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
+    builder.token_usage_contributor(recorder.clone());
+    session.services.extensions = Arc::new(builder.build());
+    let usage = TokenUsage {
+        input_tokens: 23,
+        total_tokens: 23,
+        ..Default::default()
+    };
+    session
+        .record_token_usage_info(
+            &turn_context,
+            &turn_context.initial_settings,
+            usage.clone().into(),
+            crate::session::TokenUsageContext::Sampling {
+                includes_reasoning: false,
+                input_item_count: 0,
+            },
+        )
+        .await
+        .expect("provider usage should be recorded");
+    for streamed in [Some(&usage), None] {
+        update_responses_token_usage_context_estimate(&session, &turn_context, streamed).await;
+        let info = session.token_usage_info().await.expect("usage info");
+        assert!(info.context_tokens.is_some());
+        assert_eq!(info.last_token_usage, usage);
+        assert_eq!(recorder.0.load(Ordering::Relaxed), 23);
+    }
+}
+
+#[tokio::test]
 async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
     // The fixture has no live thread, so committing a reserved handoff fails.
     let (mut session, turn_context) = make_session_and_context().await;

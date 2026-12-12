@@ -32,6 +32,7 @@ class FetchCodexV8ArtifactsTest(unittest.TestCase):
         trusted_digest: str | None = None,
         trusted_name: str | None = None,
         create_pins: bool = True,
+        binding: bytes = b"trusted V8 binding",
     ) -> Iterator[tuple[TargetSpec, MagicMock, str]]:
         spec = TARGET_SPECS[target]
         profile = v8.V8_ARTIFACT_PROFILE
@@ -43,7 +44,6 @@ class FetchCodexV8ArtifactsTest(unittest.TestCase):
         binding_name = f"src_binding_{profile}_{target}.rs"
         manifest_name = f"rusty_v8_{profile}_{target}.sha256"
         archive = b"trusted V8 archive"
-        binding = b"trusted V8 binding"
         manifest = (
             line_ending.join(
                 (
@@ -106,6 +106,53 @@ class FetchCodexV8ArtifactsTest(unittest.TestCase):
             self.assertEqual(artifacts.archive.read_bytes(), b"trusted V8 archive")
             self.assertEqual(artifacts.binding.read_bytes(), b"trusted V8 binding")
             self.assertEqual(download.call_count, 3)
+
+    def test_verified_mac_arm64_pair_uses_separate_inline64_binding(self) -> None:
+        original = b"pub const v8__TYPED_ARRAY_MAX_SIZE_IN_HEAP: usize = 0;\n"
+        corrected = original.replace(b"= 0;", b"= 64;")
+        cache = self.root / "cache"
+        with (
+            self.release("aarch64-apple-darwin", binding=original) as (
+                spec,
+                download,
+                _,
+            ),
+            patch.object(v8, "resolved_v8_crate_version", return_value=self.version),
+        ):
+            # A different authenticated pair on this same target is left intact.
+            source = v8.fetch_codex_v8_artifacts(spec, cache_root=cache)
+            self.assertEqual(source.binding.read_bytes(), original)
+            download.reset_mock()
+            pair = (
+                hashlib.sha256(source.archive.read_bytes()).hexdigest(),
+                hashlib.sha256(original).hexdigest(),
+            )
+            with (
+                patch.object(v8, "_MAC_ARM64_152_2_0_PAIR", pair),
+                patch.object(
+                    v8,
+                    "_MAC_ARM64_INLINE64_SHA256",
+                    hashlib.sha256(corrected).hexdigest(),
+                ),
+            ):
+                env = v8.resolve_codex_v8_cargo_env(spec, environ={}, cache_root=cache)
+                self.assertEqual(Path(env["RUSTY_V8_ARCHIVE"]), source.archive)
+                derived = Path(env["RUSTY_V8_SRC_BINDING_PATH"])
+                self.assertNotEqual(derived, source.binding)
+                self.assertEqual(derived.read_bytes(), corrected)
+                derived.write_bytes(b"corrupt")
+                repaired = v8.fetch_codex_v8_artifacts(spec, cache_root=cache)
+                self.assertEqual(repaired.binding, derived)
+                self.assertEqual(derived.read_bytes(), corrected)
+                self.assertEqual(source.binding.read_bytes(), original)
+                download.assert_not_called()
+
+    def test_rejects_unexpected_derived_v8_binding(self) -> None:
+        binding = self.root / "binding.rs"
+        binding.write_bytes(b"unexpected binding")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected SHA-256"):
+            v8._mac_arm64_inline64_binding(binding)
+        self.assertEqual(list(self.root.iterdir()), [binding])
 
     def test_rejects_tampered_manifest_before_downloading_artifacts(self) -> None:
         with self.release("x86_64-unknown-linux-gnu", trusted_digest="0" * 64) as (

@@ -190,6 +190,14 @@ impl ThreadConfigSnapshot {
     }
 
     pub fn sandbox_policy(&self) -> SandboxPolicy {
+        if let [environment] = self.environment_selections()
+            && environment.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID
+        {
+            return codex_protocol::permissions::remote_compatibility_sandbox_policy(
+                &self.permission_profile,
+                self.cwd().as_path(),
+            );
+        }
         codex_sandboxing::compatibility_sandbox_policy_for_permission_profile(
             &self.permission_profile,
             self.cwd().as_path(),
@@ -1415,7 +1423,7 @@ impl CodexThread {
         Ok(self
             .session
             .inject_client_response_items(items, &turn_context)
-            .await)
+            .await?)
     }
 
     pub fn rollout_path(&self) -> Option<PathBuf> {
@@ -1612,6 +1620,12 @@ impl CodexThread {
 
     pub async fn config(&self) -> Arc<crate::config::Config> {
         self.session.get_config().await
+    }
+
+    /// The retained config with the provider currently selected for inference.
+    /// Turn settings can switch providers without replacing the startup config.
+    pub async fn provider_config(&self) -> Arc<crate::config::Config> {
+        self.session.provider_config().await
     }
 
     /// List the thread's current hook declarations, including its selected, ready environments.
@@ -1905,6 +1919,15 @@ impl CodexThread {
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<CallToolResult> {
         self.session.refresh_mcp_if_dirty().await;
+        if crate::search_mcp::can_route_to_web_run(
+            server,
+            tool,
+            meta.as_ref()
+                .and_then(serde_json::Value::as_object)
+                .and_then(crate::search_mcp::request_resource_uri),
+        ) {
+            crate::search_mcp::check_raw_web_run(&self.session).await?;
+        }
         self.session
             .services
             .mcp_runtime

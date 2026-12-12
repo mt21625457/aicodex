@@ -16,10 +16,15 @@ use wiremock::matchers::path;
 
 fn codex_command(codex_home: &Path) -> Result<assert_cmd::Command> {
     let mut cmd = assert_cmd::Command::new(codex_utils_cargo_bin::cargo_bin("aicodex")?);
-    cmd.env("AICODEX_HOME", codex_home);
+    for key in codex_protocol::shell_environment::NON_INHERITABLE_ENV_VARS {
+        cmd.env_remove(key);
+    }
     cmd.env("AICODEX_HOME", codex_home)
-        .env("CODEX_HOME", codex_home);
-    cmd.env_remove("CODEX_SQLITE_HOME");
+        .env("CODEX_HOME", codex_home)
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN");
     Ok(cmd)
 }
 
@@ -122,6 +127,71 @@ async fn npm_server_names_round_trip_through_cli() -> Result<()> {
         .assert()
         .success();
     assert!(load_global_mcp_servers(codex_home.path()).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_oauth_store_skips_local_login_and_reports_skipped_logout() -> Result<()> {
+    let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        "mcp_oauth_credentials_store = 'disabled'",
+    )?;
+    let server = MockServer::start().await;
+    let url = format!("{}/mcp", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issuer": url,
+            "authorization_endpoint": format!("{}/authorize", server.uri()),
+            "token_endpoint": format!("{}/token", server.uri()),
+            "authorization_response_iss_parameter_supported": true,
+        })))
+        .mount(&server)
+        .await;
+
+    codex_command(home.path())?
+        .args(["mcp", "add", "hosted", "--url", &url])
+        .assert()
+        .success();
+    assert!(
+        load_global_mcp_servers(home.path())
+            .await?
+            .contains_key("hosted")
+    );
+    codex_command(home.path())?
+        .args(["mcp", "login", "hosted"])
+        .assert()
+        .failure()
+        .stderr(contains("local MCP OAuth credential storage is disabled"));
+    codex_command(home.path())?
+        .args(["mcp", "logout", "hosted"])
+        .assert()
+        .success()
+        .stdout(contains("Skipped deleting OAuth credentials for 'hosted' because local MCP OAuth storage is disabled."));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // A pre-registered client still needs its issuer-bound callback saved.
+    let mut add = codex_command(home.path())?;
+    add.args([
+        "mcp",
+        "add",
+        "registered",
+        "--url",
+        &url,
+        "--oauth-client-id",
+        "client",
+    ]);
+    let output = tokio::task::spawn_blocking(move || add.output()).await??;
+    assert_cmd::assert::Assert::new(output).success();
+    let servers = load_global_mcp_servers(home.path()).await?;
+    assert_eq!(
+        servers["registered"]
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.callback_url.as_deref()),
+        Some("http://127.0.0.1/callback")
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ Scenario: A host updates and clears shared instructions for surviving descendant
     - Before performing file edits of any kind, you provide updates explaining what edits you are making.
     - Tone of your updates must match your personality.
 
-01:message/developer[2]:
+01:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
@@ -45,6 +45,10 @@ Scenario: A host updates and clears shared instructions for surviving descendant
         - ["gh", "pr", "check"]
         - ["cargo", "test"]
         </permissions instructions>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/user[2]:
     [01] # AGENTS.md instructions
 
@@ -107,7 +111,7 @@ Scenario: A host updates and clears shared instructions for surviving descendant
     - Before performing file edits of any kind, you provide updates explaining what edits you are making.
     - Tone of your updates must match your personality.
 
-01:message/developer[2]:
+01:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
@@ -128,6 +132,10 @@ Scenario: A host updates and clears shared instructions for surviving descendant
         - ["gh", "pr", "check"]
         - ["cargo", "test"]
         </permissions instructions>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/user[2]:
     [01] # AGENTS.md instructions
 
@@ -210,6 +218,7 @@ Scenario: A host updates and clears shared instructions for surviving descendant
         </permissions instructions>
     [03] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user[2]:

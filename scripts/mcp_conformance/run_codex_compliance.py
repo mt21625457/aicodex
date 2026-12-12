@@ -454,9 +454,23 @@ def _result_detail(
 
 def _isolated_environment(codex_home: Path) -> dict[str, str]:
     env = dict(os.environ)
-    env["CODEX_HOME"] = str(codex_home)
+    # AICodex prioritizes its own runtime home, and SQLite can be routed
+    # independently. Bind both to the same fixture as the upstream home.
+    for name in ("AICODEX_HOME", "CODEX_HOME", "CODEX_SQLITE_HOME"):
+        env[name] = str(codex_home)
     # Direct app-server MCP calls do not need a model or credentials.
-    for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"):
+    for name in (
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_FEDERATION_RULE_ID",
+        "OPENAI_IDENTITY_TOKEN_FILE",
+        "OPENAI_IDENTITY_TOKEN_SOURCE",
+        "OPENAI_SPIFFE_AUDIENCE",
+        "OPENAI_SPIFFE_ID",
+        "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+        "SPIFFE_ENDPOINT_SOCKET",
+    ):
         env.pop(name, None)
     return env
 

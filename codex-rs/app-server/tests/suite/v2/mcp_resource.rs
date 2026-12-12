@@ -1319,8 +1319,15 @@ async fn start_resource_in_process_client(
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
 ) -> Result<in_process::InProcessClientHandle> {
     let loader_overrides = LoaderOverrides::without_managed_config_for_tests();
-    // Keep unrelated plugin repository syncs out of these in-process RPC tests.
-    let cli_overrides = vec![("features.plugins".to_string(), toml::Value::Boolean(false))];
+    // In-process clients inherit the runner's CODEX_SQLITE_HOME. Isolate the
+    // project index per fixture and keep unrelated plugin repository syncs out.
+    let cli_overrides = vec![
+        (
+            "sqlite_home".to_string(),
+            toml::Value::try_from(codex_home)?,
+        ),
+        ("features.plugins".to_string(), toml::Value::Boolean(false)),
+    ];
     let config = ConfigBuilder::default()
         .codex_home(codex_home.to_path_buf())
         .fallback_cwd(Some(codex_home.to_path_buf()))

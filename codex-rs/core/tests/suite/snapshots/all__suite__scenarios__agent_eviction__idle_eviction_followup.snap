@@ -7,12 +7,12 @@ Scenario: A parent with no configured environment delegates an API migration, qu
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=6d03b3236530bd55):
-        - namespace/functions; hash=f33f647fee88e25e
+00:additional_tools/developer (2; hash=69bd6edf59dbb0ad):
+        - namespace/functions; hash=9b075e9ca3d3fdbc
           - custom/exec
           - function/wait
-          - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=2c5d736685ad3d6e
+          - function/list_agent_models
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -21,11 +21,15 @@ Scenario: A parent with no configured environment delegates an API migration, qu
           - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[2]:
+02:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -53,12 +57,12 @@ Scenario: A parent with no configured environment delegates an API migration, qu
 
 ## Window 2 (after request 6: input diverged at item 03)
 -- request 7 (turn) --
-00:additional_tools/developer (2; hash=6d03b3236530bd55):
-        - namespace/functions; hash=f33f647fee88e25e
+00:additional_tools/developer (2; hash=69bd6edf59dbb0ad):
+        - namespace/functions; hash=9b075e9ca3d3fdbc
           - custom/exec
           - function/wait
-          - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=2c5d736685ad3d6e
+          - function/list_agent_models
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -67,11 +71,15 @@ Scenario: A parent with no configured environment delegates an API migration, qu
           - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[2]:
+02:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:

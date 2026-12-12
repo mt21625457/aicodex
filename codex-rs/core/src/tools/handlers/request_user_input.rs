@@ -6,6 +6,7 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 use crate::tools::handlers::request_user_input_spec::RequestUserInputToolArgs;
+use crate::tools::handlers::request_user_input_spec::UserToolNamespace;
 use crate::tools::handlers::request_user_input_spec::create_request_user_input_tool;
 use crate::tools::handlers::request_user_input_spec::normalize_request_user_input_tool_args;
 use crate::tools::handlers::request_user_input_spec::request_user_input_tool_description;
@@ -19,16 +20,20 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 
 pub struct RequestUserInputHandler {
+    pub(in crate::tools) namespace: UserToolNamespace,
     pub available_modes: Vec<ModeKind>,
 }
 
 impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(REQUEST_USER_INPUT_TOOL_NAME)
+        self.namespace.tool_name(REQUEST_USER_INPUT_TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_user_input_tool(request_user_input_tool_description(&self.available_modes))
+        create_request_user_input_tool(
+            self.namespace,
+            request_user_input_tool_description(&self.available_modes),
+        )
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {

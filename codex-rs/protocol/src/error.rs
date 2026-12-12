@@ -75,6 +75,19 @@ pub enum SandboxErr {
     LandlockRestrict,
 }
 
+/// Which audio input, if any, the provider's validation error identifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioInputErrorKind {
+    /// An invalid individual recording, including its encoded size.
+    Recording,
+    /// An individual recording exceeds the duration limit.
+    RecordingTooLong,
+    /// Only the combined decoded size is known to exceed the limit.
+    CombinedTooLarge,
+    /// The provider reported a size limit without identifying its scope.
+    UnknownSizeLimit,
+}
+
 /// Which customer-configured spend limit prevented inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpendLimitScope {
@@ -88,6 +101,8 @@ pub enum SpendLimitScope {
 #[serde(rename_all = "snake_case")]
 pub enum CodexErrorSubreason {
     ModelNotInAccessibleCatalog,
+    /// An HTTP 400 containing only the legacy `detail` or `error.message` string.
+    LegacyHttpMessage,
     UnsupportedValue,
     RouteRateLimitExceeded,
     RequestAuthorizationDenied,
@@ -202,8 +217,7 @@ pub enum CodexErrorDetails {
     #[error("{message}")]
     InvalidAudioInput {
         message: String,
-        /// True when the provider rejected an individual clip, independent of request size.
-        per_recording: bool,
+        kind: AudioInputErrorKind,
     },
     #[error("{message}")]
     ModelNotFound {
@@ -642,6 +656,11 @@ impl CodexErr {
         self
     }
 
+    /// Explicit opt-out also applies to a new compaction on the current model.
+    pub fn retry_disabled(&self) -> bool {
+        self.retry_disabled
+    }
+
     /// Minimal shim so that existing `e.downcast_ref::<CodexErr>()` checks continue to compile
     /// after replacing `anyhow::Error` in the return signature. This mirrors the behavior of
     /// `anyhow::Error::downcast_ref` but works directly on our concrete error type.
@@ -1016,6 +1035,9 @@ impl std::fmt::Display for UsageLimitReachedError {
                 | KnownPlan::SelfServeBusinessUsageBased
                 | KnownPlan::Business
                 | KnownPlan::Ent26
+                | KnownPlan::HcConsumption
+                | KnownPlan::Law
+                | KnownPlan::FinServ
                 | KnownPlan::EnterpriseCbpAutomation
                 | KnownPlan::EnterpriseCbpUsageBased
                 | KnownPlan::Sci

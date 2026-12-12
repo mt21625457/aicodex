@@ -379,6 +379,7 @@ async fn resume_lookup_model_providers_filters_only_last_lookup() {
 async fn legacy_completion_backfill_finds_completed_turn_after_newer_turn() {
     let completed_turn = codex_app_server_protocol::Turn {
         id: "finished-turn".to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items_view: TurnItemsView::Full,
         items: vec![ThreadItem::untimed(
@@ -412,12 +413,12 @@ async fn legacy_completion_backfill_finds_completed_turn_after_newer_turn() {
         assert_eq!(params.sort_direction, Some(SortDirection::Desc));
         let page = match params.cursor.as_deref() {
             None => ThreadTurnsListResponse {
-                data: vec![newer_turn.clone()],
+                data: vec![newer_turn.clone().into()],
                 next_cursor: Some("older-page".to_string()),
                 backwards_cursor: None,
             },
             Some("older-page") => ThreadTurnsListResponse {
-                data: vec![completed_turn.clone()],
+                data: vec![completed_turn.clone().into()],
                 next_cursor: None,
                 backwards_cursor: None,
             },
@@ -440,6 +441,7 @@ fn should_backfill_turn_completed_items_backfills_persisted_summaries_only() {
             thread_id: "thread-1".to_string(),
             turn: codex_app_server_protocol::Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Summary,
                 items: Vec::new(),

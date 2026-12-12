@@ -35,6 +35,7 @@ mod web_search;
 mod collaboration_catalog_tests;
 
 pub(crate) use events::AppServerSessionEvent;
+pub(crate) use history::CloudSteerReceipts;
 pub(crate) use history::HISTORY_ITEM_PAGE_LIMIT;
 pub(crate) use history::HISTORY_ITEM_SCAN_LIMIT;
 pub(crate) use history::HistoryHydrationScope;
@@ -950,7 +951,7 @@ impl AppServerSession {
         matches!(&self.request_handle, AppServerRequestHandle::InProcess(_))
     }
 
-    pub(crate) async fn model_preview_permissions(
+    pub(crate) async fn live_thread_permissions(
         &self,
         source: ThreadId,
     ) -> Result<Option<codex_app_server_client::ThreadPermissions>> {
@@ -3052,6 +3053,7 @@ fn thread_start_params_with_reviewer(
 ) -> ThreadStartParams {
     if thread_params_mode.settings_owner() == ThreadSettingsOwner::Server {
         return ThreadStartParams {
+            service_name: Some("codex_cloud".into()),
             model: launch.model,
             ..ThreadStartParams::default()
         };
@@ -4221,7 +4223,10 @@ mod tests {
                 /*remote_cwd_override*/ None,
                 /*session_start_source*/ None,
             ),
-            ThreadStartParams::default()
+            ThreadStartParams {
+                service_name: Some("codex_cloud".into()),
+                ..Default::default()
+            }
         );
         let resume = thread_resume_params_from_config(
             LaunchOverrides::for_session(&config, ThreadParamsMode::Cloud),
@@ -4239,6 +4244,7 @@ mod tests {
         assert_eq!(
             sent_params,
             ThreadStartParams {
+                service_name: Some("codex_cloud".into()),
                 model: Some("explicit-model".to_string()),
                 ..Default::default()
             }
@@ -5682,6 +5688,7 @@ mod tests {
                 name: None,
                 turns: vec![Turn {
                     id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items_view: codex_app_server_protocol::TurnItemsView::Full,
                     items: vec![

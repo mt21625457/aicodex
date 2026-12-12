@@ -285,6 +285,14 @@ if (process.platform !== "win32" && typeof process.execve === "function") {
 
 // Older Node versions and Windows need a child process. Spawn asynchronously
 // so Node can forward signals while the native binary is executing.
+// Only hand off pane credentials with execve. The plain env copy, unlike
+// process.env on Windows, uses case-sensitive keys.
+for (const key of Object.keys(env)) {
+  const name = process.platform === "win32" ? key.toUpperCase() : key;
+  if (name === "OSC7577_TOKEN" || name === "PROGRAM_RESUME_TOKEN") {
+    delete env[key];
+  }
+}
 const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: "inherit",
   env,

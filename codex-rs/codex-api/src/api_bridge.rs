@@ -106,6 +106,23 @@ fn http_quota_error(status: http::StatusCode, body: &str) -> Option<CodexErr> {
     None
 }
 
+// Preserve the two historical message-only HTTP 400 shapes. Any additional
+// field could identify a structured refusal and must keep its own semantics.
+fn is_legacy_http_message(body: &Value) -> bool {
+    let Some(body) = body.as_object().filter(|object| object.len() == 1) else {
+        return false;
+    };
+    let message = body.get("detail").or_else(|| {
+        body.get("error")?
+            .as_object()
+            .filter(|error| error.len() == 1)?
+            .get("message")
+    });
+    message
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn map_api_error_details(err: ApiError) -> CodexErr {
     match err {
         ApiError::ContextWindowExceeded => CodexErr::ContextWindowExceeded,
@@ -164,13 +181,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
         ApiError::AccessProgramNotEnabled { message } => {
             CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Stream(message)).into()
         }
-        ApiError::InvalidAudioInput {
-            message,
-            per_recording,
-        } => CodexErr::new(CodexErrorDetails::InvalidAudioInput {
-            message,
-            per_recording,
-        }),
+        ApiError::InvalidAudioInput { message, kind } => {
+            CodexErr::new(CodexErrorDetails::InvalidAudioInput { message, kind })
+        }
         ApiError::ModelNotFound {
             message,
             status,
@@ -334,11 +347,16 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                     {
                         CodexErr::InvalidImageRequest()
                     } else {
-                        let subreason = provider_error.and_then(|error| {
-                            (error.get("type")?.as_str()? == "invalid_request_error"
-                                && error.get("code")?.as_str()? == "unsupported_value")
-                                .then_some(CodexErrorSubreason::UnsupportedValue)
-                        });
+                        let subreason = if parsed_body.as_ref().is_some_and(is_legacy_http_message)
+                        {
+                            Some(CodexErrorSubreason::LegacyHttpMessage)
+                        } else {
+                            provider_error.and_then(|error| {
+                                (error.get("type")?.as_str()? == "invalid_request_error"
+                                    && error.get("code")?.as_str()? == "unsupported_value")
+                                    .then_some(CodexErrorSubreason::UnsupportedValue)
+                            })
+                        };
                         CodexErr::InvalidRequest(body_text).with_subreason(subreason)
                     }
                 } else if status == http::StatusCode::INTERNAL_SERVER_ERROR {

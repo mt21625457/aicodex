@@ -123,14 +123,15 @@ jobs:
             artifact_name: x86_64-apple-darwin-app-server
             binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
-          # Release artifacts intentionally ship MUSL-linked Linux binaries.
-          - runner: ${{ github.event.repository.name }}-linux-x64-xl
+          # Pin the toolchain and static musl packages to the pre-amd64v3 image.
+          # Both bundles must run on x86-64 machines without AVX or BMI2.
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bundle: primary
             artifact_name: x86_64-unknown-linux-musl
             binaries: "aicodex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
             build_dmg: "false"
-          - runner: ${{ github.event.repository.name }}-linux-x64-xl
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bundle: app-server
             artifact_name: x86_64-unknown-linux-musl-app-server
@@ -313,6 +314,30 @@ jobs:
             --release-dir "target/${{ matrix.target }}/release" \
             --archive-dir "symbols-dist/${{ matrix.artifact_name }}" \
             --binaries "${binaries[*]}"
+
+      - name: Check x86-64 CLI startup without AVX or BMI2
+        if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.bundle == 'primary'
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-user
+          cd target/x86_64-unknown-linux-musl/release
+          unset CODEX_ACCESS_TOKEN CODEX_API_KEY OPENAI_API_KEY OPENAI_FEDERATION_RULE_ID \
+            OPENAI_IDENTITY_TOKEN_FILE OPENAI_IDENTITY_TOKEN_SOURCE OPENAI_SPIFFE_AUDIENCE \
+            OPENAI_SPIFFE_ID OPENAI_WORKLOAD_IDENTITY_CONTEXT SPIFFE_ENDPOINT_SOCKET
+          for cpu in Nehalem SandyBridge; do
+            echo "Checking aicodex exec on $cpu"
+            smoke_home="$(mktemp -d "$RUNNER_TEMP/aicodex-smoke.XXXXXX")"
+            # --version skips OpenSSL initialization. Reach the offline auth check.
+            status=0
+            AICODEX_HOME="$smoke_home" CODEX_HOME="$smoke_home" CODEX_SQLITE_HOME="$smoke_home" \
+              timeout 60 qemu-x86_64 -cpu "$cpu" ./aicodex exec --skip-git-repo-check smoke </dev/null 2>&1 |
+              tee "$smoke_home/exec.log" || status=$?
+            if [[ "$status" != 1 ]]; then
+              echo "Unexpected aicodex exec exit status on $cpu: $status" >&2
+              exit 1
+            fi
+            grep -q 'Not logged in' "$smoke_home/exec.log"
+          done
 
       - name: Suffix Bazel artifact filenames
         if: ${{ matrix.build-system == 'bazel' }}

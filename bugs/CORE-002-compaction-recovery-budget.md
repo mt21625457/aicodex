@@ -70,3 +70,9 @@ mail、完整推理和本地用量边界。异步压缩认证归属迁移到 `Au
 `client_` 40/40 通过。完整工作区矩阵仍在运行，详见
 [CORE-006](CORE-006-upstream-0169-merge-compatibility.md)。未打包或安装，
 不将这些本机模拟测试视为真实服务验收。
+
+## 0.177.3 合并回归
+
+旧模型压缩可能收到仅含非空字符串 `detail` 或仅含 `error.message` 的 HTTP 400。两种形状只能确认缺少结构化原因，不能断定模型已下线。`codex-api/src/api_bridge.rs` 为这两类响应附加内部标记，保留原消息、`badRequest` 与不可传输重试的分类。`core/src/compact_model_fallback.rs` 仅在所选模型确已改变、原提供方及身份条件允许时，兼容一次向当前模型的压缩切换。服务端明确禁重试、结构化参数错误和流内参数错误均不触发该切换。
+
+在 `codex-rs` 下运行 `cargo test --locked --offline -p codex-core --lib remote_compaction_v2_retains_only_the_selected_step` 验证成功、切换及三种拒绝分支的请求次数和模型。另有 `legacy_http_messages_do_not_make_bad_requests_transport_retryable` 和 `reasoning_effort_override_compaction_fallback_uses_each_models_effort` 覆盖两种历史格式、额外字段、空值与模型各自的推理强度。上述回归已在本机合成服务下通过。合并提交和验收范围见 [CORE-011](CORE-011-upstream-0177-merge-compatibility.md)。

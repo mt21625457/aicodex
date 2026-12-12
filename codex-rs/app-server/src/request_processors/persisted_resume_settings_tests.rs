@@ -34,6 +34,7 @@ fn settings_item(
         ThreadSettingsAppliedEvent {
             thread_id,
             thread_settings: ThreadSettingsSnapshot {
+                spawn_environment_ids: None,
                 spawn_service_tier_override: None,
                 disabled_plugin_ids: Vec::new(),
                 guardian_retention: None,
@@ -92,6 +93,7 @@ fn turn_context_item(
 
 fn turn_started_item(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+        client_turn_id: None,
         turn_attribution: None,
         root_turn_id: None,
         turn_id: turn_id.to_string(),

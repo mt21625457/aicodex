@@ -109,15 +109,18 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::build_hook_prompt_message;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::AgentMessageContentDeltaEvent;
 use codex_protocol::protocol::AgentReasoningSectionBreakEvent;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -170,7 +173,7 @@ use uuid::Uuid;
 const GROK_RESPONSES_STREAM_MAX_RETRIES: u64 = 1;
 const MAX_PRE_SAMPLING_ADMISSION_COMPACTIONS_PER_TURN: usize = 3;
 
-fn sampling_stream_max_retries_for_model(model: &str, configured: u64) -> u64 {
+pub(crate) fn sampling_stream_max_retries_for_model(model: &str, configured: u64) -> u64 {
     if is_grok_model_slug(model) {
         configured.min(GROK_RESPONSES_STREAM_MAX_RETRIES)
     } else {
@@ -591,7 +594,7 @@ pub(crate) async fn run_turn(
     // Pending input is drained into history before building the next model request.
     // However, we defer that drain until after sampling in two cases:
     // 1. At the start of a turn, so the fresh turn input in `input` gets sampled first.
-    // 2. After auto-compact, when model/tool continuation needs to resume before any steer.
+    // 2. After auto-compact, unless the continuation was preempted or a steer is waiting.
     let mut can_drain_pending_input = input.is_empty();
     let mut pending_input_deferred_for_model_follow_up = false;
     let mut repeated_follow_up = RepeatedFollowUpDetector::new();
@@ -753,6 +756,7 @@ pub(crate) async fn run_turn(
                 sess.as_ref(),
                 turn_context.as_ref(),
                 &window_id,
+                step_context.persistent_turn_budget(),
             )
             .await?;
 
@@ -778,7 +782,7 @@ pub(crate) async fn run_turn(
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
                 .await;
 
-            run_sampling_request(
+            let Some((output, notifications)) = run_sampling_request(
                 Arc::clone(&sess),
                 Arc::clone(&step_context),
                 Arc::clone(&turn_context.extension_data),
@@ -788,18 +792,19 @@ pub(crate) async fn run_turn(
                 &mut unfinished_plan_id,
                 cancellation_token.child_token(),
             )
-            .await
+            .await?
+            else {
+                return Ok(None);
+            };
+            let has_final_answer =
+                !output.mailbox_preempted && output.last_agent_message.final_answer.is_some();
+            let next = work.accept_response(has_final_answer)?;
+            Ok(Some((output, notifications, next)))
         }
         .await;
-        let sampling_request_result =
-            sampling_request_result.and_then(|(output, notifications)| {
-                let has_final_answer =
-                    !output.mailbox_preempted && output.last_agent_message.final_answer.is_some();
-                let next = work.accept_response(has_final_answer)?;
-                Ok((output, notifications, next))
-            });
         match sampling_request_result {
-            Ok((sampling_request_output, notify_messages, next)) => {
+            Ok(None) => return Ok(None),
+            Ok(Some((sampling_request_output, notify_messages, next))) => {
                 guardian_budget_compacted = false;
                 // A successful sampling step proves the previous recovery worked. A later
                 // overflow can belong to a new window, even within this same long-running turn.
@@ -1001,14 +1006,23 @@ pub(crate) async fn run_turn(
                             {
                                 return Ok(None);
                             }
-                            // After interrupted sampling, drain pending input even if compaction
-                            // leaves the estimated context above the token limit.
+                            // The sampling watcher stops before compaction. A later steer
+                            // can be queued without cancelling the step's token.
                             can_drain_pending_input = !model_needs_follow_up
                                 || mailbox_preempted
-                                || step_context
-                                    .preempt
-                                    .as_ref()
-                                    .is_some_and(CancellationToken::is_cancelled);
+                                || match &step_context.preempt {
+                                    Some(preempt) => {
+                                        preempt.is_cancelled()
+                                            || sess
+                                                .input_queue
+                                                .has_pending_user_input(
+                                                    &sess.active_turn,
+                                                    &turn_context.sub_id,
+                                                )
+                                                .await
+                                    }
+                                    None => false,
+                                };
                             continue;
                         }
                         Ok(_) => {}
@@ -1272,7 +1286,11 @@ pub(crate) async fn run_turn(
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
                 let mut error_event = e.to_error_event(/*message_prefix*/ None);
-                if matches!(e.details(), CodexErrorDetails::InvalidAudioInput { .. })
+                if crate::compact_audio::combined_limit(e.details()) {
+                    error_event.message.push_str(
+                        " Please shorten the recordings or send fewer recordings together.",
+                    );
+                } else if matches!(e.details(), CodexErrorDetails::InvalidAudioInput { .. })
                     || turn_context
                         .extension_data
                         .get::<rejected_audio::RejectedAudioFileIds>()
@@ -1419,6 +1437,23 @@ pub(crate) async fn run_hooks_and_record_input_entries(
         && can_record_input(sess)
     {
         record_delivered_additional_context(sess, turn_context, model_info, context).await;
+        // A scheduled turn can get its entire prompt from additional context.
+        // WorldState can truncate long values or skip unchanged ones. Save the
+        // full prompt on each turn so clients can show it alongside the reply
+        // when they reload the conversation.
+        if let Some(source) = sess.services.extensions.context_only_input_source()
+            && let Some(entry) = context.0.get(source)
+            && entry.kind == AdditionalContextKind::Untrusted
+        {
+            let item = TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                id: Uuid::now_v7().to_string(),
+                name: source.to_owned(),
+                namespace: Some("agent".to_owned()),
+                output: FunctionCallOutputBody::Text(entry.value.clone()),
+            });
+            sess.emit_turn_item_started(turn_context, &item).await;
+            sess.emit_turn_item_completed(turn_context, item).await;
+        }
     }
     let initial_input = initial_input.unwrap_or_default();
     // A forced interrupt can drop the drained batch while a checkpoint is waiting.
@@ -2444,26 +2479,23 @@ async fn update_responses_token_usage_context_estimate(
             .total_tokens
             .max(usage.input_tokens.saturating_add(usage.output_tokens))
     });
-    let token_info = {
-        let mut state = sess.state.lock().await;
-        // Estimate and install its coverage under one lock: concurrent input must not be
-        // marked covered by an estimate computed before it was appended.
-        let Some(estimated_context_tokens) = state
-            .history
-            .estimate_token_count_with_base_instructions(&base_instructions)
-        else {
-            return;
-        };
-        state.history.set_local_context_estimate(
-            provider_context_tokens
-                .unwrap_or_default()
-                .max(estimated_context_tokens),
-            turn_context.model_context_window(),
-        );
-        state.token_info()
+    let mut state = sess.state.lock().await;
+    // Estimate and install its coverage under one lock: concurrent input must not be
+    // marked covered by an estimate computed before it was appended.
+    let Some(estimated_context_tokens) = state
+        .history
+        .estimate_token_count_with_base_instructions(&base_instructions)
+    else {
+        return;
     };
-    sess.notify_token_usage_contributors(turn_context, token_info.as_ref())
-        .await;
+    // Estimates retain the last provider usage. Notifying contributors here would
+    // charge parent goals again for usage already reported by record_token_usage_info.
+    state.history.set_local_context_estimate(
+        provider_context_tokens
+            .unwrap_or_default()
+            .max(estimated_context_tokens),
+        turn_context.model_context_window(),
+    );
 }
 
 /// Keep each attempt's tool attribution tied to the history that produced it.
@@ -2501,7 +2533,7 @@ async fn run_sampling_request(
     input: SamplingInput,
     unfinished_plan_id: &mut Option<String>,
     cancellation_token: CancellationToken,
-) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
+) -> CodexResult<Option<(SamplingRequestResult, Vec<String>)>> {
     let turn_context = Arc::clone(&step_context.turn);
     let preempt = step_context.preempt.clone().unwrap_or_default();
     let _input_watch = if let Some(preempt) = &step_context.preempt {
@@ -2523,10 +2555,6 @@ async fn run_sampling_request(
         Arc::clone(&step_context),
         turn_diff_tracker,
     );
-    let max_retries = sampling_stream_max_retries_for_model(
-        turn_context.model_info().slug.as_str(),
-        turn_context.provider.info().stream_max_retries(),
-    );
     let incremental_tools = sess
         .current_window_uses_incremental_tools(&step_context)
         .await;
@@ -2537,6 +2565,7 @@ async fn run_sampling_request(
     );
     let mut retry_state = ResponsesStreamRetryState::default();
     let mut initial_input = Some(input);
+    let mut audio_recovery = crate::compact_audio::Recovery::default();
     let mut notify_messages = Vec::new();
     let mut executed_tool_calls_by_output = HashMap::new();
     let mut sampling_request = SamplingRequest::new(SamplingKind::Sampling);
@@ -2544,14 +2573,59 @@ async fn run_sampling_request(
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
         let first_attempt = initial_input.is_some();
-        let SamplingInput {
-            history,
-            native_realtime_origin,
-        } = if let Some(input) = initial_input.take() {
+        let mut input = if let Some(input) = initial_input.take() {
             input
         } else {
             SamplingInput::capture(&sess, &turn_context).await
         };
+        let modalities = &step_context.settings.model_info.input_modalities;
+        let mut ran_pre_compact = false;
+        let (projected, has_audio) = loop {
+            let prompt = input
+                .history
+                .clone()
+                .for_prompt_annotated(modalities, sess.services.image_store.as_ref())
+                .await;
+            if !crate::compact_audio::applies(&turn_context, modalities)
+                || !crate::compact_audio::has_audio(&prompt)
+            {
+                break (prompt, false);
+            }
+            let Some(plan) = crate::compact_audio::AudioTrim::plan(
+                &input.history,
+                &prompt,
+                turn_context.history_sequence_at_start,
+            ) else {
+                break (prompt, true);
+            };
+            drop(prompt);
+            if plan
+                .install(&sess, &step_context, &input.history, &mut ran_pre_compact)
+                .await?
+            {
+                if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await
+                {
+                    return Ok(None);
+                }
+                ran_pre_compact = false;
+            }
+            // Both a racing append and a successful checkpoint require a fresh
+            // history/origin pair, including any context injected by hooks.
+            input = SamplingInput::capture(&sess, &turn_context).await;
+        };
+        let guardian = crate::guardian::is_basic_session_source(&turn_context.session_source);
+        // Guardian may add evidence after the request projection.
+        if has_audio && !guardian {
+            audio_recovery.prepare(&input.history, &projected);
+        }
+        let mut prompt_input = projected
+            .into_iter()
+            .map(ResponseItemEnvelope::into_item)
+            .collect::<Vec<_>>();
+        let SamplingInput {
+            history,
+            native_realtime_origin,
+        } = input;
         let input_item_count = history.raw_items().len();
         // A yielded cell retains its issuing attempt, even when the stream retries
         // with the same step extension data.
@@ -2563,12 +2637,6 @@ async fn run_sampling_request(
             ..step_context.as_ref().clone()
         });
         tool_runtime.step_context = Arc::clone(&sampling_step_context);
-        let mut prompt_input = history
-            .for_prompt(
-                &step_context.settings.model_info.input_modalities,
-                sess.services.image_store.as_ref(),
-            )
-            .await;
         sess.services
             .executed_tool_calls
             .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
@@ -2581,7 +2649,7 @@ async fn run_sampling_request(
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
-        if crate::guardian::is_basic_session_source(&turn_context.session_source) {
+        if guardian {
             crate::guardian::prepare_guardian_prompt(
                 &sess,
                 &mut prompt,
@@ -2596,7 +2664,6 @@ async fn run_sampling_request(
         let (submitted_audio, pending_audio) = {
             let model = &step_context.settings.model_info.slug;
             let provider = &turn_context.config.model_provider_id;
-            let history = sess.clone_history().await;
             let accepted = history
                 .retained_context()
                 .accepted_file_audio(model, provider);
@@ -2617,6 +2684,7 @@ async fn run_sampling_request(
             );
             (submitted, pending)
         };
+        drop(history);
         let mut draining_for_mailbox = false;
         let tool_cancellation = cancellation_token.child_token();
         let result = try_run_sampling_request(
@@ -2628,6 +2696,7 @@ async fn run_sampling_request(
             client_session,
             &responses_metadata,
             prompt,
+            &mut audio_recovery,
             pending_audio,
             input_item_count,
             unfinished_plan_id,
@@ -2641,7 +2710,7 @@ async fn run_sampling_request(
         }
         let err = match result {
             Ok(output) => {
-                return Ok((output, notify_messages));
+                return Ok(Some((output, notify_messages)));
             }
             Err(err) => match err.details() {
                 CodexErrorDetails::ContextWindowExceeded => {
@@ -2661,22 +2730,52 @@ async fn run_sampling_request(
             },
         };
 
+        if audio_recovery.output_started()
+            && matches!(err.details(), CodexErrorDetails::InvalidAudioInput { .. })
+        {
+            return Err(err);
+        }
+        let can_retry = !preempt.is_cancelled() && !draining_for_mailbox;
+        if audio_recovery
+            .handle_rejection(
+                err.details(),
+                &sess,
+                &step_context,
+                can_retry,
+                &cancellation_token,
+            )
+            .await?
+        {
+            client_session.discard_websocket_continuation("audio_retry");
+            if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await {
+                return Ok(None);
+            }
+            turn_context.turn_timing_state.record_sampling_retry();
+            continue;
+        }
+
         // A steer can preempt retry handling. Finish this terminal failure with the
         // identity from the submitted request before draining any new recordings.
-        if let Some(audio) = submitted_audio {
-            let ids = audio
+        let ids = if let Some(audio) = submitted_audio {
+            audio
                 .rejected_file_ids(err.details(), sess.services.image_store.as_ref())
-                .await;
-            if !ids.is_empty() {
-                turn_context
-                    .extension_data
-                    .insert(rejected_audio::RejectedAudioFileIds(ids));
-                return Err(err);
-            }
+                .await
+        } else {
+            Vec::new()
+        };
+        if !ids.is_empty() {
+            turn_context
+                .extension_data
+                .insert(rejected_audio::RejectedAudioFileIds(ids));
+            return Err(err);
+        }
+        // The audio-specific recovery above is the only retry for a rejected recording.
+        // A concurrent steer must not turn an unattributable rejection into a follow-up.
+        if matches!(err.details(), CodexErrorDetails::InvalidAudioInput { .. }) {
+            return Err(err);
         }
         let retry = handle_response_stream_error(
             &mut retry_state,
-            max_retries,
             err,
             client_session,
             &sess,
@@ -2692,7 +2791,7 @@ async fn run_sampling_request(
         // Recover typed errors (including filter guidance) before handing queued mail back
         // to the turn loop. Terminal errors and exhausted retries must still propagate.
         if preempt.is_cancelled() || (draining_for_mailbox && matches!(retry, Ok(Ok(())))) {
-            return Ok((
+            return Ok(Some((
                 SamplingRequestResult {
                     needs_follow_up: true,
                     worker_self_stop: false,
@@ -2701,7 +2800,7 @@ async fn run_sampling_request(
                     follow_up_text: None,
                 },
                 notify_messages,
-            ));
+            )));
         }
         retry??;
         turn_context.turn_timing_state.record_sampling_retry();
@@ -3132,6 +3231,7 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
         | EventMsg::McpToolCallEnd(_)
         | EventMsg::ElicitationAbandoned(_)
         | EventMsg::NetworkApprovalResolved { .. }
+        | EventMsg::PermissionReplyError { .. }
         | EventMsg::WebSearchBegin(_)
         | EventMsg::WebSearchEnd(_)
         | EventMsg::ExecCommandBegin(_)
@@ -3497,6 +3597,7 @@ async fn drain_in_flight(
     in_flight: &mut (impl Stream<Item = CodexResult<ResponseItemEnvelope>> + Unpin),
     sess: Arc<Session>,
     step_context: &StepContext,
+    tool_cancellation: &CancellationToken,
 ) {
     let turn_context = &step_context.turn;
     while let Some(res) = in_flight.next().await {
@@ -3508,12 +3609,8 @@ async fn drain_in_flight(
                     &envelope.item,
                 )
                 .await;
-                sess.record_annotated_conversation_items(
-                    turn_context,
-                    &step_context.settings.model_info,
-                    vec![envelope],
-                )
-                .await;
+                sess.record_step_items(step_context, vec![envelope], tool_cancellation)
+                    .await;
             }
             Err(err) => {
                 error_or_panic(format!("in-flight tool future failed during drain: {err}"));
@@ -3539,6 +3636,7 @@ async fn try_run_sampling_request(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     prompt: Prompt,
+    audio_recovery: &mut crate::compact_audio::Recovery,
     mut pending_audio: Option<codex_history::AcceptedFileAudio>,
     input_item_count: usize,
     unfinished_plan_id: &mut Option<String>,
@@ -3602,6 +3700,7 @@ async fn try_run_sampling_request(
     let prompt = Arc::new(prompt);
     let mut resampling = crate::guardian::ResponseResampling::new(&sess, &prompt);
     let interrupt_at_boundary = SamplingInterrupt::enabled(&turn_context);
+    let wait_for_output = audio_recovery.wait_for_output();
     let mut stream_request = async |prompt: Arc<Prompt>| {
         let send = client_session
             .open_model_response(
@@ -3621,7 +3720,9 @@ async fn try_run_sampling_request(
             if interrupt_at_boundary {
                 SamplingInterrupt::register(&sess, &turn_context, tool_cancellation).await?;
             }
-            send.await
+            let mut opened = send.await?;
+            opened.wait_for_output = wait_for_output;
+            Ok(opened)
         };
         let stream = sampling_request
             .open(
@@ -3872,6 +3973,7 @@ async fn try_run_sampling_request(
             }
         };
 
+        audio_recovery.observe(&event);
         // A steer can cut off unread items on an HTTP stream while the owner posts its bill.
         // Consume the terminal accounting decision before opening the follow-up request.
         if wait_for_bill_only && !matches!(event, ResponseEvent::Completed { .. }) {
@@ -4548,7 +4650,13 @@ async fn try_run_sampling_request(
             turn.id = %turn_context.sub_id,
         );
         let mut outputs = futures::stream::iter(completed_tools).chain(in_flight);
-        drain_in_flight(&mut outputs, Arc::clone(&sess), &step_context).await;
+        drain_in_flight(
+            &mut outputs,
+            Arc::clone(&sess),
+            &step_context,
+            tool_cancellation,
+        )
+        .await;
     }
 
     if should_emit_token_count {

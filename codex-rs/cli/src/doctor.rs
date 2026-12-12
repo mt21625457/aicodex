@@ -3438,7 +3438,7 @@ mod tests {
             ApiError::InvalidRequest { message: message() },
             ApiError::InvalidAudioInput {
                 message: message(),
-                per_recording: true,
+                kind: codex_protocol::error::AudioInputErrorKind::Recording,
             },
             ApiError::ModelNotFound {
                 message: message(),

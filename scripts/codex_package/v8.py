@@ -21,6 +21,15 @@ DOWNLOAD_TIMEOUT_SECS = 120
 DOWNLOAD_ATTEMPTS = 3
 V8_ARTIFACT_PROFILE = "ptrcomp_sandbox_release"
 
+# Only this verified release pair has been probed against the native engine.
+_MAC_ARM64_152_2_0_PAIR = (
+    "feab9ae0384bebaa99c1d000654462c9d42123d587185c7876aaeef7d76ff749",
+    "b9d5652ebca515eb2bf4c2ee4a6551b2567117b5aa720f430d2032616dd7e3b5",
+)
+_MAC_ARM64_INLINE64_SHA256 = (
+    "43c3402af0c6c68af80d3e4216851e28a2857691db769ac0a31155b0daf4a3ae"
+)
+
 
 @dataclass(frozen=True)
 class RustyV8ArtifactPair:
@@ -102,7 +111,37 @@ def fetch_codex_v8_artifacts(
             f"{release_url}/{artifact.name}?{query}",
         )
 
+    if (
+        version == "152.2.0"
+        and target == "aarch64-apple-darwin"
+        and (expected_checksums[archive.name], expected_checksums[binding.name])
+        == _MAC_ARM64_152_2_0_PAIR
+    ):
+        binding = _mac_arm64_inline64_binding(binding)
     return RustyV8ArtifactPair(archive=archive, binding=binding)
+
+
+def _mac_arm64_inline64_binding(binding: Path) -> Path:
+    # The release binding reports zero, but this archive uses the Unix 64-byte
+    # TypedArray limit in third_party/v8/engine.BUILD.bazel. Keep the original
+    # authenticated files intact and pin the exact bytes Cargo may compile.
+    derived = binding.with_suffix(".inline64.rs")
+    if not derived.is_symlink() and has_checksum(derived, _MAC_ARM64_INLINE64_SHA256):
+        return derived
+
+    corrected = binding.read_bytes().replace(
+        b"pub const v8__TYPED_ARRAY_MAX_SIZE_IN_HEAP: usize = 0;",
+        b"pub const v8__TYPED_ARRAY_MAX_SIZE_IN_HEAP: usize = 64;",
+        1,
+    )
+    if hashlib.sha256(corrected).hexdigest() != _MAC_ARM64_INLINE64_SHA256:
+        raise RuntimeError(f"Unexpected SHA-256 for derived V8 binding {derived}")
+
+    with tempfile.TemporaryDirectory(dir=derived.parent) as staging_dir:
+        temporary = Path(staging_dir) / derived.name
+        temporary.write_bytes(corrected)
+        temporary.replace(derived)
+    return derived
 
 
 def resolved_v8_crate_version() -> str:
@@ -226,9 +265,11 @@ def download_file(url: str, dest: Path) -> None:
                 file=sys.stderr,
             )
             try:
-                with urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECS) as response:
-                    with temp_path.open("wb") as output:
-                        shutil.copyfileobj(response, output)
+                with (
+                    urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECS) as response,
+                    temp_path.open("wb") as output,
+                ):
+                    shutil.copyfileobj(response, output)
                 temp_path.replace(dest)
                 return
             except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:

@@ -15,6 +15,7 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::NoopTurnItemEmitter;
+use codex_extension_api::StepPreparationInput;
 use codex_extension_api::ThreadResumeInput;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ThreadStopInput;
@@ -114,6 +115,7 @@ async fn installed_goal_tools_apply_maximum_token_budget() -> anyhow::Result<()>
     let harness = GoalExtensionHarness::new(runtime.clone(), thread_id).await?;
     harness.thread_store.insert(GoalExtensionConfig {
         enabled: true,
+        deferred: false,
         max_goal_token_budget: Some(100),
     });
     let tools = harness.tools();
@@ -774,6 +776,77 @@ async fn budget_limited_goal_keeps_accounting_after_later_tool_finish() -> anyho
         .ok_or_else(|| anyhow::anyhow!("goal should exist"))?;
     assert_eq!(35, goal.tokens_used);
     assert_eq!(codex_state::ThreadGoalStatus::BudgetLimited, goal.status);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_usage_can_stop_only_the_step_with_a_counted_tool() -> anyhow::Result<()> {
+    let completed = ToolCallOutcome::Completed { success: true };
+    for (outcome, next_step, should_stop) in [
+        (completed, false, true),
+        (completed, true, false),
+        (ToolCallOutcome::Aborted, false, false),
+        (ToolCallOutcome::Blocked, false, false),
+    ] {
+        let runtime = test_runtime().await?;
+        let thread_id = test_thread_id()?;
+        seed_thread_metadata(runtime.as_ref(), thread_id).await?;
+        let harness = GoalExtensionHarness::new(runtime.clone(), thread_id).await?;
+        harness.start_turn("turn-1", &TokenUsage::default()).await;
+        tool_by_name(&harness.tools(), "create_goal")
+            .handle(tool_call(
+                "create_goal",
+                "call-create-goal",
+                json!({"objective": "check streamed usage", "token_budget": 25}),
+            ))
+            .await?;
+        let turn_store = harness
+            .notify_tool_finish_with_outcome("turn-1", "call-shell", "shell", outcome)
+            .await;
+        assert!(turn_store.get::<TurnAbortRequest>().is_none());
+        if next_step {
+            // A later assistant-only answer must finish normally.
+            for contributor in harness.registry.tool_contributors() {
+                contributor
+                    .prepare_for_step(StepPreparationInput {
+                        turn_id: "turn-1",
+                        ready_selected_capability_roots: &[],
+                        executor_capability_discovery: None,
+                        executor_capability_discovery_v2: None,
+                        selected_plugins: &Default::default(),
+                        session_store: &harness.session_store,
+                        thread_store: &harness.thread_store,
+                        turn_store: &turn_store,
+                        step_store: &ExtensionData::new("next-step"),
+                    })
+                    .await;
+            }
+        }
+        let usage = TokenUsage {
+            input_tokens: 30,
+            total_tokens: 30,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            harness
+                .record_token_usage_in_store(&turn_store, &usage, &usage)
+                .await;
+        }
+        assert_eq!(
+            turn_store
+                .get::<TurnAbortRequest>()
+                .map(|request| request.reason()),
+            should_stop.then_some(codex_protocol::protocol::TurnAbortReason::BudgetLimited)
+        );
+        harness.stop_turn("turn-1").await;
+        let goal = runtime
+            .thread_goals()
+            .get_thread_goal(thread_id)
+            .await?
+            .expect("stored goal");
+        assert_eq!(goal.tokens_used, 30);
+        assert_eq!(goal.status, codex_state::ThreadGoalStatus::BudgetLimited);
+    }
     Ok(())
 }
 
@@ -1826,6 +1899,7 @@ async fn installed_tools_with_start(
         goal_service,
         |_| GoalExtensionConfig {
             enabled: true,
+            deferred: false,
             max_goal_token_budget: None,
         },
     );
@@ -1850,7 +1924,9 @@ async fn installed_tools_with_start(
     registry
         .tool_contributors()
         .iter()
-        .flat_map(|contributor| contributor.tools(&session_store, &thread_store))
+        .flat_map(|contributor| {
+            contributor.tools_for_step(&session_store, &thread_store, &ExtensionData::new("step"))
+        })
         .collect()
 }
 
@@ -1876,6 +1952,7 @@ impl GoalExtensionHarness {
             thread_id,
             GoalExtensionConfig {
                 enabled: true,
+                deferred: false,
                 max_goal_token_budget: None,
             },
         )
@@ -1970,10 +2047,13 @@ impl GoalExtensionHarness {
     }
 
     fn tools(&self) -> Vec<Arc<dyn ToolExecutor>> {
+        let step_store = ExtensionData::new("step");
         self.registry
             .tool_contributors()
             .iter()
-            .flat_map(|contributor| contributor.tools(&self.session_store, &self.thread_store))
+            .flat_map(|contributor| {
+                contributor.tools_for_step(&self.session_store, &self.thread_store, &step_store)
+            })
             .collect()
     }
 
@@ -2025,6 +2105,16 @@ impl GoalExtensionHarness {
         last_usage: &TokenUsage,
     ) {
         let turn_store = ExtensionData::new(turn_id);
+        self.record_token_usage_in_store(&turn_store, usage, last_usage)
+            .await;
+    }
+
+    async fn record_token_usage_in_store(
+        &self,
+        turn_store: &ExtensionData,
+        usage: &TokenUsage,
+        last_usage: &TokenUsage,
+    ) {
         let token_usage = TokenUsageInfo {
             total_token_usage: usage.clone(),
             last_usage_includes_reasoning: None,
@@ -2038,7 +2128,7 @@ impl GoalExtensionHarness {
                 .on_token_usage(
                     &self.session_store,
                     &self.thread_store,
-                    &turn_store,
+                    turn_store,
                     &token_usage,
                 )
                 .await;
@@ -2134,7 +2224,7 @@ impl GoalExtensionHarness {
 fn tool_by_name<'a>(tools: &'a [Arc<dyn ToolExecutor>], name: &str) -> &'a Arc<dyn ToolExecutor> {
     tools
         .iter()
-        .find(|tool| tool.tool_name().namespace.is_none() && tool.tool_name().name == name)
+        .find(|tool| tool.tool_name() == codex_extension_api::ToolName::namespaced("goals", name))
         .expect("requested goal tool should exist")
 }
 
@@ -2142,7 +2232,7 @@ fn tool_call(tool_name: &str, call_id: &str, arguments: serde_json::Value) -> To
     ToolCall {
         turn_id: "turn-1".to_string(),
         call_id: call_id.to_string(),
-        tool_name: codex_extension_api::ToolName::plain(tool_name),
+        tool_name: codex_extension_api::ToolName::namespaced("goals", tool_name),
         model: "gpt-test".to_string(),
         codex_turn_metadata: None,
         truncation_policy: TruncationPolicy::Bytes(1024),

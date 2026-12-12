@@ -17,6 +17,7 @@ Scenario: New context window tool installs fresh full context before the next fo
     [03] <PERMISSIONS_INSTRUCTIONS>
     [04] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/developer[3]:

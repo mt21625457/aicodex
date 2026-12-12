@@ -147,6 +147,7 @@ use crate::responses_metadata::subagent_header_value;
 use crate::responses_reasoning_replay::ResponsesReasoningReplay;
 use crate::responses_reasoning_replay::responses_reasoning_replay;
 use crate::responses_reasoning_replay::strip_reasoning_content_for_responses_input;
+use crate::session::turn_context::PredictionSource;
 use crate::session::turn_context::TurnContext;
 use crate::util::emit_feedback_auth_recovery_tags;
 use codex_feedback::FeedbackRequestTags;
@@ -553,6 +554,7 @@ pub struct ModelClient {
     // Resolved once when the session is created, like other session feature flags.
     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
+    pub(crate) prediction_source: Option<Arc<PredictionSource>>,
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -926,6 +928,7 @@ impl ModelClient {
             api_key_cyber_access_programs:
                 cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
             required_cyber_access_programs: None,
+            prediction_source: None,
         }
     }
 
@@ -974,6 +977,9 @@ impl ModelClient {
             .unwrap_or_default();
         self.api_key_cyber_access_programs = api_key_cyber_access_programs;
         self.required_cyber_access_programs = required_cyber_access_programs;
+        // Consume the startup binding. Only a parent's live source can be invalidated
+        // by a later change to that parent's active model.
+        self.prediction_source = thread_extension_data.remove();
         self
     }
 
@@ -1120,6 +1126,7 @@ impl ModelClient {
             event_sender: self.event_sender.clone(),
             http_client_factory: self.http_client_factory.clone(),
             required_cyber_access_programs: self.required_cyber_access_programs.clone(),
+            prediction_source: self.prediction_source.clone(),
         };
 
         ModelClientSession {
@@ -1569,8 +1576,21 @@ impl ModelClient {
         );
         let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
         let mut prefix = Vec::new();
-        let tools = if model_info.use_responses_lite {
-            if !prompt.tools.is_empty() {
+        let replay_tool = responses_metadata.guardian_replay_tool.as_deref();
+        if replay_tool.is_some() && !is_openai {
+            return Err(CodexErr::InvalidRequest(
+                "Encrypted MCP review requires OpenAI Responses".to_owned(),
+            ));
+        }
+        let tools = if model_info.use_responses_lite || replay_tool.is_some() {
+            // Responses uses deferred top-level tools to decrypt historical calls.
+            // Putting those tools in additional_tools would activate them. An
+            // additional_tools item also permits deferral without tool_search.
+            let needs_activation = replay_tool.is_some()
+                && !input
+                    .iter()
+                    .any(|item| matches!(item, ResponseItem::AdditionalTools { .. }));
+            if !prompt.tools.is_empty() || needs_activation {
                 let tools = if self.state.provider.capabilities().namespace_tools {
                     create_tools_json_for_responses_lite(prompt.tools.iter())?
                 } else {
@@ -1582,7 +1602,9 @@ impl ModelClient {
                     tools: Arc::from(tools),
                 });
             }
-            None
+            replay_tool
+                .map(|declaration| guardian_replay_tools(declaration, input.iter()))
+                .transpose()?
         } else {
             Some(create_tools_raw_json_for_responses_api(&prompt.tools)?.into())
         };
@@ -2087,6 +2109,10 @@ impl ModelClientSession {
         self.client.state.provider.info()
     }
 
+    pub(crate) fn responses_websocket_enabled_for_model(&self, model: &str) -> bool {
+        self.client.responses_websocket_enabled_for_model(model)
+    }
+
     /// 由普通采样在流建立后记录，摘要请求不会覆盖快照。保留实际发送的工具
     /// 顺序与 schema，避免压缩时动态插件重新发现导致前缀改变。
     pub(crate) fn record_deepseek_compaction_prefix(&self, prompt: &Prompt, model: &str) {
@@ -2183,6 +2209,12 @@ impl ModelClientSession {
             return !snapshot.tools.is_empty();
         }
         false
+    }
+
+    /// Keep the connection and routing state while forcing the next request to send full input.
+    pub(crate) fn discard_websocket_continuation(&mut self, reason: &'static str) {
+        self.websocket_session.last_response_rx = None;
+        self.websocket_session.continuation_reset_reason = Some(reason);
     }
 
     pub(crate) fn inference_tools_changed(&self, tools: &Arc<[ToolSpec]>) -> bool {
@@ -2722,6 +2754,17 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
+            // Validate each Core dispatch, including after auth recovery. HTTP retries
+            // and redirects are part of the same in-flight request.
+            if let Some(prediction) = &self.client.prediction_source {
+                prediction
+                    .validate(
+                        client_setup.auth_owner.as_ref(),
+                        model_info,
+                        request.access_programs,
+                    )
+                    .await?;
+            }
             let client = ApiResponsesClient::new(
                 transport,
                 with_default_stream_exclusions(client_setup.api_provider),
@@ -2749,6 +2792,7 @@ impl ResponsesHttpExecutor<'_> {
                 Ok(stream) => {
                     return Ok(OpenedModelResponse {
                         stream,
+                        wait_for_output: false,
                         telemetry: request_session_telemetry,
                         trace: inference_trace_attempt,
                         client: Arc::clone(&self.client.state),
@@ -2972,6 +3016,16 @@ impl ModelClientSession {
                 }
             }
 
+            if let Some(prediction) = &self.client.prediction_source {
+                prediction
+                    .validate(
+                        self.websocket_session.auth_owner.as_ref(),
+                        model_info,
+                        request.access_programs,
+                    )
+                    .await?;
+            }
+
             // Pick up Git results published during connection setup without waiting.
             websocket_metadata.refresh_websocket_workspaces();
             let mut client_metadata = self.client.build_ws_client_metadata(
@@ -2984,6 +3038,11 @@ impl ModelClientSession {
             }
             let (continuation, mode, reason, previous_item_type, current_item_type) =
                 match self.prepare_websocket_request(&request) {
+                    // Responses validates deferred tools against the current frame.
+                    // A delta can omit the additional_tools item that permits replay.
+                    Ok(_) if responses_metadata.guardian_replay_tool.is_some() => {
+                        (None, "full", "guardian_replay", "none", "none")
+                    }
                     Ok(continuation) => (
                         Some(continuation),
                         "incremental",
@@ -3189,6 +3248,7 @@ impl ModelClientSession {
             let (last_response_tx, last_response_rx) = oneshot::channel();
             let stream = OpenedModelResponse {
                 stream: stream_result,
+                wait_for_output: false,
                 telemetry: request_session_telemetry,
                 trace: inference_trace_attempt,
                 client: Arc::clone(&self.client.state),
@@ -3259,10 +3319,7 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
         reuse_response: bool,
     ) -> Result<()> {
-        if !self
-            .client
-            .responses_websocket_enabled_for_model(model_info.slug.as_str())
-        {
+        if !self.responses_websocket_enabled_for_model(&model_info.slug) {
             return Ok(());
         }
         if self.is_websocket_prewarmed().await {
@@ -3291,9 +3348,7 @@ impl ModelClientSession {
                 if !reuse_response {
                     // Keep the socket and its normalized images. Drop the continuation
                     // before waiting so cancellation cannot expose the warm-up ID.
-                    self.websocket_session.last_response_rx = None;
-                    self.websocket_session.continuation_reset_reason =
-                        Some("restored_history_warmup");
+                    self.discard_websocket_continuation("restored_history_warmup");
                 }
                 let mut stream = (*opened).into_raw_stream()?;
                 // Wait for the v2 warmup request to complete before sending the first turn request.
@@ -3363,10 +3418,7 @@ impl ModelClientSession {
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
             WireApi::Responses => {
-                if self
-                    .client
-                    .responses_websocket_enabled_for_model(model_info.slug.as_str())
-                {
+                if self.responses_websocket_enabled_for_model(&model_info.slug) {
                     let request_trace = current_span_w3c_trace_context();
                     match self
                         .stream_responses_websocket(
@@ -3430,6 +3482,26 @@ fn stamp_ws_stream_request_start_ms(request: &mut ResponsesWsRequest<'_>) {
             X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY.to_string(),
             crate::turn_timing::now_unix_timestamp_ms().to_string(),
         );
+}
+
+pub(crate) fn guardian_replay_tools<'a>(
+    declaration: &codex_tools::ResponsesApiNamespace,
+    input: impl Iterator<Item = &'a ResponseItem> + Clone,
+) -> serde_json::Result<codex_api::ResponsesApiTools> {
+    let mut namespace = declaration.clone();
+    namespace.tools.retain(|entry| {
+        let codex_tools::ResponsesApiNamespaceTool::Function(tool) = entry else {
+            return false;
+        };
+        input.clone().any(|item| {
+            matches!(item,
+                ResponseItem::FunctionCall { namespace: Some(ns), name, .. }
+                    if ns == &namespace.name && name == &tool.name
+            )
+        })
+    });
+    let deferred = codex_tools::deferred_namespace(namespace);
+    create_tools_raw_json_for_responses_api(&[ToolSpec::Namespace(deferred)]).map(Into::into)
 }
 
 fn is_guardian_reviewer(responses_headers: &ApiHeaderMap) -> bool {
@@ -3522,6 +3594,8 @@ const STREAM_DROPPED_REASON: &str = "response stream dropped before provider ter
 /// a synchronous post-hook must finish before Core can use the response.
 pub(crate) struct OpenedModelResponse {
     stream: codex_api::ResponseStream,
+    /// Defer provisional events until this attempt has output to publish.
+    pub(crate) wait_for_output: bool,
     telemetry: SessionTelemetry,
     trace: InferenceTraceAttempt,
     client: Arc<ModelClientState>,
@@ -3546,7 +3620,12 @@ impl OpenedModelResponse {
             Arc<crate::session::step_context::StepContext>,
         )>,
     ) -> Result<SamplingStream> {
-        let delivery = ResponseDelivery::new(attempt, settlement, sampling_turn.is_some());
+        let delivery = ResponseDelivery::new(
+            attempt,
+            settlement,
+            sampling_turn.is_some(),
+            self.wait_for_output,
+        );
         let routing_affinity = self.stream.routing_affinity.take();
         let request_id = self.stream.upstream_request_id.take();
         let interrupt = self.stream.interrupt.take();
@@ -3606,7 +3685,6 @@ where
     let request_id = upstream_request_id.clone();
 
     tokio::spawn(async move {
-        let mut logged_error = false;
         let collect_output_items =
             last_response_tx.is_some() || inference_trace_attempt.needs_output_items();
         let mut items_added: Vec<ResponseItem> = Vec::new();
@@ -3633,8 +3711,7 @@ where
             let Some(event) = event else {
                 break;
             };
-            let overflow = delivery.would_overflow(&event);
-            let event = if overflow {
+            let event = if delivery.would_overflow(&event) {
                 Err(ApiError::Stream(
                     "sampling response exceeded event buffer limit".to_owned(),
                 ))
@@ -3718,7 +3795,6 @@ where
                     let mapped = provider.map_api_error(err);
                     // Terminal response output is trace evidence. Only streamed done items
                     // belong to the continuation cache or reach tool dispatch.
-                    let completed_item_count = items_added.len();
                     if inference_trace_attempt.needs_output_items()
                         && let CodexErrorDetails::ResponseIncomplete(incomplete) = mapped.details()
                     {
@@ -3739,11 +3815,7 @@ where
                         upstream_request_id,
                         &items_added,
                     );
-                    items_added.truncate(completed_item_count);
-                    if !logged_error {
-                        session_telemetry.see_event_completed_failed(&mapped);
-                        logged_error = true;
-                    }
+                    session_telemetry.see_event_completed_failed(&mapped);
                     Err(mapped)
                 }
             };
@@ -3758,7 +3830,9 @@ where
                 }
                 return;
             }
-            if overflow {
+            // Interceptors may yield extra frames. A later completion must not
+            // release failed output, post usage, or populate the continuation.
+            if terminal {
                 return;
             }
         }

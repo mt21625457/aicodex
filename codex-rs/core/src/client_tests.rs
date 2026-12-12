@@ -2530,6 +2530,46 @@ async fn untraced_http_stream_releases_completed_output_before_response_ends() {
 }
 
 #[tokio::test]
+async fn client_rejection_discards_provisional_events_and_trailing_completion() {
+    let events = futures::stream::iter([
+        Ok(ResponseEvent::Created {
+            response_id: Some("rejected".into()),
+        }),
+        Err(codex_api::ApiError::InvalidRequest {
+            message: "invalid synthetic tool declaration".into(),
+        }),
+        Ok(ResponseEvent::Completed {
+            response_id: "rejected".into(),
+            token_usage: None,
+            usage_metadata: None,
+            reasoning_removals: None,
+            end_turn: None,
+            provider_stop_reason: None,
+        }),
+    ]);
+    let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
+    let mut stream = super::map_response_events(
+        None,
+        events,
+        test_session_telemetry(),
+        InferenceTraceAttempt::disabled(),
+        &test_model_client(SessionSource::Cli).state,
+        Some(last_response_tx),
+        super::ResponseDelivery::new(
+            &mut None, None, /*ordinary_sampling*/ true, /*wait_for_output*/ true,
+        ),
+    );
+    let error = stream.next().await.unwrap().event.unwrap_err();
+    assert!(matches!(
+        error.details(),
+        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
+            if message == "invalid synthetic tool declaration"
+    ));
+    assert!(stream.next().await.is_none());
+    assert!(last_response_rx.await.is_err());
+}
+
+#[tokio::test]
 async fn incomplete_response_traces_attempted_call_without_streaming_it() -> anyhow::Result<()> {
     let item = json!({
         "type": "function_call",
@@ -3707,6 +3747,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     drop(tx_event);
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
+        wait_for_output: false,
         stream: codex_api::ResponseStream {
             routing_affinity: None,
             rx_event,

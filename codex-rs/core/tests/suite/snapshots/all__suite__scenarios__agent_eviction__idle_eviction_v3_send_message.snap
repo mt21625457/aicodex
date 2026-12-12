@@ -7,12 +7,12 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=78d1a64dc0e9dd89):
-        - namespace/functions; hash=f33f647fee88e25e
+00:additional_tools/developer (2; hash=97a542c8ed905b8d):
+        - namespace/functions; hash=9b075e9ca3d3fdbc
           - custom/exec
           - function/wait
-          - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=38cece46a6d25aca
+          - function/list_agent_models
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=8402035bdfa22044
           - function/list_agents
           - function/send_message
           - function/spawn_agent
@@ -20,11 +20,15 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
           - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[2]:
+02:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -51,12 +55,12 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
 
 ## Window 2 (after request 6: input diverged at item 03)
 -- request 7 (turn) --
-00:additional_tools/developer (2; hash=78d1a64dc0e9dd89):
-        - namespace/functions; hash=f33f647fee88e25e
+00:additional_tools/developer (2; hash=97a542c8ed905b8d):
+        - namespace/functions; hash=9b075e9ca3d3fdbc
           - custom/exec
           - function/wait
-          - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=38cece46a6d25aca
+          - function/list_agent_models
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=8402035bdfa22044
           - function/list_agents
           - function/send_message
           - function/spawn_agent
@@ -64,11 +68,15 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
           - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[2]:
+02:message/developer[3]:
     [01] <context_continuation>
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:

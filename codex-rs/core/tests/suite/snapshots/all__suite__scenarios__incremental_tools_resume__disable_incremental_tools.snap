@@ -17,13 +17,13 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=05bb8f777d73911e):
-        - namespace/functions; hash=aca887ef399aebba
+00:additional_tools/developer (2; hash=344f5bdb04ce1a4e):
+        - namespace/functions; hash=d4e82db084513a6a
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=0b1310f523e8d5fb
 01:message/developer:
     <MODEL_INSTRUCTIONS>
@@ -34,6 +34,7 @@ Settings:
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -60,12 +61,12 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=f111c21038c90aae):
-        - namespace/functions; hash=e61b39bab731172a
+00:additional_tools/developer (2; hash=7cb63de23ff8bc1e):
+        - namespace/functions; hash=5adf6f5ac03f5c5a
           - function/update_plan
-          - function/request_user_input
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=0b1310f523e8d5fb
 01:message/developer:
     <MODEL_INSTRUCTIONS>
@@ -78,6 +79,7 @@ Settings: same as window 1
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 04:message/user:

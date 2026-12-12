@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { describe, it } from "@jest/globals";
 
-import { codexExecPath } from "./testCodex";
+import { resolveTestRuntime } from "./testCodex";
 
 const conformanceTimeoutMs = 300_000;
 const reviewerRegressionTimeoutMs = 180_000;
@@ -35,6 +35,14 @@ function conformanceDirectory(): string {
   throw new Error(`MCP conformance harness is missing; checked ${candidates.join(" and ")}`);
 }
 
+function conformanceEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  // The Python runner assigns a separate CODEX_HOME to each case.
+  delete env.AICODEX_HOME;
+  delete env.CODEX_SQLITE_HOME;
+  return env;
+}
+
 describe("MCP client conformance", () => {
   it(
     "does not introduce shipping, intermediate, or modern official conformance regressions",
@@ -46,7 +54,7 @@ describe("MCP client conformance", () => {
         path.join(path.dirname(conformancePackage), "dist", "index.js"),
         "pinned official CLI",
       );
-      const codexBinary = requireFile(codexExecPath, "built Codex binary");
+      const codexBinary = resolveTestRuntime();
       const baseline = requireFile(
         path.join(directory, "regression-baseline-v1.json"),
         "committed regression baseline",
@@ -71,6 +79,7 @@ describe("MCP client conformance", () => {
           reportPath,
         ],
         {
+          env: conformanceEnvironment(),
           encoding: "utf8",
           maxBuffer: 16 * 1024 * 1024,
           timeout: conformanceTimeoutMs - 10_000,
@@ -103,7 +112,7 @@ describe("MCP client conformance", () => {
     "does not introduce production reviewer or catalog-boundary regressions",
     () => {
       const directory = conformanceDirectory();
-      const codexBinary = requireFile(codexExecPath, "built Codex binary");
+      const codexBinary = resolveTestRuntime();
       const reviewer = requireFile(
         path.join(directory, "review_regressions.py"),
         "production reviewer regression runner",
@@ -127,6 +136,7 @@ describe("MCP client conformance", () => {
           reportPath,
         ],
         {
+          env: conformanceEnvironment(),
           encoding: "utf8",
           maxBuffer: 16 * 1024 * 1024,
           timeout: reviewerRegressionTimeoutMs - 10_000,

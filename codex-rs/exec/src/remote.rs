@@ -294,15 +294,21 @@ async fn run_turn(
             ),
             "remote thread already has an active turn"
         );
-        processor.print_thread_started(&thread.id);
     }
     approval_warning::warn_if_human_approval(policy, reviewer, /*flags_supported*/ false);
+    #[cfg(unix)]
+    let interrupt_output = processor.output().enable_interrupts()?;
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             let _ = interrupt_tx.send(());
+            #[cfg(unix)]
+            let _ = interrupt_output.send(event_processor::WriteStatus::Interrupted);
         }
     });
+    if is_cloud {
+        processor.print_thread_started(&thread.id);
+    }
     let turn_params = TurnStartParams {
         thread_id: thread.id.clone(),
         turn_trigger: Some("exec".into()),
@@ -354,6 +360,7 @@ async fn run_turn(
         ExecTurn {
             thread_id: thread.id,
             turn_id: started_turn.id,
+            pending_review: None,
             ephemeral: thread.ephemeral,
             history_mode: thread.history_mode,
         },

@@ -692,6 +692,39 @@ fn map_api_error_retains_only_the_catalog_miss_subreason() {
 }
 
 #[test]
+fn legacy_http_messages_do_not_make_bad_requests_transport_retryable() {
+    use serde_json::json;
+    let legacy = Some(CodexErrorSubreason::LegacyHttpMessage);
+    for (body, expected) in [
+        (json!({"detail": "rejected"}), legacy),
+        (json!({"error": {"message": "rejected"}}), legacy),
+        (json!({"detail": " "}), None),
+        (json!({"detail": ["rejected"]}), None),
+        (json!({"detail": "rejected", "param": "input"}), None),
+        (
+            json!({"error": {"message": "rejected", "code": null}}),
+            None,
+        ),
+        (
+            json!({"error": {"message": "rejected", "type": "invalid_request_error"}}),
+            None,
+        ),
+    ] {
+        let error = map_api_error(ApiError::Transport(TransportError::Http {
+            status: http::StatusCode::BAD_REQUEST,
+            url: None,
+            headers: None,
+            body: Some(body.to_string()),
+            retry_after: None,
+        }));
+        assert_eq!(error.subreason(), expected, "{body}");
+        assert_eq!(error.to_codex_protocol_error(), CodexErrorInfo::BadRequest);
+        assert!(!error.requires_http_fallback());
+        assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+    }
+}
+
+#[test]
 fn map_api_error_preserves_the_unsupported_value_subreason() {
     let bad_request = http::StatusCode::BAD_REQUEST;
     let unsupported = Some(CodexErrorSubreason::UnsupportedValue);

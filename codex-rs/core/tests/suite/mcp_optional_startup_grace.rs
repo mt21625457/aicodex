@@ -50,8 +50,10 @@ async fn optional_mcp_startup_grace_controls_initial_turn_tool_catalog(
     };
     let startup_timeout = match scenario {
         StartupGraceScenario::ShortGraceOmitsPending => PENDING_SERVER_TIMEOUT,
-        StartupGraceScenario::DisabledGraceRespectsStartupTimeout => Duration::from_millis(250),
-        StartupGraceScenario::CustomGraceIncludesReady
+        // Startup starts during fixture construction, before the first turn.
+        // Keep the server deadline safely beyond the 100 ms pending check.
+        StartupGraceScenario::DisabledGraceRespectsStartupTimeout
+        | StartupGraceScenario::CustomGraceIncludesReady
         | StartupGraceScenario::DisabledGraceWaitsForStartup => Duration::from_secs(1),
     };
     let responses_server = responses::start_mock_server().await;

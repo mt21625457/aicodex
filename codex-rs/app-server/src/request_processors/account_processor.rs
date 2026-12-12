@@ -1220,7 +1220,7 @@ impl AccountRequestProcessor {
                 .get_thread(thread_id)
                 .await
                 .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
-            let config = thread.config().await;
+            let config = thread.provider_config().await;
             self.config_manager
                 .check_thread_model_provider(&config)
                 .await
@@ -1657,9 +1657,13 @@ pub(crate) async fn logout_configured_account(
     // process can commit after deletion but before the account is removed.
     let enterprise_guard =
         if let Some((credential_name, issuer, keyring_backend)) = enterprise_grant {
-            EnterpriseOAuthCredentialGuard::acquire(&credential_name, &issuer, keyring_backend)
-                .await
-                .map(Some)
+            EnterpriseOAuthCredentialGuard::acquire_for_logout(
+                &credential_name,
+                &issuer,
+                config.mcp_oauth_credentials_store_mode,
+                keyring_backend,
+            )
+            .await
         } else {
             Ok(None)
         };
