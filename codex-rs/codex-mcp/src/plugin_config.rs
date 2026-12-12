@@ -187,6 +187,16 @@ fn normalize_plugin_mcp_server(
 
     let mut config = serde_json::from_value::<McpServerConfig>(JsonValue::Object(object))
         .map_err(|err| err.to_string())?;
+    if config
+        .oauth
+        .as_ref()
+        .is_some_and(|oauth| oauth.client_secret_env_var.is_some())
+    {
+        return Err(
+            "plugin MCP declarations cannot select a host OAuth client secret environment variable"
+                .to_string(),
+        );
+    }
     if matches!(config.auth, McpServerAuth::EmaAuth) {
         return Err(
             "plugin MCP declarations cannot select ema_auth; configure enterprise authentication in host policy"

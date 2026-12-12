@@ -21,9 +21,26 @@ tokio::task_local! {
 pub struct McpRequestTrace {
     trace: Option<W3cTraceContext>,
     parent: Span,
+    connection: Option<RequestConnection>,
 }
 
+/// Private RMCP request extension. Never copied into wire metadata or headers.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestConnection(pub(crate) u64);
+
 impl McpRequestTrace {
+    pub fn with_connection(mut self, connection_id: u64) -> Self {
+        self.connection = Some(RequestConnection(connection_id));
+        self
+    }
+
+    pub(crate) fn connection() -> Option<RequestConnection> {
+        CURRENT_REQUEST_TRACE
+            .try_with(|current| current.connection)
+            .ok()
+            .flatten()
+    }
+
     /// Retains only a valid inbound carrier; active spans take precedence over this fallback.
     pub fn from_w3c(trace: Option<W3cTraceContext>) -> Self {
         Self {
@@ -32,6 +49,7 @@ impl McpRequestTrace {
                 .and_then(codex_otel::context_from_w3c_trace_context)
                 .and_then(|context| codex_otel::w3c_trace_context_from_context(&context)),
             parent: Span::current(),
+            connection: None,
         }
     }
 
@@ -42,6 +60,7 @@ impl McpRequestTrace {
                 .try_with(|current| current.trace.clone())
                 .unwrap_or_default(),
             parent: Span::current(),
+            connection: Self::connection(),
         }
     }
 

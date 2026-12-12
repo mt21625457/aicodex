@@ -173,6 +173,9 @@ pub(super) fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Re
         if let Some(client_secret) = &oauth.client_secret {
             oauth_table["client_secret"] = value(client_secret.as_str());
         }
+        if let Some(name) = &oauth.client_secret_env_var {
+            oauth_table["client_secret_env_var"] = value(name.as_str());
+        }
         if let Some(method) = oauth.token_endpoint_auth_method {
             oauth_table["token_endpoint_auth_method"] = value(method.as_str());
         }

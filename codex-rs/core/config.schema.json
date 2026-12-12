@@ -3228,6 +3228,10 @@
           "description": "OAuth client secret used for token exchange with a pre-registered client.",
           "type": "string"
         },
+        "client_secret_env_var": {
+          "description": "Local environment variable containing the pre-registered client's OAuth secret. Mutually exclusive with client_secret. Only the variable name is stored.",
+          "type": "string"
+        },
         "token_endpoint_auth_method": {
           "allOf": [
             {

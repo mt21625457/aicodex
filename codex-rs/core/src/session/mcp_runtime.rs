@@ -199,6 +199,10 @@ impl Session {
                         continue;
                     };
                     if http_headers_helper.is_some()
+                        || server
+                            .oauth
+                            .as_ref()
+                            .is_some_and(|oauth| oauth.client_secret_env_var.is_some())
                         || env_http_headers
                             .as_ref()
                             .is_some_and(|headers| !headers.is_empty())
@@ -206,7 +210,7 @@ impl Session {
                         tracing::warn!(
                             environment_id,
                             server = name,
-                            "executor-local HTTP header helpers are not supported"
+                            "executor-local HTTP header helpers and environment credentials are not supported"
                         );
                         continue;
                     }

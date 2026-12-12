@@ -314,6 +314,7 @@ async fn replace_mcp_servers_streamable_http_serializes_oauth_resource() -> anyh
         McpServerConfig {
             oauth: Some(McpServerOAuthConfig {
                 client_id: Some("eci-prd-pub-codex-123".to_string()),
+                client_secret_env_var: Some("MCP_DOCS_SECRET".to_string()),
                 ..Default::default()
             }),
             oauth_resource: Some("https://resource.example.com".to_string()),
@@ -330,6 +331,8 @@ async fn replace_mcp_servers_streamable_http_serializes_oauth_resource() -> anyh
     let serialized = std::fs::read_to_string(&config_path)?;
     assert!(serialized.contains("[mcp_servers.docs.oauth]"));
     assert!(serialized.contains(r#"client_id = "eci-prd-pub-codex-123""#));
+    assert!(serialized.contains(r#"client_secret_env_var = "MCP_DOCS_SECRET""#));
+    assert!(!serialized.contains("client_secret ="));
     assert!(serialized.contains(r#"oauth_resource = "https://resource.example.com""#));
 
     let loaded = load_global_mcp_servers(codex_home.path()).await?;

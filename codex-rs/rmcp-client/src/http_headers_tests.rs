@@ -6,19 +6,25 @@ use pretty_assertions::assert_eq;
 #[tokio::test]
 async fn reserved_header_errors_do_not_echo_secrets() {
     let dir = tempfile::tempdir().expect("helper directory");
-    std::fs::write(dir.path().join("headers.json"), r#"{"Host":"secret"}"#).expect("write headers");
     let command = if cfg!(windows) {
         "type headers.json"
     } else {
         "cat headers.json"
     };
-    let error = run_helper(&McpHttpHeadersHelper::new(command), dir.path())
-        .await
-        .expect_err("reserved header");
-    assert_eq!(
-        error.to_string(),
-        "MCP HTTP headers helper returned a reserved header"
-    );
+    for name in ["Host", "Mcp-Method", "Mcp-Name", "Mcp-Param-User"] {
+        std::fs::write(
+            dir.path().join("headers.json"),
+            format!(r#"{{"{name}":"secret"}}"#),
+        )
+        .expect("write headers");
+        let error = run_helper(&McpHttpHeadersHelper::new(command), dir.path())
+            .await
+            .expect_err("reserved header");
+        assert_eq!(
+            error.to_string(),
+            "MCP HTTP headers helper returned a reserved header"
+        );
+    }
 }
 
 #[cfg(unix)]

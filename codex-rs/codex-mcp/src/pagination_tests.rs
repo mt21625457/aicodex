@@ -7,10 +7,11 @@ use std::time::Duration;
 use anyhow::anyhow;
 use pretty_assertions::assert_eq;
 
-use super::MAX_MCP_CATALOG_ITEMS;
+use super::MAX_CODEX_APPS_TOOL_CATALOG_ITEMS;
 use super::MAX_MCP_CATALOG_PAGES;
 use super::MAX_MCP_PAGINATION_CURSOR_BYTES;
 use super::collect_paginated;
+use super::collect_paginated_with_limit;
 
 #[tokio::test]
 async fn collects_all_pages_including_an_empty_cursor() {
@@ -92,18 +93,80 @@ async fn rejects_excessive_pagination_before_fetching_another_page() {
 }
 
 #[tokio::test]
+async fn accepts_exactly_1024_tools_across_pages() {
+    let tools = collect_paginated(
+        "tools/list",
+        /*overall_timeout*/ None,
+        |params| async move {
+            match params.and_then(|params| params.cursor) {
+                None => Ok((vec![(); 1_023], Some("last".to_string()))),
+                Some(cursor) if cursor == "last" => Ok((vec![()], None)),
+                Some(cursor) => Err(anyhow!("unexpected cursor: {cursor}")),
+            }
+        },
+    )
+    .await
+    .expect("the tool limit is inclusive");
+
+    assert_eq!(tools.len(), 1_024);
+}
+
+#[tokio::test]
+async fn resource_and_host_owned_apps_catalogs_keep_their_larger_limits() {
+    for method in ["resources/list", "resources/templates/list"] {
+        let resources = collect_paginated(method, /*overall_timeout*/ None, |_params| async {
+            Ok((vec![(); 2_048], None))
+        })
+        .await
+        .expect("the resource limit is independent of the tool limit");
+        assert_eq!(resources.len(), 2_048);
+        let error = collect_paginated(method, /*overall_timeout*/ None, |_params| async {
+            Ok((vec![(); 2_049], None))
+        })
+        .await
+        .expect_err("resources must remain bounded");
+        assert_eq!(
+            error.to_string(),
+            format!("{method} exceeded the catalog limit of 2048 items")
+        );
+    }
+
+    let tools = collect_paginated_with_limit(
+        "tools/list",
+        /*overall_timeout*/ None,
+        MAX_CODEX_APPS_TOOL_CATALOG_ITEMS,
+        |_params| async { Ok((vec![(); 8_192], None)) },
+    )
+    .await
+    .expect("host-owned Apps have a larger tool budget");
+    assert_eq!(tools.len(), 8_192);
+    let error = collect_paginated_with_limit(
+        "tools/list",
+        /*overall_timeout*/ None,
+        MAX_CODEX_APPS_TOOL_CATALOG_ITEMS,
+        |_params| async { Ok((vec![(); 8_193], None)) },
+    )
+    .await
+    .expect_err("host-owned Apps must remain bounded");
+    assert_eq!(
+        error.to_string(),
+        "tools/list exceeded the catalog limit of 8192 items"
+    );
+}
+
+#[tokio::test]
 async fn rejects_a_page_exceeding_the_catalog_item_limit() {
     let error = collect_paginated(
         "tools/list",
         /*overall_timeout*/ None,
-        |_params| async { Ok((vec![(); MAX_MCP_CATALOG_ITEMS + 1], None)) },
+        |_params| async { Ok((vec![(); 1_025], None)) },
     )
     .await
     .expect_err("an oversized catalog page must fail");
 
     assert_eq!(
         error.to_string(),
-        format!("tools/list exceeded the catalog limit of {MAX_MCP_CATALOG_ITEMS} items")
+        "tools/list exceeded the catalog limit of 1024 items"
     );
 }
 
@@ -114,7 +177,7 @@ async fn rejects_a_catalog_exceeding_the_item_limit_across_pages() {
         /*overall_timeout*/ None,
         |params| async move {
             match params.and_then(|params| params.cursor) {
-                None => Ok((vec![(); MAX_MCP_CATALOG_ITEMS], Some("last".to_string()))),
+                None => Ok((vec![(); 1_024], Some("last".to_string()))),
                 Some(cursor) if cursor == "last" => Ok((vec![()], None)),
                 Some(cursor) => Err(anyhow!("unexpected cursor: {cursor}")),
             }
@@ -125,7 +188,7 @@ async fn rejects_a_catalog_exceeding_the_item_limit_across_pages() {
 
     assert_eq!(
         error.to_string(),
-        format!("tools/list exceeded the catalog limit of {MAX_MCP_CATALOG_ITEMS} items")
+        "tools/list exceeded the catalog limit of 1024 items"
     );
 }
 

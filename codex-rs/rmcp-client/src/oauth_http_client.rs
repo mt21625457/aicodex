@@ -12,6 +12,7 @@ use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
 use http::StatusCode;
+use http::header::ACCEPT;
 use http::header::AUTHORIZATION;
 use http::header::CONTENT_ENCODING;
 use http::header::CONTENT_LENGTH;
@@ -19,24 +20,41 @@ use http::header::CONTENT_TYPE;
 use http::header::LOCATION;
 use http::header::TRANSFER_ENCODING;
 use http::header::USER_AGENT;
+use http::header::WWW_AUTHENTICATE;
 use oauth2::HttpRequest;
 use oauth2::HttpResponse;
+use rmcp::model::ClientCapabilities;
+use rmcp::model::ConstString;
+use rmcp::model::DiscoverRequest;
+use rmcp::model::DiscoverRequestParams;
+use rmcp::model::Implementation;
+use rmcp::model::JsonRpcRequest;
+use rmcp::model::ProtocolVersion;
+use rmcp::model::RequestId;
+use rmcp::model::RequestMetaObject;
 use rmcp::transport::auth::AuthorizationMetadata;
 use rmcp::transport::auth::OAuthHttpClient;
 use rmcp::transport::auth::OAuthHttpClientError;
 use rmcp::transport::auth::OAuthHttpClientFuture;
 use rmcp::transport::auth::OAuthHttpRedirectPolicy;
 use rmcp::transport::auth::OAuthHttpRequest;
-use url::Origin;
+use rmcp::transport::common::http_header::HEADER_MCP_METHOD;
+use rmcp::transport::common::http_header::HEADER_MCP_PROTOCOL_VERSION;
 use url::Url;
 
 use crate::auth_status::OAuthDiscoveryTimeout;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
+use crate::http_headers::is_reserved_mcp_header;
 use crate::utils::MCP_USER_AGENT;
+use crate::www_authenticate::discovery_challenge;
 
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_OAUTH_HTTP_REDIRECTS: usize = 10;
 static NEXT_OAUTH_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Only the internally created RPC needs a challenge, never its response body.
+#[derive(Clone, Copy)]
+struct McpChallengeProbe;
 
 tokio::task_local! {
     /// Bounds provider HTTP work during preparation, excluding credential lock waits and saves.
@@ -67,15 +85,78 @@ fn oauth_http_client_error(
 pub(crate) struct OAuthHttpClientAdapter {
     http_client: Arc<dyn HttpClient>,
     default_headers: HeaderMap,
-    resource_origin: Origin,
+    resource_url: Url,
+    probe_mcp_challenge: bool,
     timeout: OAuthDiscoveryTimeout,
     has_configured_headers: bool,
     redirect_mode: StreamableHttpRedirectMode,
 }
 
 impl OAuthHttpClientAdapter {
-    /// Recover only a candidate-local 503 without turning failed discovery into
-    /// missing metadata (which would enable RMCP's legacy endpoint fallback).
+    /// Only MCP resource endpoints can be probed with an RPC. Other users of
+    /// this adapter include direct OAuth issuers and enterprise IdPs.
+    pub(crate) fn with_mcp_challenge_probe(mut self) -> Self {
+        self.probe_mcp_challenge = true;
+        self
+    }
+
+    async fn probe_mcp_challenge(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<HttpResponse>, OAuthHttpClientError> {
+        // Discover is read-only and does not create an MCP session. Never
+        // replay it at a redirect target or send it to a metadata candidate.
+        let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
+        discover
+            .extensions
+            .insert(RequestMetaObject::with_client_context(
+                ProtocolVersion::V_2026_07_28,
+                Implementation::new("codex", env!("CARGO_PKG_VERSION")),
+                ClientCapabilities::default(),
+            ));
+        let rpc = JsonRpcRequest::new(RequestId::String("oauth-discovery".into()), discover);
+        let request = oauth2::http::Request::builder()
+            .method(Method::POST)
+            .extension(McpChallengeProbe)
+            .uri(self.resource_url.as_str())
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .header(
+                HEADER_MCP_PROTOCOL_VERSION,
+                ProtocolVersion::V_2026_07_28.as_str(),
+            )
+            .header(HEADER_MCP_METHOD, rpc.request.method.as_str())
+            .body(serde_json::to_vec(&rpc).map_err(oauth_http_client_error)?)
+            .map_err(oauth_http_client_error)?;
+        let mut response = self
+            .execute_request(request, OAuthHttpRedirectPolicy::Stop, timeout)
+            .await?;
+        match response.status() {
+            // Preserve terminal discovery failures. Returning the original 404
+            // instead would permit RMCP to synthesize legacy OAuth endpoints.
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => {
+                return Ok(Some(response));
+            }
+            status if status.is_server_error() => return Ok(Some(response)),
+            StatusCode::UNAUTHORIZED => {}
+            _ => return Ok(None),
+        }
+        let challenges = response
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|value| discovery_challenge(value.to_str().ok()?, &self.resource_url))
+            .collect::<Vec<_>>();
+        if challenges.is_empty() {
+            return Ok(None);
+        }
+        response.headers_mut().remove(WWW_AUTHENTICATE);
+        for challenge in challenges {
+            response.headers_mut().append(WWW_AUTHENTICATE, challenge);
+        }
+        Ok(Some(response))
+    }
+
     async fn execute_with_metadata_fallback(
         &self,
         request: HttpRequest,
@@ -87,29 +168,47 @@ impl OAuthHttpClientAdapter {
             .path()
             .strip_prefix("/.well-known/oauth-authorization-server")
             .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'));
-        let Some(issuer_path) = issuer_path.filter(|_| {
-            request.method() == Method::GET
-                && matches!(redirect_policy, OAuthHttpRedirectPolicy::Stop)
-        }) else {
+        let probe_resource =
+            self.probe_mcp_challenge && request.uri() == self.resource_url.as_str();
+        if request.method() != Method::GET
+            || redirect_policy != OAuthHttpRedirectPolicy::Stop
+            || (!probe_resource && issuer_path.is_none())
+        {
             return self
                 .execute_request(request, redirect_policy, timeout)
                 .await;
-        };
-        let mut candidates = vec![format!("/.well-known/openid-configuration{issuer_path}")];
-        if !issuer_path.is_empty() {
-            candidates.push(format!("{issuer_path}/.well-known/openid-configuration"));
         }
-        let mut candidate_url =
-            Url::parse(&request.uri().to_string()).map_err(oauth_http_client_error)?;
-        candidate_url.set_query(None);
-        candidate_url.set_fragment(None);
         let operation = async {
             let original = self
                 .execute_request(request.clone(), redirect_policy, timeout)
                 .await?;
-            if original.status() != StatusCode::SERVICE_UNAVAILABLE {
-                return Ok(original);
+            // RMCP probes the resource with GET. A POST-only MCP server may
+            // advertise both its protected resource metadata and scopes only
+            // on a challenged RPC. Leave discovery and validation to RMCP.
+            if probe_resource
+                && matches!(
+                    original.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                )
+                && let Some(challenge) = self.probe_mcp_challenge(timeout).await?
+            {
+                return Ok(challenge);
             }
+            // Recover only a candidate-local 503 without turning failed discovery
+            // into missing metadata (which would enable RMCP's legacy endpoints).
+            let Some(issuer_path) =
+                issuer_path.filter(|_| original.status() == StatusCode::SERVICE_UNAVAILABLE)
+            else {
+                return Ok(original);
+            };
+            let mut candidates = vec![format!("/.well-known/openid-configuration{issuer_path}")];
+            if !issuer_path.is_empty() {
+                candidates.push(format!("{issuer_path}/.well-known/openid-configuration"));
+            }
+            let mut candidate_url =
+                Url::parse(&request.uri().to_string()).map_err(oauth_http_client_error)?;
+            candidate_url.set_query(None);
+            candidate_url.set_fragment(None);
             // These are the same issuer's OIDC candidates, in RMCP's discovery
             // order. Reuse the adapter's header, origin and body-size checks.
             // Do not follow redirects here: RMCP owns discovery redirect policy.
@@ -185,7 +284,8 @@ impl OAuthHttpClientAdapter {
         Ok(Self {
             http_client,
             default_headers,
-            resource_origin: Url::parse(resource_url)?.origin(),
+            resource_url: Url::parse(resource_url)?,
+            probe_mcp_challenge: false,
             timeout: OAuthDiscoveryTimeout::Requested,
             has_configured_headers,
             redirect_mode,
@@ -203,7 +303,8 @@ impl OAuthHttpClientAdapter {
         Ok(Self {
             http_client,
             default_headers,
-            resource_origin: Url::parse(resource_url)?.origin(),
+            resource_url: Url::parse(resource_url)?,
+            probe_mcp_challenge: false,
             timeout: OAuthDiscoveryTimeout::Capped(max_timeout),
             has_configured_headers,
             redirect_mode,
@@ -226,13 +327,21 @@ impl OAuthHttpClientAdapter {
             }
         };
         let (parts, body) = request.into_parts();
+        let is_challenge_probe = parts.extensions.get::<McpChallengeProbe>().is_some();
         let mut request_url =
             Url::parse(&parts.uri.to_string()).map_err(oauth_http_client_error)?;
-        let is_resource_origin = request_url.origin() == self.resource_origin;
-        let mut headers = if is_resource_origin {
-            self.default_headers.clone()
-        } else {
+        let is_resource_origin = request_url.origin() == self.resource_url.origin();
+        let mut headers = if !is_resource_origin {
             HeaderMap::new()
+        } else if is_challenge_probe {
+            // A fresh, sessionless probe owns its framing and routing headers.
+            self.default_headers
+                .iter()
+                .filter(|(name, _)| !is_reserved_mcp_header(name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        } else {
+            self.default_headers.clone()
         };
         for name in parts.headers.keys() {
             headers.remove(name);
@@ -301,6 +410,11 @@ impl OAuthHttpClientAdapter {
                 .http_request_stream(params.clone())
                 .await
                 .map_err(oauth_http_client_error)?;
+            // A public MCP server may return a long-lived event stream. Drop
+            // it once we have the status and headers, even for a successful RPC.
+            if is_challenge_probe {
+                break (response, Vec::new());
+            }
             let mut body = Vec::new();
             while let Some(chunk) = body_stream.recv().await.map_err(oauth_http_client_error)? {
                 if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
@@ -332,7 +446,7 @@ impl OAuthHttpClientAdapter {
                 .iter()
                 .find(|header| header.name.eq_ignore_ascii_case(LOCATION.as_str()))
                 .and_then(|header| request_url.join(&header.value).ok())
-                .filter(|url| url.origin() == self.resource_origin)
+                .filter(|url| url.origin() == self.resource_url.origin())
             else {
                 break (response, body);
             };

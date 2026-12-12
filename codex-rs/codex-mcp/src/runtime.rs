@@ -1387,6 +1387,18 @@ impl McpRuntimeContext {
         config: &codex_config::McpServerConfig,
         environment: Option<&Arc<Environment>>,
     ) -> Result<Arc<dyn HttpClient>, String> {
+        // An executor can parse its own config as local before the host assigns
+        // its actual environment. Check that binding again before login or refresh.
+        if config
+            .oauth
+            .as_ref()
+            .is_some_and(|oauth| oauth.client_secret_env_var.is_some())
+            && (!config.is_local_environment() || environment.is_some_and(|env| env.is_remote()))
+        {
+            return Err(
+                "MCP OAuth client secret environment variables require host-local HTTP".to_string(),
+            );
+        }
         let client = match environment {
             Some(environment) if environment.is_remote() => environment.get_http_client(),
             Some(_) | None => self.local_http_client(),
@@ -1672,6 +1684,27 @@ mod tests {
             Err(error) => panic!("local HTTP MCP should resolve: {error}"),
         };
         assert!(resolved_runtime.is_none());
+    }
+
+    #[test]
+    fn executor_rebinding_cannot_resolve_a_host_oauth_secret() {
+        let runtime = McpRuntimeContext::new(
+            Arc::new(environment_manager_without_environments()),
+            std::env::temp_dir(),
+        );
+        let mut config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "url": "https://example.test/mcp",
+            "oauth": {"client_id": "client", "client_secret_env_var": "MCP_SECRET"}
+        }))
+        .expect("server declaration with an implicit local environment");
+        config.environment_id = "remote".to_string();
+        assert_eq!(
+            runtime
+                .http_client_for_server(&config, None)
+                .err()
+                .as_deref(),
+            Some("MCP OAuth client secret environment variables require host-local HTTP")
+        );
     }
 
     #[tokio::test]

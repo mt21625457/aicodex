@@ -397,6 +397,8 @@ impl McpServerConnectionIdentity {
                 == other.oauth_config.as_ref().and_then(|oauth| oauth.client_id.as_ref())
             && self.oauth_config.as_ref().and_then(|oauth| oauth.client_secret.as_ref())
                 == other.oauth_config.as_ref().and_then(|oauth| oauth.client_secret.as_ref())
+            && self.oauth_config.as_ref().and_then(|oauth| oauth.client_secret_env_var.as_ref())
+                == other.oauth_config.as_ref().and_then(|oauth| oauth.client_secret_env_var.as_ref())
             && same_resolved_environment(&self.resolved_environment, &other.resolved_environment)
             && self.local_stdio_fallback_cwd == other.local_stdio_fallback_cwd
             && self.referenced_environment_variables == other.referenced_environment_variables

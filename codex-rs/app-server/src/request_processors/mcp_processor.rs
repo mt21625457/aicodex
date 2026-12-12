@@ -49,9 +49,10 @@ impl McpRequestProcessor {
 
     pub(crate) async fn mcp_server_oauth_login(
         &self,
+        request_id: &ConnectionRequestId,
         params: McpServerOauthLoginParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.mcp_server_oauth_login_response(params)
+        self.mcp_server_oauth_login_response(request_id, params)
             .await
             .map(|response| Some(response.into()))
     }
@@ -134,6 +135,7 @@ impl McpRequestProcessor {
 
     async fn mcp_server_oauth_login_response(
         &self,
+        request_id: &ConnectionRequestId,
         params: McpServerOauthLoginParams,
     ) -> Result<McpServerOauthLoginResponse, JSONRPCErrorError> {
         let McpServerOauthLoginParams {
@@ -309,6 +311,10 @@ impl McpRequestProcessor {
             } else {
                 None
             };
+            let context = codex_rmcp_client::McpOAuthLoginContext {
+                connection_id: request_id.connection_id.0,
+                explicit_scopes: scopes.is_some(),
+            };
             let resolved_scopes =
                 resolve_oauth_scopes(scopes, server.scopes.clone(), discovered_scopes);
             let oauth_credential_name = server.oauth_credential_name(&name);
@@ -340,6 +346,7 @@ impl McpRequestProcessor {
                 mcp_config.mcp_oauth_callback_url.as_deref(),
                 http_client,
                 redirect_mode,
+                Some(context),
             )
             .await
             .map_err(|err| {
@@ -842,7 +849,8 @@ impl McpRequestProcessor {
         let task = Box::pin(task);
         async move {
             let trace =
-                McpRequestTrace::from_w3c(self.outgoing.request_trace_context(request_id).await);
+                McpRequestTrace::from_w3c(self.outgoing.request_trace_context(request_id).await)
+                    .with_connection(request_id.connection_id.0);
             tokio::spawn(AuthStorageOriginator::current().scope(trace.scope(task)));
         }
     }

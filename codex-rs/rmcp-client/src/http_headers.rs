@@ -19,6 +19,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
 use http::HeaderMap;
+use http::HeaderName;
 use tokio::time::Instant;
 use url::Origin;
 use url::Url;
@@ -390,32 +391,38 @@ async fn run_helper(helper: &McpHttpHeadersHelper, cwd: &Path) -> Result<HeaderM
         // Helper values replace same-name configured headers, except explicit Authorization.
         // Google IAP uses Proxy-Authorization alongside application Authorization. For HTTPS MCP
         // URLs it is sent through the forward-proxy tunnel to IAP, not used as CONNECT auth.
-        if matches!(
-            name.as_str(),
-            "accept"
-                | "connection"
-                | "content-encoding"
-                | "content-length"
-                | "content-type"
-                | "host"
-                | "keep-alive"
-                | "last-event-id"
-                | "mcp-protocol-version"
-                | "mcp-session-id"
-                | "origin"
-                | "proxy-connection"
-                | "referer"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-        ) {
+        if is_reserved_mcp_header(name) {
             return Err(anyhow!(
                 "MCP HTTP headers helper returned a reserved header"
             ));
         }
     }
     Ok(headers)
+}
+
+pub(crate) fn is_reserved_mcp_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "accept"
+            | "connection"
+            | "content-encoding"
+            | "content-length"
+            | "content-type"
+            | "host"
+            | "keep-alive"
+            | "last-event-id"
+            | "mcp-method"
+            | "mcp-name"
+            | "mcp-protocol-version"
+            | "mcp-session-id"
+            | "origin"
+            | "proxy-connection"
+            | "referer"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || name.as_str().starts_with("mcp-param-")
 }
 
 #[cfg(test)]

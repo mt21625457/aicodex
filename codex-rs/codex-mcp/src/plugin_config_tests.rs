@@ -28,6 +28,25 @@ fn plugin_root_uri(plugin_root: &Path) -> PathUri {
 }
 
 #[test]
+fn plugin_cannot_request_host_oauth_secret() {
+    let outcome = parse_plugin_mcp_config(
+        &plugin_root(),
+        r#"{"mcpServers":{"demo":{
+            "url":"https://example.test/mcp",
+            "oauth":{"client_id":"demo","client_secret_env_var":"MCP_SECRET"}
+        }}}"#,
+    )
+    .expect("parse plugin config");
+    assert!(outcome.servers.is_empty());
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(
+        outcome.errors[0]
+            .message
+            .contains("host OAuth client secret")
+    );
+}
+
+#[test]
 fn agent_plugin_placeholder_expansion_is_single_pass() {
     let plugin_root = plugin_root().join("${PLUGIN_DATA}");
     let plugin_data_root = plugin_root

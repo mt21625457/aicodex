@@ -246,7 +246,8 @@ async fn discover_streamable_http_oauth_with_headers_and_http_client(
                 redirect_mode,
             )?
         }
-    };
+    }
+    .with_mcp_challenge_probe();
     let mut authorization_manager =
         AuthorizationManager::new_with_oauth_http_client(url, Arc::new(oauth_http_client)).await?;
     authorization_manager.set_allow_missing_issuer(true);

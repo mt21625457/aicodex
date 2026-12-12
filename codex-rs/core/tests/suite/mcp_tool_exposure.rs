@@ -1542,7 +1542,7 @@ async fn elevated_apps_catalog_limit_requires_host_owned_registration() -> Resul
         if extension_id == Some("test-extension") {
             let error = startup.expect_err("an extension must retain the standard catalog limit");
             assert!(
-                error.to_string().contains("catalog limit of 2048 items"),
+                error.to_string().contains("catalog limit of 1024 items"),
                 "an extension named codex_apps must not inherit the trusted Apps limit: {error}"
             );
             continue;

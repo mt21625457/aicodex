@@ -18,6 +18,7 @@ use sse_stream::Sse;
 use super::OAuthRuntime;
 use crate::http_client_adapter::StreamableHttpClientAdapter;
 use crate::http_client_adapter::StreamableHttpClientAdapterError;
+use crate::trace_context::RequestConnection;
 
 #[derive(Clone)]
 pub(crate) struct OAuthStreamableHttpClient {
@@ -38,6 +39,7 @@ impl OAuthStreamableHttpClient {
         &self,
         auth_token: Option<String>,
         session_id: Option<&Arc<str>>,
+        connection: Option<RequestConnection>,
         call: F,
     ) -> Result<T, StreamableHttpError<StreamableHttpClientAdapterError>>
     where
@@ -45,7 +47,7 @@ impl OAuthStreamableHttpClient {
         Fut: Future<Output = Result<T, StreamableHttpError<StreamableHttpClientAdapterError>>>,
     {
         // Match RMCP AuthClient's reactive behavior, with owned authentication tasks.
-        let auth_token = match auth_token {
+        let mut auth_token = match auth_token {
             None => match self.runtime.get_access_token().await {
                 Ok(token) => Some(token),
                 Err(AuthError::AuthorizationRequired) => None,
@@ -53,19 +55,22 @@ impl OAuthStreamableHttpClient {
             },
             token => token,
         };
-        match call(auth_token.clone()).await {
+        let result = match call(auth_token.clone()).await {
             Err(StreamableHttpError::AuthRequired(challenge)) => {
-                let Some(sent_token) = auth_token else {
+                let Some(sent_token) = auth_token.as_deref() else {
                     return Err(StreamableHttpError::AuthRequired(challenge));
                 };
                 let refreshed = match self.http_client.recovery_cleanup().filter(|cleanup| {
                     session_id.is_some_and(|session_id| cleanup.tracks(session_id))
                 }) {
-                    Some(cleanup) => cleanup.refresh(&self.runtime, &sent_token).await,
-                    None => self.runtime.refresh_access_token(&sent_token).await,
+                    Some(cleanup) => cleanup.refresh(&self.runtime, sent_token).await,
+                    None => self.runtime.refresh_access_token(sent_token).await,
                 };
                 match refreshed {
-                    Ok(fresh_token) if fresh_token != sent_token => call(Some(fresh_token)).await,
+                    Ok(fresh_token) if fresh_token != sent_token => {
+                        auth_token = Some(fresh_token);
+                        call(auth_token.clone()).await
+                    }
                     Ok(_) | Err(AuthError::AuthorizationRequired) => {
                         Err(StreamableHttpError::AuthRequired(challenge))
                     }
@@ -73,7 +78,18 @@ impl OAuthStreamableHttpClient {
                 }
             }
             result => result,
+        };
+        // The host initiates the consent flow separately. Never replay the
+        // failed operation here, even when the challenge has a usable scope.
+        if let Err(StreamableHttpError::InsufficientScope(challenge)) = &result
+            && let Some(connection) = connection
+            && let Some(required) = challenge.get_required_scope()
+            && let Some(sent) = auth_token.as_deref()
+            && let Some(tokens) = self.runtime.stored_credentials().await
+        {
+            super::scope_upgrade::remember(connection.0, &tokens, sent, required);
         }
+        result
     }
 }
 
@@ -88,7 +104,15 @@ impl StreamableHttpClient for OAuthStreamableHttpClient {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.call_with_auth(auth_token, session_id.as_ref(), |token| {
+        let connection = match &message {
+            ClientJsonRpcMessage::Request(request) => {
+                rmcp::model::GetExtensions::extensions(&request.request)
+                    .get::<RequestConnection>()
+                    .copied()
+            }
+            _ => None,
+        };
+        self.call_with_auth(auth_token, session_id.as_ref(), connection, |token| {
             self.http_client.post_message(
                 uri.clone(),
                 message.clone(),
@@ -109,7 +133,7 @@ impl StreamableHttpClient for OAuthStreamableHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxStream<'static, Result<Sse, sse_stream::Error>>, StreamableHttpError<Self::Error>>
     {
-        self.call_with_auth(auth_token, session_id.as_ref(), |token| {
+        self.call_with_auth(auth_token, session_id.as_ref(), None, |token| {
             self.http_client.get_stream(
                 uri.clone(),
                 session_id.clone(),

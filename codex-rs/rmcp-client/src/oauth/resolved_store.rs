@@ -230,6 +230,11 @@ impl ResolvedOAuthCredentialStore {
             }
             Backend::Keyring(_) => self.save(keyring_store, server_name, tokens),
         };
+        if result.is_ok()
+            && let Some(previous) = expected
+        {
+            super::scope_upgrade::refreshed(previous, tokens);
+        }
         observation.record_save_attempt(telemetry::store(self), &result);
         if matches!(self.backend, Backend::Keyring(_))
             && let Err(error) = &result

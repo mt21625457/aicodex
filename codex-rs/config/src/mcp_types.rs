@@ -168,6 +168,11 @@ pub struct McpServerOAuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<RedactedString>,
 
+    /// Local environment variable containing the pre-registered client's OAuth secret.
+    /// Mutually exclusive with client_secret. Only the variable name is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env_var: Option<String>,
+
     /// Registered EMA client authentication method. Defaults to client_secret_basic
     /// when a secret is configured; requires a client secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +194,33 @@ pub struct McpServerOAuthConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub ema_registration: Option<McpEmaRegistration>,
+}
+
+impl McpServerOAuthConfig {
+    /// Validate the reference before either loading a server or resolving credentials
+    /// from an OAuth configuration supplied directly by a caller.
+    pub fn validate_client_secret_env_var(&self) -> Result<(), &'static str> {
+        let Some(name) = &self.client_secret_env_var else {
+            return Ok(());
+        };
+        if self.client_secret.is_some() {
+            return Err("oauth.client_secret_env_var conflicts with oauth.client_secret");
+        }
+        if self
+            .client_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("oauth.client_secret_env_var requires oauth.client_id");
+        }
+        if name.trim().is_empty()
+            || name.contains(['\0', '='])
+            || codex_protocol::shell_environment::is_non_inheritable_env_var(name)
+        {
+            return Err("oauth.client_secret_env_var must name an allowed environment variable");
+        }
+        Ok(())
+    }
 }
 
 /// Authentication flow for an HTTP MCP server. Explicit credentials take
@@ -587,6 +619,17 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
         let environment_id =
             environment_id.unwrap_or_else(|| DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string());
         let auth = auth.unwrap_or_default();
+        if let Some(oauth) = &oauth {
+            oauth.validate_client_secret_env_var()?;
+            if oauth.client_secret_env_var.is_some()
+                && (environment_id != DEFAULT_MCP_SERVER_ENVIRONMENT_ID
+                    || !matches!(auth, McpServerAuth::OAuth))
+            {
+                return Err(
+                    "oauth.client_secret_env_var requires a local OAuth MCP server".to_string(),
+                );
+            }
+        }
         if let Some(oauth) = &oauth
             && let Some(client_secret) = &oauth.client_secret
         {

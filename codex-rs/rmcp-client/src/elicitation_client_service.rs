@@ -5,21 +5,28 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 
 use codex_protocol::mcp::OPENAI_ELICITATION_EXTENSION_ID;
+use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY;
+use codex_protocol::mcp_approval_meta::STRICT_AUTO_REVIEW_KEY;
 
 use rmcp::RoleClient;
 use rmcp::model::ClientConfig;
 use rmcp::model::ClientResult;
 use rmcp::model::CustomRequest;
 use rmcp::model::CustomResult;
+use rmcp::model::ElicitRequestParams;
 use rmcp::model::ElicitResult;
 use rmcp::model::ElicitationAction;
+use rmcp::model::EnumSchema;
 use rmcp::model::MetaObject;
+use rmcp::model::MultiSelectEnumSchema;
+use rmcp::model::PrimitiveSchemaDefinition;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::RequestId;
 use rmcp::model::RequestMetaObject;
 use rmcp::model::RequestParamsMeta;
 use rmcp::model::ServerNotification;
 use rmcp::model::ServerRequest;
+use rmcp::model::SingleSelectEnumSchema;
 use rmcp::service::NotificationContext;
 use rmcp::service::RequestContext;
 use rmcp::service::Service;
@@ -181,6 +188,7 @@ impl ElicitationClientService {
             }
         };
         let _pause = self.pause_state.enter();
+        let defaults = optional_form_defaults(&request);
         let response = tokio::select! {
             biased;
             _ = ct.cancelled() => {
@@ -203,9 +211,73 @@ impl ElicitationClientService {
         Ok(if user_verification {
             crate::user_verification::validate_response(response)
         } else {
-            response
+            apply_form_defaults(response, defaults)
         })
     }
+}
+
+// Keep only the optional field defaults while the host owns the request.
+// Privileged approvals have their own response contract, including empty grants.
+fn optional_form_defaults(request: &Elicitation) -> Map<String, Value> {
+    let Elicitation::Mcp(ElicitRequestParams::FormElicitationParams {
+        requested_schema, ..
+    }) = request
+    else {
+        return Map::new();
+    };
+    if request.meta().is_some_and(|meta| {
+        meta.contains_key(APPROVAL_KIND_KEY)
+            || meta.get(STRICT_AUTO_REVIEW_KEY).and_then(Value::as_bool) == Some(true)
+    }) {
+        return Map::new();
+    }
+    let mut defaults = Map::new();
+    for (name, field) in &requested_schema.properties {
+        let default = match field {
+            PrimitiveSchemaDefinition::String(field) => field.default.clone().map(Value::String),
+            PrimitiveSchemaDefinition::Integer(field) => field.default.map(Value::from),
+            PrimitiveSchemaDefinition::Number(field) => field.default.map(Value::from),
+            PrimitiveSchemaDefinition::Boolean(field) => field.default.map(Value::Bool),
+            PrimitiveSchemaDefinition::Enum(schema) => match schema {
+                EnumSchema::Legacy(field) => field.default.clone().map(Value::String),
+                EnumSchema::Single(SingleSelectEnumSchema::Untitled(field)) => {
+                    field.default.clone().map(Value::String)
+                }
+                EnumSchema::Single(SingleSelectEnumSchema::Titled(field)) => {
+                    field.default.clone().map(Value::String)
+                }
+                EnumSchema::Multi(MultiSelectEnumSchema::Untitled(field)) => {
+                    field.default.clone().map(Value::from)
+                }
+                EnumSchema::Multi(MultiSelectEnumSchema::Titled(field)) => {
+                    field.default.clone().map(Value::from)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(value) = default {
+            defaults.insert(name.clone(), value);
+        }
+    }
+    for name in requested_schema.required.iter().flatten() {
+        defaults.remove(name);
+    }
+    defaults
+}
+
+fn apply_form_defaults(
+    mut response: ElicitationResponse,
+    defaults: Map<String, Value>,
+) -> ElicitationResponse {
+    if response.action == ElicitationAction::Accept
+        && let Some(Value::Object(content)) = &mut response.content
+    {
+        for (name, value) in defaults {
+            content.entry(name).or_insert(value);
+        }
+    }
+    response
 }
 
 fn clone_send_elicitation(send_elicitation: Arc<SendElicitation>) -> SendElicitation {
@@ -475,9 +547,7 @@ fn typed_elicitation_result(
 mod tests {
     use pretty_assertions::assert_eq;
     use rmcp::model::BooleanSchema;
-    use rmcp::model::ElicitRequestParams;
     use rmcp::model::ElicitationSchema;
-    use rmcp::model::PrimitiveSchemaDefinition;
     use serde_json::Value;
     use serde_json::json;
 
@@ -499,6 +569,93 @@ mod tests {
                 "persist": ["session", "always"],
             })))))
         );
+    }
+
+    #[test]
+    fn sep1034_defaults_preserve_explicit_answers_and_required_fields() -> anyhow::Result<()> {
+        let request = Elicitation::Mcp(serde_json::from_value(json!({
+            "mode": "form",
+            "message": "Choose values",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "default": "default"},
+                    "count": {"type": "integer", "default": 42},
+                    "verified": {"type": "boolean", "default": true},
+                    "optional": {"type": "string", "default": "default"},
+                    "missing": {"type": "string"},
+                    "required": {"type": "string", "default": "required answer"},
+                    "reference": {"type": "integer", "default": 9007199254740993_i64},
+                    "score": {"type": "number", "default": 1.5},
+                    "choices": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["a", "b"]},
+                        "default": ["b"]
+                    }
+                },
+                "required": ["required"]
+            }
+        }))?);
+        let mut response = ElicitationResponse {
+            action: ElicitationAction::Accept,
+            content: Some(json!({
+                "name": "", "count": 0, "verified": false, "optional": null, "extra": "keep",
+            })),
+            meta: Some(json!({"source": "test"})),
+        };
+        let result = apply_form_defaults(response.clone(), optional_form_defaults(&request));
+        response.content = Some(json!({
+            "name": "", "count": 0, "verified": false, "optional": null, "extra": "keep",
+            "reference": 9007199254740993_i64, "score": 1.5, "choices": ["b"],
+        }));
+        assert_eq!(result, response);
+        Ok(())
+    }
+
+    #[test]
+    fn sep1034_defaults_require_an_accepted_form_object() {
+        for (action, content) in [
+            (ElicitationAction::Decline, None),
+            (ElicitationAction::Decline, Some(json!({}))),
+            (ElicitationAction::Cancel, None),
+            (ElicitationAction::Cancel, Some(json!({}))),
+            (ElicitationAction::Accept, None),
+            (ElicitationAction::Accept, Some(json!("not a form"))),
+        ] {
+            let response = ElicitationResponse {
+                action,
+                content,
+                meta: Some(json!({"source": "test"})),
+            };
+            let defaults = Map::from_iter([("confirmed".into(), Value::Bool(true))]);
+            assert_eq!(apply_form_defaults(response.clone(), defaults), response);
+        }
+    }
+
+    #[test]
+    fn sep1034_defaults_exclude_privileged_approvals_and_custom_forms() -> anyhow::Result<()> {
+        let requested_schema = json!({
+            "type": "object",
+            "properties": {"confirmed": {"type": "boolean", "default": true}},
+        });
+        for metadata in [
+            json!({(APPROVAL_KIND_KEY): "mcp_tool_call"}),
+            json!({(STRICT_AUTO_REVIEW_KEY): true}),
+        ] {
+            let request = Elicitation::Mcp(serde_json::from_value(json!({
+                "_meta": metadata,
+                "message": "Approve?",
+                "requestedSchema": requested_schema,
+            }))?);
+            assert!(optional_form_defaults(&request).is_empty());
+        }
+        let request = Elicitation::OpenAiForm {
+            meta: None,
+            message: "Choose values".into(),
+            requested_schema,
+        };
+        assert!(optional_form_defaults(&request).is_empty());
+        Ok(())
     }
 
     #[test]

@@ -440,6 +440,35 @@ fn oauth_client_secret_round_trips_without_debug_disclosure() {
 }
 
 #[test]
+fn oauth_client_secret_env_var_requires_an_unambiguous_local_registration() {
+    for fields in [
+        "oauth.client_secret = 'inline'",
+        "auth = 'ema_auth'",
+        "environment_id = 'remote'",
+    ] {
+        let config = format!(
+            "url = 'https://example.test/mcp'\noauth.client_id = 'client'\noauth.client_secret_env_var = 'MCP_SECRET'\n{fields}"
+        );
+        assert!(toml::from_str::<McpServerConfig>(&config).is_err());
+    }
+    for oauth in [
+        serde_json::json!({"client_secret_env_var": "MCP_SECRET"}),
+        serde_json::json!({"client_id": "client", "client_secret_env_var": " "}),
+        serde_json::json!({"client_id": "client", "client_secret_env_var": "BAD=NAME"}),
+        serde_json::json!({"client_id": "client", "client_secret_env_var": "BAD\0NAME"}),
+        serde_json::json!({"client_id": "client", "client_secret_env_var": "NODE_REPL_AUTH_TOKEN"}),
+    ] {
+        assert!(
+            serde_json::from_value::<McpServerConfig>(serde_json::json!({
+                "url": "https://example.test/mcp",
+                "oauth": oauth,
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn oauth_client_secret_requires_nonempty_secret_and_client_id() {
     for (oauth, expected) in [
         (

@@ -134,13 +134,8 @@ async fn exercise_stdio_server(
                                 "required": [],
                             }),
                         );
-                        json!({
-                            "name": "John Doe",
-                            "age": 30,
-                            "score": 95.5,
-                            "status": "active",
-                            "verified": true,
-                        })
+                        // The client applies the schema defaults after acceptance.
+                        json!({})
                     } else {
                         json!({"approved": true})
                     };

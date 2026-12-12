@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use base64::Engine;
 use codex_core::config::load_global_mcp_servers;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -30,6 +31,7 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_SECRET_ENV: &str = "MCP_LOGIN_TEST_CLIENT_SECRET";
 
 struct Fixture {
     server: MockServer,
@@ -134,7 +136,16 @@ impl Fixture {
     }
 
     async fn start(&self) -> Result<Login> {
-        let mut child = Command::new(codex_utils_cargo_bin::cargo_bin("aicodex")?)
+        self.start_with_secret(None).await
+    }
+
+    async fn start_with_secret(&self, secret: Option<&str>) -> Result<Login> {
+        let mut command = Command::new(codex_utils_cargo_bin::cargo_bin("aicodex")?);
+        command.env_remove(CLIENT_SECRET_ENV);
+        if let Some(secret) = secret {
+            command.env(CLIENT_SECRET_ENV, secret);
+        }
+        let mut child = command
             .kill_on_drop(true)
             .current_dir(self.home.path())
             .env("AICODEX_HOME", self.home.path())
@@ -257,6 +268,70 @@ async fn no_browser_prefers_challenge_scopes_for_preregistered_client() -> Resul
         fixture, /*client_secret*/ None,
     )
     .await
+}
+
+#[tokio::test]
+async fn no_browser_uses_basic_without_persisting_environment_client_secret() -> Result<()> {
+    const SECRET: &str = "test-basic-client-secret";
+    let fixture = Fixture::new(None).await?;
+    let config = fixture.home.path().join("config.toml");
+    let reference = format!(
+        "{}client_secret_env_var = \"{CLIENT_SECRET_ENV}\"\n",
+        std::fs::read_to_string(&config)?
+    );
+    std::fs::write(&config, &reference)?;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": fixture.issuer,
+            "authorization_endpoint": format!("{}/authorize", fixture.server.uri()),
+            "token_endpoint": format!("{}/token", fixture.server.uri()),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+            "authorization_response_iss_parameter_supported": true,
+            "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+        })))
+        .with_priority(1)
+        .mount(&fixture.server)
+        .await;
+    let mut login = fixture.start_with_secret(Some(SECRET)).await?;
+    let callback = login.callback(&fixture.issuer)?;
+    login
+        .child
+        .stdin
+        .as_mut()
+        .context("missing stdin")?
+        .write_all(format!("{callback}\n").as_bytes())
+        .await?;
+    let output = login.finish().await?;
+    assert!(output.status.success());
+    let requests = fixture
+        .server
+        .received_requests()
+        .await
+        .context("missing requests")?;
+    let tokens: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/token")
+        .collect();
+    assert_eq!(tokens.len(), 1);
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("registered-client:{SECRET}"));
+    assert_eq!(
+        tokens[0].headers["authorization"].as_bytes(),
+        format!("Basic {encoded}").as_bytes()
+    );
+    assert!(!url::form_urlencoded::parse(&tokens[0].body).any(|(name, _)| name == "client_secret"));
+    assert_eq!(std::fs::read_to_string(&config)?, reference);
+    for text in [
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+        std::fs::read_to_string(fixture.home.path().join(".credentials.json"))?,
+    ] {
+        assert!(!text.contains(SECRET));
+        assert!(!text.contains(&encoded));
+    }
+    Ok(())
 }
 
 #[tokio::test]

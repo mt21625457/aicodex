@@ -233,9 +233,8 @@ async fn mcp_server_legacy_sep1034_elicitation_defaults_round_trip() -> Result<(
 
     assert_eq!(message, ELICITATION_MESSAGE);
     assert_eq!(serde_json::to_value(requested_schema)?, sep1034_schema());
-    fixture
-        .accept(request_id.clone(), sep1034_defaults())
-        .await?;
+    // The MCP client must fill the omitted optional values before replying.
+    fixture.accept(request_id.clone(), json!({})).await?;
     fixture.finish(request_id, "legacy defaults accepted").await
 }
 

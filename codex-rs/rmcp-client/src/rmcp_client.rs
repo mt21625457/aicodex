@@ -1083,28 +1083,26 @@ impl RmcpClient {
         self.refresh_oauth_if_needed().await?;
         let cancellation = self.request_cancellation();
         let requested_modern = self.protocol_mode != McpProtocolMode::Legacy;
+        let budget = &crate::request_input::InputBudget::new();
         let result = self
             .run_service_operation("resources/read", timeout, move |service| {
                 let params = params.clone();
                 async move {
-                    if matches!(cancellation, RequestCancellation::OnDrop) {
+                    let modern_session = requested_modern
+                        && service.peer().peer_info().is_some_and(|info| {
+                            info.protocol_version == ProtocolVersion::V_2026_07_28
+                        });
+                    if modern_session || matches!(cancellation, RequestCancellation::OnDrop) {
                         return crate::request_input::read_resource(
                             &service,
                             service.service(),
                             params,
                             cancellation,
+                            budget,
                         )
                         .await;
                     }
-                    let modern_session = requested_modern
-                        && service.peer().peer_info().is_some_and(|info| {
-                            info.protocol_version == ProtocolVersion::V_2026_07_28
-                        });
-                    if modern_session {
-                        service.read_resource(params).await
-                    } else {
-                        service.peer().read_resource(params).await
-                    }
+                    service.peer().read_resource(params).await
                 }
                 .boxed()
             })
@@ -1124,6 +1122,7 @@ impl RmcpClient {
         self.refresh_oauth_if_needed().await?;
         let cancellation = self.request_cancellation();
         let pause_state = ElicitationPauseState::new();
+        let budget = &crate::request_input::InputBudget::new();
         let result = self
             .run_service_operation_with_pause_state(
                 "resources/read",
@@ -1148,6 +1147,7 @@ impl RmcpClient {
                             &input_service,
                             params,
                             cancellation,
+                            budget,
                         )
                         .await
                     }
@@ -1255,6 +1255,7 @@ impl RmcpClient {
         let meta_for_session = &meta_for_session;
         let admit = &admit;
         let prepared = &tokio::sync::OnceCell::new();
+        let budget = &crate::request_input::InputBudget::new();
         let pause_state = if send_elicitation.is_some() {
             ElicitationPauseState::new()
         } else {
@@ -1304,6 +1305,9 @@ impl RmcpClient {
                             )));
                         }
                         let mut request = rmcp::model::CallToolRequest::new(rmcp_params);
+                        if let Some(connection) = crate::McpRequestTrace::connection() {
+                            request.extensions.insert(connection);
+                        }
                         if let Some(hook) = self.request_hook() {
                             let edits = prepared
                                 .get_or_try_init(|| {
@@ -1334,6 +1338,7 @@ impl RmcpClient {
                                 &service,
                                 input_service.as_ref().unwrap_or_else(|| service.service()),
                                 request,
+                                budget,
                             )
                             .await
                             .map(Ok);
@@ -1526,10 +1531,7 @@ impl RmcpClient {
     /// Returns `None` when this client does not manage stored OAuth credentials.
     pub async fn managed_oauth_credentials(&self) -> Option<Option<StoredOAuthTokens>> {
         let runtime = self.oauth_runtime().await?;
-        Some(match runtime {
-            OAuthRuntime::Legacy(persistor) => persistor.stored_credentials().await,
-            OAuthRuntime::Coordinated { store, .. } => store.stored_credentials().await,
-        })
+        Some(runtime.stored_credentials().await)
     }
 
     /// Returns whether an initialized transport or its underlying service has stopped.
@@ -2384,22 +2386,35 @@ async fn create_oauth_transport_and_runtime(
 ) -> Result<PendingTransport> {
     OAuthClientCredentials::resolve(oauth_config)?
         .validate_stored_client_id(&initial_tokens.client_id)?;
-    let oauth_http_client = Arc::new(OAuthHttpClientAdapter::new_with_redirect_mode(
+    let adapter = OAuthHttpClientAdapter::new_with_redirect_mode(
         http_client.clone(),
         default_headers.clone(),
         url,
         has_configured_headers,
         redirect_mode,
-    )?);
-    let mut manager =
-        AuthorizationManager::new_with_oauth_http_client(url.to_string(), oauth_http_client)
-            .await?;
-    manager.set_allow_missing_issuer(true);
-    let metadata = manager
-        .resolve_metadata()
-        .await
-        .context("failed to resolve OAuth metadata before using stored credentials")?
-        .metadata;
+    )?;
+    let resolve = async |adapter: OAuthHttpClientAdapter| -> Result<_> {
+        let mut manager =
+            AuthorizationManager::new_with_oauth_http_client(url.to_string(), Arc::new(adapter))
+                .await?;
+        manager.set_allow_missing_issuer(true);
+        let resolution = manager
+            .resolve_metadata()
+            .await
+            .context("failed to resolve OAuth metadata before using stored credentials")?;
+        Ok((manager, resolution))
+    };
+    // Never issue an unauthenticated RPC before refreshing a known provider's
+    // credentials. Only retry discovery when GET found no issuer metadata at
+    // all and we need to re-establish a stored refresh token's issuer binding.
+    let (mut manager, mut resolution) = resolve(adapter.clone()).await?;
+    if !resolution.source.is_discovered()
+        && initial_tokens.has_refresh_token()
+        && initial_tokens.bound_issuer().is_some()
+    {
+        (manager, resolution) = resolve(adapter.with_mcp_challenge_probe()).await?;
+    }
+    let metadata = resolution.metadata;
     let use_stored_access_token_only =
         match validate_refresh_token_issuer(&metadata, &initial_tokens) {
             Ok(()) => false,

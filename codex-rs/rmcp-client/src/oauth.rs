@@ -25,6 +25,7 @@ mod refresh_lock;
 mod refresh_transaction;
 mod resolved_store;
 mod runtime;
+pub(crate) mod scope_upgrade;
 mod store_lock;
 mod telemetry;
 mod transport;
@@ -832,6 +833,22 @@ impl OAuthPersistorInner {
     }
 }
 
+/// RMCP returns the raw refresh response separately from the effective grant.
+/// Carry forward omitted scopes from this credential, since the manager's
+/// scope cache can predate an adopted login. Explicit grants always win.
+fn legacy_token_response(
+    client_id: &str,
+    mut response: OAuthTokenResponse,
+    previous: Option<&StoredOAuthTokens>,
+) -> WrappedOAuthTokenResponse {
+    if response.scopes().is_none()
+        && let Some(previous) = previous.filter(|tokens| tokens.client_id == client_id)
+    {
+        response.set_scopes(previous.token_response.0.scopes().cloned());
+    }
+    WrappedOAuthTokenResponse(response)
+}
+
 impl OAuthPersistor {
     pub(crate) fn new(
         server_name: String,
@@ -929,14 +946,15 @@ impl OAuthPersistor {
         let Some(last_credentials) = last_credentials.as_ref() else {
             return Ok(None);
         };
+        let response = legacy_token_response(&client_id, credentials, Some(last_credentials));
         if last_credentials.client_id != client_id
-            || last_credentials.token_response != WrappedOAuthTokenResponse(credentials.clone())
+            || last_credentials.token_response != response
             || token_needs_refresh(last_credentials.expires_at)
-            || (last_credentials.expires_at.is_none() && credentials.expires_in().is_some())
+            || (last_credentials.expires_at.is_none() && response.0.expires_in().is_some())
         {
             return Ok(None);
         }
-        Ok(Some(credentials.access_token().secret().to_string()))
+        Ok(Some(response.0.access_token().secret().to_string()))
     }
 
     async fn credentials_changed(&self, manager: &AuthorizationManager) -> Result<bool> {
@@ -945,7 +963,8 @@ impl OAuthPersistor {
         Ok(match maybe_credentials {
             Some(credentials) => last_credentials.as_ref().is_none_or(|previous| {
                 previous.client_id != client_id
-                    || previous.token_response != WrappedOAuthTokenResponse(credentials)
+                    || previous.token_response
+                        != legacy_token_response(&client_id, credentials, Some(previous))
             }),
             None => last_credentials.is_some(),
         })
@@ -961,7 +980,8 @@ impl OAuthPersistor {
         match maybe_credentials {
             Some(credentials) => {
                 let mut last_credentials = self.inner.last_credentials.lock().await;
-                let new_token_response = WrappedOAuthTokenResponse(credentials.clone());
+                let new_token_response =
+                    legacy_token_response(&client_id, credentials, last_credentials.as_ref());
                 let same_token = last_credentials
                     .as_ref()
                     .map(|previous| previous.token_response == new_token_response)
@@ -971,7 +991,7 @@ impl OAuthPersistor {
                         .as_ref()
                         .and_then(|previous| previous.expires_at)
                 } else {
-                    compute_expires_at_millis(&credentials)
+                    compute_expires_at_millis(&new_token_response.0)
                 };
                 let stored = StoredOAuthTokens {
                     server_name: self.inner.refreshed_server_name(last_credentials.as_ref()),
@@ -1383,6 +1403,8 @@ mod tests {
     mod credential_store_tests;
     #[path = "persistor_tests.rs"]
     mod persistor_tests;
+    #[path = "scope_upgrade_tests.rs"]
+    mod scope_upgrade_tests;
     #[path = "telemetry_tests.rs"]
     mod telemetry_tests;
 

@@ -59,6 +59,7 @@ const MCP_USER_AGENT: &str = concat!("codex-mcp-client/", env!("CARGO_PKG_VERSIO
 const CHILD_SERVER_URL_ENV: &str = "MCP_TEST_OAUTH_STARTUP_SERVER_URL";
 const CLIENT_SECRET: &str = "configured-client-secret";
 const CHILD_CONFIDENTIAL_CLIENT_ID_ENV: &str = "MCP_TEST_OAUTH_CONFIDENTIAL_CLIENT_ID";
+const CHILD_CLIENT_SECRET_ENV: &str = "MCP_TEST_OAUTH_CLIENT_SECRET";
 const CHILD_REFRESH_MODE_ENV: &str = "MCP_TEST_OAUTH_REFRESH_MODE";
 const CHILD_HELPER_COMMAND_ENV: &str = "MCP_TEST_OAUTH_STARTUP_HELPER_COMMAND";
 const CHILD_RESOURCE_API_KEY_ENV: &str = "MCP_TEST_OAUTH_STARTUP_RESOURCE_API_KEY";
@@ -73,11 +74,13 @@ const REFRESHABLE_SERVER_URL: &str = "https://refreshable.example/mcp";
 enum OAuthStartupScenario {
     DirectAuthorizationMetadata,
     ClientSecretBasic,
+    ClientSecretBasicEnv,
     ClientSecretPost,
     OidcMetadataAfter503,
     GatewayHeadersHelper,
     SameOriginGatewayHeadersHelper,
     ProtectedResourceMetadata,
+    PostOnlyProtectedResourceMetadata,
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +270,7 @@ async fn refreshes_expired_persisted_token_before_initialize() -> anyhow::Result
 async fn refreshes_confidential_client_without_persisting_secret() -> anyhow::Result<()> {
     for scenario in [
         OAuthStartupScenario::ClientSecretBasic,
+        OAuthStartupScenario::ClientSecretBasicEnv,
         OAuthStartupScenario::ClientSecretPost,
     ] {
         for refresh_mode in [
@@ -344,6 +348,16 @@ async fn refresh_uses_discovered_protected_resource_audience() -> anyhow::Result
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn refresh_rediscovers_a_post_only_resource_after_get_discovery_is_exhausted()
+-> anyhow::Result<()> {
+    assert_expired_token_refresh(
+        OAuthStartupScenario::PostOnlyProtectedResourceMetadata,
+        McpOAuthRefreshMode::Legacy,
+    )
+    .await
+}
+
 async fn assert_expired_token_refresh(
     scenario: OAuthStartupScenario,
     refresh_mode: McpOAuthRefreshMode,
@@ -363,6 +377,7 @@ async fn assert_expired_token_refresh(
     let (server_url, mcp_path, authorization_metadata_path) = match scenario {
         OAuthStartupScenario::DirectAuthorizationMetadata
         | OAuthStartupScenario::ClientSecretBasic
+        | OAuthStartupScenario::ClientSecretBasicEnv
         | OAuthStartupScenario::ClientSecretPost
         | OAuthStartupScenario::GatewayHeadersHelper
         | OAuthStartupScenario::SameOriginGatewayHeadersHelper => (
@@ -374,6 +389,11 @@ async fn assert_expired_token_refresh(
             format!("{resource_url}/?oauth=initialize"),
             "/mcp/",
             "/.well-known/oauth-authorization-server",
+        ),
+        OAuthStartupScenario::PostOnlyProtectedResourceMetadata => (
+            format!("{resource_url}/?oauth=initialize"),
+            "/mcp/",
+            "/.well-known/oauth-authorization-server/tenant",
         ),
         OAuthStartupScenario::OidcMetadataAfter503 => (
             resource_url.clone(),
@@ -391,9 +411,26 @@ async fn assert_expired_token_refresh(
             .await;
     }
 
-    if matches!(scenario, OAuthStartupScenario::ProtectedResourceMetadata) {
+    let protected_issuer = match scenario {
+        OAuthStartupScenario::ProtectedResourceMetadata => Some(server.uri()),
+        OAuthStartupScenario::PostOnlyProtectedResourceMetadata => {
+            Some(format!("{}/tenant", server.uri()))
+        }
+        _ => None,
+    };
+    if let Some(issuer) = &protected_issuer {
         let resource_metadata_url = format!("{}/resource-metadata", server.uri());
-        Mock::given(method("GET"))
+        let probe = if matches!(
+            scenario,
+            OAuthStartupScenario::PostOnlyProtectedResourceMetadata
+        ) {
+            Mock::given(method("POST"))
+                .and(header("mcp-method", "server/discover"))
+                .and(|request: &Request| !request.headers.contains_key("authorization"))
+        } else {
+            Mock::given(method("GET"))
+        };
+        probe
             .and(path(mcp_path))
             .respond_with(ResponseTemplate::new(401).insert_header(
                 "www-authenticate",
@@ -406,7 +443,7 @@ async fn assert_expired_token_refresh(
             .and(path("/resource-metadata"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "resource": resource_url,
-                "authorization_servers": [server.uri()],
+                "authorization_servers": [issuer],
             })))
             .expect(2)
             .mount(&server)
@@ -419,17 +456,20 @@ async fn assert_expired_token_refresh(
         "token_endpoint": format!("{}/oauth/token", token_server.uri()),
         "scopes_supported": [""],
     });
-    if matches!(scenario, OAuthStartupScenario::ProtectedResourceMetadata) {
-        authorization_metadata["issuer"] = json!(server.uri());
+    if let Some(issuer) = protected_issuer {
+        authorization_metadata["issuer"] = json!(issuer);
     }
     let client_auth_method = match scenario {
-        OAuthStartupScenario::ClientSecretBasic => Some("client_secret_basic"),
+        OAuthStartupScenario::ClientSecretBasic | OAuthStartupScenario::ClientSecretBasicEnv => {
+            Some("client_secret_basic")
+        }
         OAuthStartupScenario::ClientSecretPost => Some("client_secret_post"),
         OAuthStartupScenario::DirectAuthorizationMetadata
         | OAuthStartupScenario::OidcMetadataAfter503
         | OAuthStartupScenario::GatewayHeadersHelper
         | OAuthStartupScenario::SameOriginGatewayHeadersHelper
-        | OAuthStartupScenario::ProtectedResourceMetadata => None,
+        | OAuthStartupScenario::ProtectedResourceMetadata
+        | OAuthStartupScenario::PostOnlyProtectedResourceMetadata => None,
     };
     if let Some(method) = client_auth_method {
         authorization_metadata["token_endpoint_auth_methods_supported"] = json!([method]);
@@ -589,6 +629,10 @@ async fn assert_expired_token_refresh(
         .env("MCP_TEST_AMBIENT_SECRET", "must-not-reach-helper");
     if client_auth_method.is_some() {
         command.env(CHILD_CONFIDENTIAL_CLIENT_ID_ENV, "test-client-id");
+    }
+    command.env_remove(CHILD_CLIENT_SECRET_ENV);
+    if matches!(scenario, OAuthStartupScenario::ClientSecretBasicEnv) {
+        command.env(CHILD_CLIENT_SECRET_ENV, CLIENT_SECRET);
     }
     if with_headers_helper {
         let executable = helper_directory
@@ -1124,11 +1168,13 @@ async fn oauth_startup_child() -> anyhow::Result<()> {
         http_client =
             with_http_headers_helper(http_client, &server_url, &helper, std::env::current_dir()?)?;
     }
+    let use_env_secret = std::env::var_os(CHILD_CLIENT_SECRET_ENV).is_some();
     let oauth_config = std::env::var(CHILD_CONFIDENTIAL_CLIENT_ID_ENV)
         .ok()
         .map(|client_id| McpServerOAuthConfig {
             client_id: Some(client_id),
-            client_secret: Some(CLIENT_SECRET.into()),
+            client_secret: (!use_env_secret).then(|| CLIENT_SECRET.into()),
+            client_secret_env_var: use_env_secret.then(|| CHILD_CLIENT_SECRET_ENV.to_string()),
             ..Default::default()
         });
     let mismatched_client = oauth_config

@@ -97,6 +97,7 @@ pub use oauth_client_registration::McpOAuthClientRegistration;
 pub use oauth_discovery::discover_authorization_metadata;
 pub use oauth_refresh_mode::McpOAuthRefreshMode;
 pub use parent_socket::ParentSocket;
+pub use perform_oauth_login::McpOAuthLoginContext;
 pub use perform_oauth_login::OAuthProviderError;
 pub use perform_oauth_login::OauthLoginHandle;
 pub use perform_oauth_login::perform_oauth_login;
