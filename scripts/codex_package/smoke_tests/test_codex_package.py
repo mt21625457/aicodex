@@ -28,6 +28,7 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from app_server_harness import (
@@ -71,7 +72,7 @@ def test_cli_version_matches_release_sources(package: SmokePackage) -> None:
     # Clap derives the display name from the Cargo package, independently of bin_name.
     cli_manifest = tomllib.loads((root / "codex-rs/cli/Cargo.toml").read_text())
     name = cli_manifest["package"]["name"]
-    assert package.run("--version").stdout == f"{name} {version}\n"
+    assert package.cli_version_banner == f"{name} {version}\n"
 
 
 @pytest.mark.parametrize("variant", ["cli_root", "app_server_root"])
@@ -91,7 +92,12 @@ def test_packaged_executor_initializes_and_enforces_sandbox(
     home.mkdir()
     blocked = directory / "blocked.txt"
     blocked.write_text("unchanged")
-    environment = {**package.environment, "CODEX_HOME": str(home)}
+    environment = {
+        **package.environment,
+        "AICODEX_HOME": str(home),
+        "CODEX_HOME": str(home),
+        "CODEX_SQLITE_HOME": str(home),
+    }
     if windows:
         # Elevated mode must discover the setup/runner in this package's resources.
         # Exclude build outputs and host Codex installations from helper fallback.
@@ -124,7 +130,7 @@ def test_packaged_executor_initializes_and_enforces_sandbox(
         .strip()
         .split()[-1]
     )
-    assert version == package.run("--version").stdout.strip().split()[-1]
+    assert version == package.cli_version_banner.strip().split()[-1]
     with (
         ThreadPoolExecutor(max_workers=1) as reader,
         subprocess.Popen(
@@ -312,7 +318,9 @@ def test_packaged_executor_matches_subcommand_startup(
     # Release builds require the helper directory to live outside their temp root.
     environment = {
         **package.environment,
+        "AICODEX_HOME": str(home),
         "CODEX_HOME": str(home),
+        "CODEX_SQLITE_HOME": str(home),
         "TMPDIR": str(temporary),
         "TEMP": str(temporary),
         "TMP": str(temporary),
@@ -388,7 +396,6 @@ def test_app_server_runs_code_mode_through_python_sdk(
             codex_bin=str(executable),
             config_overrides=sandbox_config[1:],
             cwd=str(package.directory),
-            env=package.environment,
         )
     else:
         executable = package.app_server
@@ -397,7 +404,6 @@ def test_app_server_runs_code_mode_through_python_sdk(
         config = CodexConfig(
             launch_args_override=(str(executable), *sandbox_config),
             cwd=str(package.directory),
-            env=package.environment,
         )
     if windows:
         # TODO(anp): Assert resolved rg paths once Windows sandbox PATH finds them.
@@ -438,7 +444,12 @@ text(JSON.stringify({{ ...result, output }}));
         )
     )
     responses_server.enqueue_assistant_message("Done", response_id="code-mode-done")
-    with Codex(config=config) as client:
+    # CodexConfig.env overlays the parent environment. Replace it for this
+    # launch so omitted credentials cannot be inherited by either entrypoint.
+    with (
+        patch.dict(os.environ, package.environment, clear=True),
+        Codex(config=config) as client,
+    ):
         turn = client.thread_start(
             ephemeral=True,
             approval_mode=ApprovalMode.deny_all,

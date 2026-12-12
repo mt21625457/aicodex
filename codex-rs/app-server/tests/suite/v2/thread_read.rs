@@ -54,13 +54,13 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
@@ -362,8 +362,7 @@ async fn thread_read_preserves_file_id_and_root_from_completed_turn(
             items_view: None,
         })
         .await?;
-    let page: ThreadTurnsListResponse =
-        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(page_id)).await??;
+    let page: TurnsPage = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(page_id)).await??;
     assert_eq!(page.data.len(), 1);
     assert_eq!(page.data[0].id, completed.turn.id);
     assert_eq!(page.data[0].root_turn_id.as_deref(), Some(expected_root));
@@ -565,8 +564,8 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
     )
     .await??;
     assert_eq!(
-        to_response::<ThreadTurnsListResponse>(turns_list_resp)?,
-        ThreadTurnsListResponse {
+        to_response::<TurnsPage>(turns_list_resp)?,
+        TurnsPage {
             data: Vec::new(),
             next_cursor: None,
             backwards_cursor: None,
@@ -611,7 +610,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
             items_view: None,
         })
         .await?;
-    let ThreadTurnsListResponse {
+    let TurnsPage {
         data,
         next_cursor,
         backwards_cursor,
@@ -634,7 +633,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
             items_view: None,
         })
         .await?;
-    let ThreadTurnsListResponse { data, .. } =
+    let TurnsPage { data, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(turn_user_texts(&data), vec!["first"]);
 
@@ -649,7 +648,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
             items_view: None,
         })
         .await?;
-    let ThreadTurnsListResponse { data, .. } =
+    let TurnsPage { data, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(turn_user_texts(&data), vec!["third", "fourth"]);
 
@@ -764,6 +763,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
             multi_agent_version: None,
             history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -794,7 +795,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                                 text_elements: Vec::new(),
                             },
                             codex_protocol::user_input::UserInput::Text {
-                                text: "dle needle needle needle".to_string(),
+                                text: "dle needle needle [needle](https://example.com/needle)  end\n\n```\na  b\n```"
+                                    .to_string(),
                                 text_elements: Vec::new(),
                             },
                         ],
@@ -807,8 +809,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                         id: "steer-1".to_string(),
                         client_id: None,
                         content: vec![codex_protocol::user_input::UserInput::Text {
-                            text: "steer toward needle".to_string(),
-                            text_elements: Vec::new(),
+                            text: "steer [label](https://example.com/needle)".to_string(),
+                            text_elements: vec![TextElement::new(ByteRange { start: 0, end: 5 }, /*placeholder*/ None)],
                         }],
                     }),
                 ),
@@ -901,7 +903,31 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
             .collect::<Vec<_>>(),
         vec![0, 7, 14]
     );
+    assert_eq!(
+        data[0].snippet,
+        "Needle needle needle needle  end\n\n```\na  b\n```"
+    );
     let next_cursor = next_cursor.expect("first page should have another occurrence");
+
+    // A raw-text index may count a URL before a visible hit. Reject it rather than skipping that hit.
+    let old_cursor = serde_json::json!({
+        "threadId": thread_id.to_string(), "searchTerm": "needle",
+        "nextRolloutOrdinal": 2, "nextOccurrenceIndex": 1
+    });
+    let request_id = mcp
+        .send_thread_search_occurrences_request(ThreadSearchOccurrencesParams {
+            thread_id: thread_id.to_string(),
+            search_term: "needle".to_string(),
+            cursor: Some(old_cursor.to_string()),
+            limit: Some(3),
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert!(error.error.message.contains("invalid cursor"));
 
     let request_id = mcp
         .send_thread_search_occurrences_request(ThreadSearchOccurrencesParams {
@@ -1101,7 +1127,7 @@ async fn thread_turns_list_reads_store_history_without_rollout_path() -> Result<
         })
         .await?
         .expect("thread/turns/list should succeed");
-    let ThreadTurnsListResponse { data, .. } = serde_json::from_value(result)?;
+    let TurnsPage { data, .. } = serde_json::from_value(result)?;
 
     assert_eq!(turn_user_texts(&data), vec!["history from store"]);
 
@@ -1535,7 +1561,7 @@ async fn thread_resume_initial_turns_page_matches_requested_turns_list_page() ->
         mcp.read_stream_until_response_message(RequestId::Integer(turns_list_id)),
     )
     .await??;
-    let expected_page = to_response::<ThreadTurnsListResponse>(turns_list_resp)?;
+    let expected_page = to_response::<TurnsPage>(turns_list_resp)?;
 
     let resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
@@ -1556,10 +1582,7 @@ async fn thread_resume_initial_turns_page_matches_requested_turns_list_page() ->
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
 
     assert!(thread.turns.is_empty());
-    assert_eq!(
-        initial_turns_page,
-        Some(codex_app_server_protocol::TurnsPage::from(expected_page))
-    );
+    assert_eq!(initial_turns_page, Some(expected_page));
 
     Ok(())
 }
@@ -1599,7 +1622,7 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
             items_view: None,
         })
         .await?;
-    let ThreadTurnsListResponse {
+    let TurnsPage {
         backwards_cursor, ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     let backwards_cursor = backwards_cursor.expect("expected backwardsCursor for newest turn");
@@ -2489,11 +2512,21 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
     let thread_id = codex_protocol::ThreadId::default();
     let store = create_paginated_thread(codex_home.path(), thread_id).await?;
+    let client_turn_id = "caller:history-turn/01";
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
             items: vec![
-                paginated_turn_started("turn-1"),
+                RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+                    turn_attribution: None,
+                    turn_id: "turn-1".to_string(),
+                    client_turn_id: Some(client_turn_id.to_string()),
+                    root_turn_id: None,
+                    trace_id: None,
+                    started_at: Some(10),
+                    model_context_window: None,
+                    collaboration_mode_kind: Default::default(),
+                })),
                 paginated_completed_item(
                     thread_id,
                     "turn-1",
@@ -2536,7 +2569,17 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                         content: Vec::new(),
                     }),
                 ),
-                paginated_turn_completed("turn-1"),
+                RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+                    root_turn_id: None,
+                    turn_id: "turn-1".to_string(),
+                    client_turn_id: Some(client_turn_id.to_string()),
+                    last_agent_message: None,
+                    error: None,
+                    started_at: Some(10),
+                    completed_at: Some(20),
+                    duration_ms: Some(10_000),
+                    time_to_first_token_ms: None,
+                })),
                 paginated_turn_started("turn-2"),
                 paginated_completed_item(
                     thread_id,
@@ -2560,6 +2603,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
 
     let expected_turn_1_full = Turn {
         id: "turn-1".to_string(),
+        client_turn_id: Some(client_turn_id.to_string()),
         root_turn_id: None,
         items: vec![
             ThreadItemPayload::UserMessage {
@@ -2601,6 +2645,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     };
     let expected_turn_2_full = Turn {
         id: "turn-2".to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![ThreadItemPayload::UserMessage {
             transcript_metadata: None,
@@ -2639,6 +2684,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
 
     let expected_summary_turns = vec![
         Turn {
+            client_turn_id: Some(client_turn_id.to_string()),
             root_turn_id: None,
             id: "turn-1".to_string(),
             items: vec![
@@ -2674,6 +2720,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
             duration_ms: Some(10_000),
         },
         Turn {
+            client_turn_id: None,
             root_turn_id: None,
             id: "turn-2".to_string(),
             items: vec![ThreadItemPayload::UserMessage {
@@ -2699,6 +2746,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     ];
     let expected_not_loaded_turns = vec![
         Turn {
+            client_turn_id: Some(client_turn_id.to_string()),
             root_turn_id: None,
             id: "turn-1".to_string(),
             items: Vec::new(),
@@ -2710,6 +2758,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
             duration_ms: Some(10_000),
         },
         Turn {
+            client_turn_id: None,
             root_turn_id: None,
             id: "turn-2".to_string(),
             items: Vec::new(),
@@ -2840,7 +2889,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         Some(items_backwards_cursor.as_str())
     );
 
-    let ThreadTurnsListResponse { data, .. } = read_turns_page(
+    let TurnsPage { data, .. } = read_turns_page(
         &mut mcp,
         thread_id,
         Some(turns_backwards_cursor),
@@ -2899,6 +2948,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         first_page.data,
         vec![Turn {
             id: "turn-1".to_string(),
+            client_turn_id: Some(client_turn_id.to_string()),
             root_turn_id: None,
             items: vec![
                 ThreadItemPayload::UserMessage {
@@ -2965,6 +3015,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         second_page.data,
         vec![Turn {
             id: "turn-2".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: Vec::new(),
             items_view: TurnItemsView::NotLoaded,
@@ -3463,8 +3514,7 @@ async fn read_single_turn_items_view(
         mcp.read_stream_until_response_message(RequestId::Integer(read_id)),
     )
     .await??;
-    let ThreadTurnsListResponse { mut data, .. } =
-        to_response::<ThreadTurnsListResponse>(read_resp)?;
+    let TurnsPage { mut data, .. } = to_response::<TurnsPage>(read_resp)?;
     assert_eq!(data.len(), 1);
     Ok(data.remove(0))
 }
@@ -3476,7 +3526,7 @@ async fn read_turns_page(
     limit: Option<u32>,
     sort_direction: SortDirection,
     items_view: Option<TurnItemsView>,
-) -> Result<ThreadTurnsListResponse> {
+) -> Result<TurnsPage> {
     let request_id = mcp
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread_id.to_string(),
@@ -3554,6 +3604,8 @@ async fn create_paginated_thread(
             multi_agent_version: None,
             history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -3574,6 +3626,7 @@ fn paginated_turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: Some(10),
@@ -3586,6 +3639,7 @@ fn paginated_turn_completed(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         last_agent_message: None,
         error: None,
         started_at: Some(10),
@@ -3672,6 +3726,8 @@ async fn seed_pathless_store_thread(
             multi_agent_version: None,
             history_mode: Default::default(),
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,

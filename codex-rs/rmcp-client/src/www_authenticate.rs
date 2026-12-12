@@ -1,5 +1,8 @@
 use codex_exec_server::HttpHeader;
+use http::HeaderValue;
 use http::header::WWW_AUTHENTICATE;
+use rmcp::transport::auth::WWWAuthenticateParams;
+use url::Url;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct InsufficientScopeChallenge {
@@ -27,14 +30,19 @@ enum Parameter {
 struct BearerChallenge {
     error: Parameter,
     scope: Parameter,
+    resource_metadata: Parameter,
+    malformed: bool,
 }
 
 impl BearerChallenge {
     fn add_parameter(&mut self, name: &str, value: Option<String>) {
+        self.malformed |= value.is_none();
         let parameter = if name.eq_ignore_ascii_case("error") {
             &mut self.error
         } else if name.eq_ignore_ascii_case("scope") {
             &mut self.scope
+        } else if name.eq_ignore_ascii_case("resource_metadata") {
+            &mut self.resource_metadata
         } else {
             return;
         };
@@ -60,6 +68,51 @@ impl BearerChallenge {
             Parameter::Missing | Parameter::Value(_) | Parameter::Invalid => None,
         }
     }
+}
+
+/// RMCP searches the whole header for parameter substrings. Give it only
+/// the validated fields of one Bearer challenge, excluding other schemes,
+/// unrelated parameters and text embedded in quoted descriptions.
+pub(crate) fn discovery_challenge(header: &str, resource: &Url) -> Option<HeaderValue> {
+    find_bearer(header, |challenge| {
+        if challenge.malformed || matches!(challenge.error, Parameter::Invalid) {
+            return None;
+        }
+        let scope = match challenge.scope {
+            Parameter::Value(scope) if valid_scope(&scope) => Some(scope),
+            Parameter::Missing => None,
+            _ => return None,
+        };
+        let metadata = match challenge.resource_metadata {
+            Parameter::Value(value) if !value.is_empty() && !value.contains(['"', '\\']) => {
+                let url = resource.join(&value).ok()?;
+                if url.origin() != resource.origin()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return None;
+                }
+                Some(url)
+            }
+            Parameter::Missing => None,
+            _ => return None,
+        };
+        let value = match (&scope, &metadata) {
+            (Some(scope), Some(url)) => {
+                format!(r#"Bearer scope="{scope}", resource_metadata="{url}""#)
+            }
+            (Some(scope), None) => format!(r#"Bearer scope="{scope}""#),
+            (None, Some(url)) => format!(r#"Bearer resource_metadata="{url}""#),
+            (None, None) => return None,
+        };
+        // Even a URL's query string can contain "scope=". Reject an ambiguous
+        // round trip instead of letting the SDK invent a scope or pointer.
+        let parsed = WWWAuthenticateParams::parse(&value, resource);
+        if parsed.scope != scope || parsed.resource_metadata_url != metadata {
+            return None;
+        }
+        HeaderValue::try_from(value).ok()
+    })
 }
 
 /// Finds a Bearer insufficient-scope challenge among all `WWW-Authenticate`
@@ -96,6 +149,10 @@ pub(crate) fn insufficient_scope_challenge(
 ///
 /// RMCP has related parsing logic, but it is private to that crate.
 fn parse_bearer_insufficient_scope(header: &str) -> Option<BearerInsufficientScope> {
+    find_bearer(header, BearerChallenge::into_insufficient_scope)
+}
+
+fn find_bearer<T>(header: &str, select: impl Fn(BearerChallenge) -> Option<T>) -> Option<T> {
     let segments = split_unquoted_segments(header)?;
     let mut bearer_challenge: Option<BearerChallenge> = None;
 
@@ -107,10 +164,7 @@ fn parse_bearer_insufficient_scope(header: &str) -> Option<BearerInsufficientSco
             continue;
         }
 
-        if let Some(challenge) = bearer_challenge
-            .take()
-            .and_then(BearerChallenge::into_insufficient_scope)
-        {
+        if let Some(challenge) = bearer_challenge.take().and_then(&select) {
             return Some(challenge);
         }
 
@@ -119,12 +173,14 @@ fn parse_bearer_insufficient_scope(header: &str) -> Option<BearerInsufficientSco
             let mut challenge = BearerChallenge::default();
             if let Some((name, value)) = parameter {
                 challenge.add_parameter(name, value);
+            } else {
+                challenge.malformed = true;
             }
             bearer_challenge = Some(challenge);
         }
     }
 
-    bearer_challenge.and_then(BearerChallenge::into_insufficient_scope)
+    bearer_challenge.and_then(select)
 }
 
 fn parse_challenge_start(segment: &str) -> Option<ChallengeStart<'_>> {
@@ -196,12 +252,14 @@ fn split_unquoted_segments(header: &str) -> Option<Vec<&str>> {
 }
 
 fn valid_scope(scope: &str) -> bool {
-    scope.split(' ').all(|token| {
-        !token.is_empty()
-            && token
-                .bytes()
-                .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
-    })
+    scope.split(' ').all(valid_scope_token)
+}
+
+pub(crate) fn valid_scope_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
 }
 
 fn is_http_token(value: &str) -> bool {

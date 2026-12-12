@@ -3,8 +3,6 @@ source: tui/src/status/tests.rs
 assertion_line: 1477
 expression: sanitized
 ---
-/status
-
   >_ OpenAI Codex (v0.2.11)
 
   Visit https://chatgpt.com/settings/usage for up-to-date

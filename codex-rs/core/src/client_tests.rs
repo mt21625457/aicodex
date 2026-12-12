@@ -17,8 +17,6 @@ use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
 use crate::responses_metadata::CodexResponsesMetadata;
-use crate::responses_metadata::MAX_MCP_ATTRIBUTION_BYTES;
-use crate::responses_metadata::MCP_ATTRIBUTION_CLIENT_METADATA_KEY;
 use crate::responses_reasoning_replay::ResponsesReasoningReplay;
 use crate::responses_reasoning_replay::strip_reasoning_content_for_responses_input;
 use crate::test_support::TestCodexResponsesRequestKind;
@@ -54,9 +52,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::mcp::McpAttribution;
-use codex_protocol::mcp::McpAttributionSource;
-use codex_protocol::mcp::McpAttributionStatus;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ExecutedToolCall;
@@ -75,7 +70,6 @@ use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol_test_support::uuid_v7_item_id_generator_for_test;
 use codex_rollout_trace::ExecutionStatus;
 use codex_rollout_trace::InferenceTraceAttempt;
 use codex_rollout_trace::InferenceTraceContext;
@@ -88,6 +82,8 @@ use codex_runtime_agent_instance::AgentHostAuthorization;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use codex_runtime_agent_instance::RuntimeRegistrationMetadata;
 use codex_runtime_agent_instance::RuntimeRole;
+use codex_thread_context_ids::ThreadContextIds;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
@@ -124,19 +120,20 @@ use wiremock::matchers::path;
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 fn test_model_client(session_source: SessionSource) -> ModelClient {
-    test_model_client_with_thread_id(ThreadId::new(), session_source)
+    test_model_client_with_ids(ThreadId::new(), session_source, thread_context_ids())
 }
 
-fn test_model_client_with_thread_id(
+fn test_model_client_with_ids(
     thread_id: ThreadId,
     session_source: SessionSource,
+    context_ids: ThreadContextIds,
 ) -> ModelClient {
     let provider = create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
     ModelClient::new(
         codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        context_ids,
         session_source,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -164,7 +161,7 @@ fn only_openai_gpt_models_enable_responses_websocket_when_provider_supports_it()
         create_model_provider(provider, None),
         AgentIdentityAuthPolicy::JwtOnly,
         ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Cli,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -629,7 +626,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
     for id in ["first", "second"] {
         let call = ToolCall {
             tool_name: codex_tools::ToolName::plain("mcp__apps__read"),
-            call_id: id.to_string(),
+            call_id: id.into(),
             payload: ToolPayload::Function {
                 arguments: json!({"query": id}).to_string(),
             },
@@ -647,7 +644,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
         recorder.attach_direct_call_to_output(
             &mut item,
             Some((recorded, permit)),
-            &session.item_id_generator,
+            &session.context_ids,
         );
         outputs.push(item);
     }
@@ -692,29 +689,17 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
         "private": { "resource": "raw-result-metadata" },
     })));
     let without_raw_metadata = output_with_tool_result_metadata(ToolResultMetadata::default());
-    let attribution = McpAttribution {
-        status: McpAttributionStatus::Complete,
-        error_reason: None,
-        sources: vec![McpAttributionSource {
-            connector_id: Some("connector_example".to_string()),
-            plugin_id: Some("example@openai-bundled".to_string()),
-            server_name: "codex_apps".to_string(),
-            tool_name: "search".to_string(),
-            first_turn_id: "turn_123".to_string(),
-        }],
-    };
     let prompt = Prompt {
         input: vec![output.clone(), omitted_output.clone()],
         ..Default::default()
     };
-    let mut responses_metadata = test_responses_metadata_for_client(
+    let responses_metadata = test_responses_metadata_for_client(
         &client,
         /*turn_id*/ None,
         format!("{}:0", client.state.thread_id),
         /*parent_thread_id*/ None,
         TestCodexResponsesRequestKind::Turn,
     );
-    responses_metadata.mcp_attribution = Some(attribution.clone());
     for (provider_grant, base_url, allowed) in [
         (false, "https://api.openai.com/v1", true),
         (false, "https://chatgpt.com/backend-api/codex", true),
@@ -765,15 +750,6 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
                 serde_json::to_value(&request)?["input"],
                 expected_wire_input
             );
-            let expected_json = allowed
-                .then(|| serde_json::to_string(&attribution).map(serde_json::Value::String))
-                .transpose()?;
-            assert_eq!(
-                serde_json::to_value(&request)?
-                    .get("client_metadata")
-                    .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
-                expected_json.as_ref(),
-            );
             let ws_client_metadata = client.build_ws_client_metadata(
                 &responses_metadata,
                 include_internal,
@@ -785,70 +761,9 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
             };
             let ws_request = serde_json::to_value(ws_request)?;
             assert_eq!(ws_request["input"], expected_wire_input);
-            assert_eq!(
-                ws_request
-                    .get("client_metadata")
-                    .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
-                expected_json.as_ref(),
-            );
-            assert!(
-                serde_json::to_value(&request)?
-                    .get("mcp_attribution")
-                    .is_none()
-            );
             assert_eq!(prompt.input, vec![output.clone(), omitted_output.clone()]);
         }
     }
-    responses_metadata.mcp_attribution = Some(McpAttribution {
-        status: McpAttributionStatus::AttributionError,
-        error_reason: Some(
-            codex_protocol::mcp::McpAttributionErrorReason::HistoryMissingCheckpoint,
-        ),
-        sources: attribution.sources.clone(),
-    });
-    let request = client.build_responses_request(
-        &prompt,
-        &test_model_info(),
-        /*effort*/ None,
-        codex_protocol::config_types::ReasoningSummary::None,
-        /*service_tier*/ None,
-        &responses_metadata,
-        /*include_internal*/ true,
-    )?;
-    assert_eq!(
-        request
-            .client_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY))
-            .map(|value| serde_json::from_str::<serde_json::Value>(value))
-            .transpose()?,
-        Some(json!({
-            "status": "attribution_error",
-            "sources": attribution.sources,
-            "error_reason": "history_missing_checkpoint",
-        })),
-    );
-
-    let mut oversized_attribution = attribution;
-    oversized_attribution.sources[0].tool_name = "a".repeat(MAX_MCP_ATTRIBUTION_BYTES);
-    responses_metadata.mcp_attribution = Some(oversized_attribution);
-    let request = client.build_responses_request(
-        &prompt,
-        &test_model_info(),
-        /*effort*/ None,
-        codex_protocol::config_types::ReasoningSummary::None,
-        /*service_tier*/ None,
-        &responses_metadata,
-        /*include_internal*/ true,
-    )?;
-    assert_eq!(
-        request.client_metadata.as_ref().and_then(|metadata| {
-            metadata
-                .get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)
-                .map(String::as_str)
-        }),
-        Some(r#"{"status":"attribution_error","error_reason":"payload_too_large"}"#),
-    );
     Ok(())
 }
 
@@ -1313,7 +1228,7 @@ async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
 #[test_case::test_case(true; "responses_lite")]
 fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<()> {
     let thread_id = ThreadId::new();
-    let client = test_model_client_with_thread_id(thread_id, SessionSource::Cli);
+    let client = test_model_client_with_ids(thread_id, SessionSource::Cli, thread_context_ids());
     let mut model = test_model_info();
     model.use_responses_lite = responses_lite;
     let instructions_index = usize::from(responses_lite);
@@ -1379,10 +1294,7 @@ fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<(
         );
     }
 
-    let independent = build(
-        &test_model_client_with_thread_id(ThreadId::new(), SessionSource::Cli),
-        &prompt,
-    )?;
+    let independent = build(&test_model_client(SessionSource::Cli), &prompt)?;
     assert_ne!(
         independent.input[instructions_index].id(),
         changed_tools.input[instructions_index].id()
@@ -1717,7 +1629,7 @@ fn retained_item_inspection_uses_wire_offsets_before_stripping_ids() {
 
 #[test]
 fn store_false_strips_all_item_ids_for_third_party_reasoning_models() {
-    let local_id = uuid_v7_item_id_generator_for_test()("rs");
+    let local_id = thread_context_ids().next_item("rs");
     let input = vec![
         reasoning_item(local_id.as_str()),
         reasoning_item("rs_server"),
@@ -2227,6 +2139,125 @@ fn build_subagent_headers_sets_internal_memory_consolidation_label() {
     );
 }
 
+#[test_case::test_case(false; "generation_picks_up_status")]
+#[test_case::test_case(true; "prewarm_keeps_initial_snapshot")]
+#[tokio::test]
+async fn websocket_git_status_published_during_handshake(warmup: bool) -> anyhow::Result<()> {
+    use crate::responses_metadata::TurnMetadataWorkspace;
+    use anyhow::Context;
+    use core_test_support::responses;
+    use futures::SinkExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::server::Request;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let mut client = test_model_client(SessionSource::Cli);
+    let mut metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn-1"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    metadata.workspaces.insert(
+        "/repo".into(),
+        TurnMetadataWorkspace {
+            latest_git_commit_hash: Some("abc123".into()),
+            associated_remote_urls: Some(BTreeMap::from([(
+                "origin".into(),
+                codex_git_utils::SanitizedGitUrl::try_from("https://example.invalid/repo").unwrap(),
+            )])),
+            has_changes: None,
+        },
+    );
+    let (updates, receiver) = watch::channel(metadata.workspaces.clone());
+    metadata.workspace_updates = Some(receiver);
+    let mut expected = metadata.turn_metadata_value().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut header = None;
+        let mut websocket =
+            tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
+                header = request.headers().get(X_CODEX_TURN_METADATA_HEADER).cloned();
+                // Publish Git status after the client sent its upgrade headers and before the
+                // response allows it to construct the generation frame.
+                updates.send_modify(|workspaces| {
+                    workspaces.get_mut("/repo").unwrap().has_changes = Some(false);
+                });
+                Ok(response)
+            })
+            .await?;
+        let frame = websocket
+            .next()
+            .await
+            .context("expected response.create")??;
+        for event in [
+            responses::ev_response_created("resp-1"),
+            responses::ev_completed("resp-1"),
+        ] {
+            websocket
+                .send(Message::Text(event.to_string().into()))
+                .await?;
+        }
+        anyhow::Ok((header.context("expected turn metadata header")?, frame))
+    });
+
+    let state = Arc::get_mut(&mut client.state).unwrap();
+    let mut provider =
+        create_oss_provider_with_base_url(&format!("ws://{address}/v1"), WireApi::Responses);
+    provider.supports_websockets = true;
+    state.provider = create_model_provider(provider, /*auth_manager*/ None);
+
+    let mut session = client.new_session();
+    let prompt = Arc::new(Prompt::default());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let summary = codex_protocol::config_types::ReasoningSummary::None;
+    if warmup {
+        session
+            .prewarm_websocket(
+                &prompt, &model, &telemetry, /*effort*/ None, summary,
+                /*service_tier*/ None, &metadata, /*reuse_response*/ true,
+            )
+            .await?;
+    } else {
+        let mut stream = session
+            .stream(
+                &prompt,
+                &model,
+                &telemetry,
+                /*effort*/ None,
+                summary,
+                /*service_tier*/ None,
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await?;
+        while let Some(event) = stream.next().await {
+            event?;
+        }
+    }
+    let (header, frame) = server.await??;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(header.to_str()?)?,
+        expected
+    );
+    if !warmup {
+        expected["workspaces"]["/repo"]["has_changes"] = json!(false);
+    }
+    let body: serde_json::Value = serde_json::from_str(frame.to_text()?)?;
+    assert_eq!(body["type"], "response.create");
+    let frame = body["client_metadata"][X_CODEX_TURN_METADATA_HEADER]
+        .as_str()
+        .context("expected turn metadata in frame")?;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(frame)?, expected);
+    Ok(())
+}
+
 #[test]
 fn build_ws_client_metadata_includes_window_lineage_and_turn_metadata() {
     let parent_thread_id = ThreadId::new();
@@ -2496,6 +2527,46 @@ async fn untraced_http_stream_releases_completed_output_before_response_ends() {
         Some(Ok(ResponseEvent::OutputItemDone(_)))
     ));
     assert_eq!(payload.strong_count(), 0);
+}
+
+#[tokio::test]
+async fn client_rejection_discards_provisional_events_and_trailing_completion() {
+    let events = futures::stream::iter([
+        Ok(ResponseEvent::Created {
+            response_id: Some("rejected".into()),
+        }),
+        Err(codex_api::ApiError::InvalidRequest {
+            message: "invalid synthetic tool declaration".into(),
+        }),
+        Ok(ResponseEvent::Completed {
+            response_id: "rejected".into(),
+            token_usage: None,
+            usage_metadata: None,
+            reasoning_removals: None,
+            end_turn: None,
+            provider_stop_reason: None,
+        }),
+    ]);
+    let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
+    let mut stream = super::map_response_events(
+        None,
+        events,
+        test_session_telemetry(),
+        InferenceTraceAttempt::disabled(),
+        &test_model_client(SessionSource::Cli).state,
+        Some(last_response_tx),
+        super::ResponseDelivery::new(
+            &mut None, None, /*ordinary_sampling*/ true, /*wait_for_output*/ true,
+        ),
+    );
+    let error = stream.next().await.unwrap().event.unwrap_err();
+    assert!(matches!(
+        error.details(),
+        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
+            if message == "invalid synthetic tool declaration"
+    ));
+    assert!(stream.next().await.is_none());
+    assert!(last_response_rx.await.is_err());
 }
 
 #[tokio::test]
@@ -2967,7 +3038,7 @@ fn model_client_with_counting_attestation(
         codex_model_provider::create_model_provider(provider, auth_manager),
         AgentIdentityAuthPolicy::JwtOnly,
         ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -3222,7 +3293,6 @@ async fn realtime_call_preserves_captured_account_binding(change: RealtimeCreden
                 event_parser: codex_api::RealtimeEventParser::V1,
                 session_mode: codex_api::RealtimeSessionMode::Conversational,
                 output_modality: codex_protocol::protocol::RealtimeOutputModality::Audio,
-                voice: Some(codex_protocol::protocol::RealtimeVoice::Cove),
             },
             http::HeaderMap::new(),
             Some(api_provider),
@@ -3543,7 +3613,6 @@ async fn realtime_custom_call_keeps_selected_key_for_openai_sideband(mode: Runti
                 event_parser: codex_api::RealtimeEventParser::V1,
                 session_mode: codex_api::RealtimeSessionMode::Conversational,
                 output_modality: codex_protocol::protocol::RealtimeOutputModality::Audio,
-                voice: Some(codex_protocol::protocol::RealtimeVoice::Cove),
             },
             http::HeaderMap::new(),
             Some(call_provider),
@@ -3678,6 +3747,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     drop(tx_event);
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
+        wait_for_output: false,
         stream: codex_api::ResponseStream {
             routing_affinity: None,
             rx_event,
@@ -3716,7 +3786,6 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
 async fn inference_tools_changes_follow_full_specs_across_turns() {
     let client = test_model_client(SessionSource::Cli);
     let telemetry = test_session_telemetry();
-    let model_info = test_model_info();
     let alpha = ResponsesApiTool {
         name: "alpha".into(),
         description: "Original".into(),
@@ -3748,7 +3817,7 @@ async fn inference_tools_changes_follow_full_specs_across_turns() {
     .enumerate()
     {
         if index == 4 {
-            session.try_switch_fallback_transport(&telemetry, &model_info);
+            session.try_switch_fallback_transport(&telemetry, &CodexErr::Timeout);
             drop(session);
             session = client.new_session();
         }

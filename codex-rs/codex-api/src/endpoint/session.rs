@@ -125,6 +125,9 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = apply_auth_with_product_user_agent(&auth, req).await?;
+                    if let Some(telemetry) = &self.request_telemetry {
+                        telemetry.on_dispatch();
+                    }
                     transport.execute(req).await
                 }
             },
@@ -166,6 +169,9 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = apply_auth_with_product_user_agent(&auth, req).await?;
+                    if let Some(telemetry) = &self.request_telemetry {
+                        telemetry.on_dispatch();
+                    }
                     transport.stream(req).await
                 }
             },

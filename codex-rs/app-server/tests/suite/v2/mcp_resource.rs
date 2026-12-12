@@ -980,6 +980,7 @@ async fn resume_revalidates_persisted_thread_after_config_load(
             request_id: RequestId::Integer(2),
             params: ThreadDeleteParams {
                 thread_id: thread_id.clone(),
+                saved_side_chat_ids: None,
             },
         },
         ResumeMutation::DuplicateResume => ClientRequest::ThreadResume {
@@ -1240,9 +1241,10 @@ async fn resume_reloads_config_when_saved_workspace_roots_change(
     );
     let expected_thread_id = ThreadId::from_string(&thread_id)?;
     let latest_roots = items.into_iter().rev().find_map(|item| match item {
-        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
-            if event.thread_id == Some(expected_thread_id) =>
-        {
+        RolloutItem::EventMsg {
+            event: EventMsg::ThreadSettingsApplied(event),
+            ..
+        } if event.thread_id == Some(expected_thread_id) => {
             Some(event.thread_settings.runtime_workspace_roots)
         }
         _ => None,
@@ -1317,8 +1319,15 @@ async fn start_resource_in_process_client(
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
 ) -> Result<in_process::InProcessClientHandle> {
     let loader_overrides = LoaderOverrides::without_managed_config_for_tests();
-    // Keep unrelated plugin repository syncs out of these in-process RPC tests.
-    let cli_overrides = vec![("features.plugins".to_string(), toml::Value::Boolean(false))];
+    // In-process clients inherit the runner's CODEX_SQLITE_HOME. Isolate the
+    // project index per fixture and keep unrelated plugin repository syncs out.
+    let cli_overrides = vec![
+        (
+            "sqlite_home".to_string(),
+            toml::Value::try_from(codex_home)?,
+        ),
+        ("features.plugins".to_string(), toml::Value::Boolean(false)),
+    ];
     let config = ConfigBuilder::default()
         .codex_home(codex_home.to_path_buf())
         .fallback_cwd(Some(codex_home.to_path_buf()))

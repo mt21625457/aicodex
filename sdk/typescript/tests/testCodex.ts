@@ -1,11 +1,24 @@
+import { statSync } from "node:fs";
 import path from "node:path";
 
 import { Codex } from "../src/codex";
 import type { CodexConfigObject } from "../src/codexOptions";
 
-export const codexExecPath =
-  process.env.CODEX_EXEC_PATH ??
-  path.join(process.cwd(), "..", "..", "codex-rs", "target", "debug", "aicodex");
+export function resolveTestRuntime(override = process.env.CODEX_EXEC_PATH): string {
+  if (override !== undefined && !override.trim()) {
+    throw new Error("CODEX_EXEC_PATH must not be empty");
+  }
+  const binaryName = process.platform === "win32" ? "aicodex.exe" : "aicodex";
+  const binary = path.resolve(
+    override ?? path.join(process.cwd(), "..", "..", "codex-rs", "target", "debug", binaryName),
+  );
+  if (!statSync(binary, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(
+      `AICodex test runtime not found at ${binary}. Build the checkout or set CODEX_EXEC_PATH explicitly.`,
+    );
+  }
+  return binary;
+}
 
 type CreateTestClientOptions = {
   apiKey?: string;
@@ -44,7 +57,7 @@ export function createTestClient(options: CreateTestClientOptions = {}): TestCli
   return {
     cleanup: () => {},
     client: new Codex({
-      codexPathOverride: codexExecPath,
+      codexPathOverride: resolveTestRuntime(),
       baseUrl: options.baseUrl,
       apiKey: options.apiKey,
       config: mergeTestConfig(options.baseUrl, options.config),

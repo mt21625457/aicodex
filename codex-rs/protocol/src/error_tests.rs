@@ -415,6 +415,9 @@ fn usage_limit_reached_error_formats_business_plan_without_reset() {
     for plan in [
         KnownPlan::Business,
         KnownPlan::Ent26,
+        KnownPlan::HcConsumption,
+        KnownPlan::Law,
+        KnownPlan::FinServ,
         KnownPlan::EnterpriseCbpAutomation,
     ] {
         let err = UsageLimitReachedError {

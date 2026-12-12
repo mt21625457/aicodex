@@ -546,6 +546,13 @@ def _normalized_schema_bundle_text(schema_dir: Path) -> str:
         for variant in thread_item.get("oneOf", []):
             variant["properties"].update(timing)
 
+        # Older wire turns omit itemsView. Validate the schema default so the
+        # SDK gets a TurnItemsView member, just as it does for an explicit value.
+        for model in ("Turn", "ThreadTurnsListTurn"):
+            items_view = definitions.get(model, {}).get("properties", {}).get("itemsView")
+            if isinstance(items_view, dict) and "default" in items_view:
+                items_view["x-validate_default"] = True
+
         # Older SDKs accept omission for these nullable project and section IDs.
         for model, field in (
             ("Thread", "projectId"),
@@ -602,6 +609,7 @@ def generate_v2_all(schema_dir: Path, *, format_output: bool = True) -> None:
                 "--field-constraints",
                 "--field-extra-keys-without-x-prefix",
                 "x-title",
+                "x-validate_default",
                 "--use-default-kwarg",
                 "--snake-case-field",
                 "--allow-population-by-field-name",

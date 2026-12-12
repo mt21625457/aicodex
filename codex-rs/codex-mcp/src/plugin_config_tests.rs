@@ -28,6 +28,25 @@ fn plugin_root_uri(plugin_root: &Path) -> PathUri {
 }
 
 #[test]
+fn plugin_cannot_request_host_oauth_secret() {
+    let outcome = parse_plugin_mcp_config(
+        &plugin_root(),
+        r#"{"mcpServers":{"demo":{
+            "url":"https://example.test/mcp",
+            "oauth":{"client_id":"demo","client_secret_env_var":"MCP_SECRET"}
+        }}}"#,
+    )
+    .expect("parse plugin config");
+    assert!(outcome.servers.is_empty());
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(
+        outcome.errors[0]
+            .message
+            .contains("host OAuth client secret")
+    );
+}
+
+#[test]
 fn agent_plugin_placeholder_expansion_is_single_pass() {
     let plugin_root = plugin_root().join("${PLUGIN_DATA}");
     let plugin_data_root = plugin_root
@@ -570,6 +589,7 @@ fn declared_placement_preserves_local_plugin_normalization() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         },
         environment_id: DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
         enabled: true,
@@ -606,7 +626,7 @@ fn declared_placement_preserves_local_plugin_normalization() {
     else {
         unreachable!("expected HTTP transport");
     };
-    *http_headers_helper = Some("./auth.sh".to_string());
+    *http_headers_helper = Some(codex_config::McpHttpHeadersHelper::new("./auth.sh"));
 
     let outcome = parse_plugin_mcp_config(
         &plugin_root,
@@ -621,7 +641,7 @@ fn declared_placement_preserves_local_plugin_normalization() {
                 "url": "https://example.com/mcp",
                 "oauth": {"clientId": "client-id", "clientSecret": "plugin-client-secret", "callbackUrl": "http://127.0.0.1/callback/registered", "callbackPort": 9876}
             },
-            "helper": {"type":"http","url":"https://example.com/mcp","http_headers_helper":"./auth.sh"}
+            "helper": {"type":"http","url":"https://example.com/mcp","http_headers_helper":"./auth.sh","http_headers_helper_env_vars":["HTTPS_PROXY"]}
         }"#,
     )
     .expect("parse plugin MCP config");
@@ -904,6 +924,7 @@ fn local_environment_placement_preserves_http_env_references() {
                             "ACCOUNT_ID".to_string(),
                         )])),
                         http_headers_helper: None,
+                        http_headers_helper_env_vars: None,
                     },
                     environment_id: DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
                     enabled: true,

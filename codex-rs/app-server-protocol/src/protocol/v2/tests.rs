@@ -443,6 +443,52 @@ fn thread_turns_list_params_accepts_items_view() {
 }
 
 #[test]
+fn thread_turns_list_keeps_flat_turns_and_local_item_metadata() {
+    let legacy_turn = json!({
+        "id": "turn-1",
+        "status": "completed",
+        "items": [{
+            "type": "reasoning",
+            "id": "item-1",
+            "summary": ["summary"],
+            "content": [],
+            "transcriptMetadata": {
+                "turnId": "turn-1",
+                "backendItemId": "item-1",
+                "orderIndex": 0,
+                "eventSequence": 1
+            }
+        }]
+    });
+    let legacy: ThreadTurnsListTurn =
+        serde_json::from_value(legacy_turn.clone()).expect("decode the legacy flat turn");
+    assert_eq!(legacy.turn.id, "turn-1");
+    assert_eq!(legacy.turn.client_turn_id, None);
+    assert_eq!(legacy.metadata, None);
+    let expected_metadata = &legacy_turn["items"][0]["transcriptMetadata"];
+
+    let mut current_turn = legacy_turn.clone();
+    current_turn["clientTurnId"] = json!("from-client");
+    current_turn["metadata"] = json!({"data": [], "nextCursor": null});
+    let current: ThreadTurnsListTurn =
+        serde_json::from_value(current_turn).expect("decode an experimental flat turn");
+    assert_eq!(current.turn.client_turn_id.as_deref(), Some("from-client"));
+    assert_eq!(current.metadata, Some(ThreadTurnMetadataPage::default()));
+
+    let serialized = serde_json::to_value(current).expect("encode the experimental turn");
+    assert_eq!(serialized["id"], "turn-1");
+    assert_eq!(
+        serialized["items"][0]["transcriptMetadata"],
+        *expected_metadata
+    );
+    assert_eq!(
+        serialized["metadata"],
+        json!({"data": [], "nextCursor": null})
+    );
+    assert!(serialized.get("turn").is_none(), "turn remains flattened");
+}
+
+#[test]
 fn thread_read_params_accepts_items_view() {
     let params = serde_json::from_value::<ThreadReadParams>(json!({
         "threadId": "thr_123",
@@ -1546,6 +1592,7 @@ fn fs_get_metadata_response_round_trips_minimal_fields() {
         is_symlink: false,
         created_at_ms: 123,
         modified_at_ms: 456,
+        size_bytes: Some(5),
     };
 
     let value = serde_json::to_value(&response).expect("serialize fs/getMetadata response");
@@ -1557,12 +1604,28 @@ fn fs_get_metadata_response_round_trips_minimal_fields() {
             "isSymlink": false,
             "createdAtMs": 123,
             "modifiedAtMs": 456,
+            "sizeBytes": 5,
         })
     );
 
-    let decoded = serde_json::from_value::<FsGetMetadataResponse>(value)
+    let decoded = serde_json::from_value::<FsGetMetadataResponse>(value.clone())
         .expect("deserialize fs/getMetadata response");
     assert_eq!(decoded, response);
+
+    let mut legacy_value = value;
+    legacy_value
+        .as_object_mut()
+        .expect("metadata object")
+        .remove("sizeBytes");
+    let legacy = serde_json::from_value::<FsGetMetadataResponse>(legacy_value)
+        .expect("deserialize fs/getMetadata response from an older server");
+    assert_eq!(
+        legacy,
+        FsGetMetadataResponse {
+            size_bytes: None,
+            ..response
+        }
+    );
 }
 
 #[test]
@@ -2409,7 +2472,6 @@ fn config_granular_approval_policy_is_marked_experimental() {
         forced_chatgpt_workspace_id: None,
         forced_login_method: None,
         web_search: None,
-        client_search_provider: None,
         tools: None,
         instructions: None,
         developer_instructions: None,
@@ -2445,7 +2507,6 @@ fn config_approvals_reviewer_is_marked_experimental() {
         forced_chatgpt_workspace_id: None,
         forced_login_method: None,
         web_search: None,
-        client_search_provider: None,
         tools: None,
         instructions: None,
         developer_instructions: None,
@@ -2470,6 +2531,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
     let reason =
         crate::experimental_api::ExperimentalApi::experimental_reason(&ConfigRequirements {
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             allowed_login_methods: None,
             application: None,
@@ -2493,6 +2555,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
             allow_browser_and_computer_use: None,
             allow_appshots: None,
             allow_remote_control: None,
+            allow_local: true,
             computer_use: None,
             browser_use: None,
             in_app_browser: None,
@@ -2512,6 +2575,21 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
         });
 
     assert_eq!(reason, Some("askForApproval.granular"));
+}
+
+#[test]
+fn config_requirements_read_defaults_allow_local_for_older_servers() {
+    let response: ConfigRequirementsReadResponse = serde_json::from_value(json!({
+        "requirements": { "allowRemoteControl": false }
+    }))
+    .expect("older requirements response should deserialize");
+
+    assert!(
+        response
+            .requirements
+            .expect("managed requirements")
+            .allow_local
+    );
 }
 
 #[test]
@@ -2841,9 +2919,9 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
                         type_: McpElicitationNumberType::Integer,
                         title: Some("Count".to_string()),
                         description: Some("How many items to create".to_string()),
-                        minimum: Some(1.0),
-                        maximum: Some(5.0),
-                        default: Some(3.0),
+                        minimum: Some(1.into()),
+                        maximum: Some(5.into()),
+                        default: Some(3.into()),
                     }),
                 ),
                 (
@@ -2879,40 +2957,23 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
 
 #[test]
 fn mcp_elicitation_preserves_integer_and_number_schema_wire_values() {
-    for (number_type, expected_type, expected_minimum, expected_maximum, expected_default) in [
+    let integers = json!({
+        "type": "integer",
+        "minimum": i64::MIN + 1,
+        "maximum": u64::MAX,
+        "default": 9_007_199_254_740_993_i64,
+    });
+    let numbers = json!({"type": "number", "minimum": 1.0, "maximum": 99.0, "default": 30.0});
+    for (input, expected) in [
+        (integers.clone(), integers),
+        (numbers.clone(), numbers),
         (
-            McpElicitationNumberType::Integer,
-            "integer",
-            json!(1),
-            json!(99),
-            json!(30),
-        ),
-        (
-            McpElicitationNumberType::Number,
-            "number",
-            json!(1.0),
-            json!(99.0),
-            json!(30.0),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99.0, "default": 30.0}),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99, "default": 30}),
         ),
     ] {
-        let schema = McpElicitationPrimitiveSchema::Number(McpElicitationNumberSchema {
-            type_: number_type,
-            title: None,
-            description: None,
-            minimum: Some(1.0),
-            maximum: Some(99.0),
-            default: Some(30.0),
-        });
-
-        assert_eq!(
-            serde_json::to_value(schema).expect("numeric elicitation schema must serialize"),
-            json!({
-                "type": expected_type,
-                "minimum": expected_minimum,
-                "maximum": expected_maximum,
-                "default": expected_default,
-            })
-        );
+        let schema: McpElicitationPrimitiveSchema = serde_json::from_value(input).unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap(), expected);
     }
 }
 
@@ -2977,6 +3038,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2995,6 +3057,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
                 "runtimeStatus": null,
                 "pluginId": null,
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverInfo": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
@@ -3032,6 +3095,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -3042,7 +3106,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
 }
 
 #[test]
-fn mcp_server_status_updated_accepts_missing_thread_id() {
+fn mcp_server_status_updated_accepts_missing_thread_id_and_duration() {
     let notification: McpServerStatusUpdatedNotification = serde_json::from_value(json!({
         "name": "optional_broken",
         "status": "failed",
@@ -3055,6 +3119,7 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
         name: "optional_broken".to_string(),
         environment_id: None,
         status: McpServerStartupState::Failed,
+        duration_ms: None,
         error: Some("handshake failed".to_string()),
         failure_reason: None,
     };
@@ -3066,6 +3131,7 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
             "name": "optional_broken",
             "environmentId": null,
             "status": "failed",
+            "durationMs": null,
             "error": "handshake failed",
             "failureReason": null,
         })
@@ -3073,13 +3139,14 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
 }
 
 #[test]
-fn mcp_server_status_updated_serializes_failure_reason() {
+fn mcp_server_status_updated_serializes_failure_reason_and_duration() {
     let notification =
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
             thread_id: Some("thread-1".to_string()),
             name: "expired-oauth".to_string(),
             environment_id: Some("remote".to_string()),
             status: McpServerStartupState::Failed,
+            duration_ms: Some(482),
             error: Some("OAuth credentials expired".to_string()),
             failure_reason: Some(McpServerStartupFailureReason::ReauthenticationRequired),
         });
@@ -3093,6 +3160,7 @@ fn mcp_server_status_updated_serializes_failure_reason() {
                 "name": "expired-oauth",
                 "environmentId": "remote",
                 "status": "failed",
+                "durationMs": 482,
                 "error": "OAuth credentials expired",
                 "failureReason": "reauthenticationRequired",
             },
@@ -3112,6 +3180,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
             runtime_status: None,
             plugin_id: Some("lookup@test".to_string()),
             http_origin: None,
+            http_url: None,
             server_info: Some(McpServerInfo {
                 name: "lookup-server".to_string(),
                 title: None,
@@ -3137,6 +3206,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
                 "runtimeStatus": null,
                 "pluginId": "lookup@test",
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
                 "serverInfo": {
@@ -3531,7 +3601,7 @@ fn answer_moderation_preserves_the_display_instruction() {
         json!({"version":1, "mode":"block", "reason":{"kind":"protection","protectionType":"omnimod"}}),
         json!({"version":1, "mode":"block", "reason":{"kind":"cyber","trustedAccess":false}}),
     ] {
-        let stored = json!({"moderated": !display.is_null(), "display": display});
+        let mut stored = json!({"moderated": !display.is_null(), "display": display});
         let mut with_extra_fields = stored.clone();
         if let Some(object) = with_extra_fields["display"].as_object_mut() {
             object.insert("additionalV1Field".into(), json!(true));
@@ -3540,10 +3610,30 @@ fn answer_moderation_preserves_the_display_instruction() {
             with_extra_fields,
         )
         .unwrap();
+        stored["promptWellbeingResults"] = JsonValue::Null;
         assert_eq!(
             serde_json::to_value(AgentMessageModeration::from(core)).unwrap(),
             stored
         );
+    }
+}
+
+#[test]
+fn prompt_wellbeing_results_round_trip_with_or_without_display() {
+    for display in [
+        json!({"version": 1, "mode": "show", "trustedContacts": "check"}),
+        JsonValue::Null,
+    ] {
+        let stored = json!({
+            "moderated": true,
+            "display": display,
+            "promptWellbeingResults": [{"inputItemId":"msg_input_1","labels":[],"scores":{"U-S4":0.1}}]
+        });
+        let core: codex_protocol::items::AgentMessageModeration =
+            serde_json::from_value(stored.clone()).unwrap();
+        let decision: AgentMessageModeration =
+            serde_json::from_value(serde_json::to_value(core).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(decision).unwrap(), stored);
     }
 }
 
@@ -3677,6 +3767,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
 
     let agent_item_with_phase = TurnItem::AgentMessage(AgentMessageItem {
         moderation: Some(codex_protocol::items::AgentMessageModeration {
+            prompt_wellbeing_results: None,
             moderated: true,
             display: None,
         }),
@@ -3702,6 +3793,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::from(agent_item_with_phase),
         ThreadItemPayload::AgentMessage {
             moderation: Some(AgentMessageModeration {
+                prompt_wellbeing_results: None,
                 moderated: true,
                 display: None
             }),
@@ -4156,10 +4248,14 @@ fn legacy_answer_helpline_is_preserved_with_a_versioned_display() {
             "moderation": stored,
         }))
         .unwrap();
-        let expected = json!({"moderated": true, "display": {
-            "version": 1, "mode": "show", "trustedContacts": contacts,
-            "annotation": {"kind": "wellbeingHelpline", "subject": "answer"},
-        }});
+        let expected = json!({
+            "moderated": true,
+            "promptWellbeingResults": null,
+            "display": {
+                "version": 1, "mode": "show", "trustedContacts": contacts,
+                "annotation": {"kind": "wellbeingHelpline", "subject": "answer"},
+            },
+        });
         let projected = serde_json::to_value(ThreadItemPayload::from(core)).unwrap();
         assert_eq!(projected["moderation"], expected);
         let mut old_api_item = projected;
@@ -5437,6 +5533,71 @@ fn codex_error_info_serializes_active_turn_not_steerable_turn_kind_in_camel_case
             }
         })
     );
+}
+
+#[test]
+fn dynamic_tool_native_wire_round_trip() {
+    let schema = serde_json::to_value(schemars::schema_for!(DynamicToolCallResult)).unwrap();
+    for wire in [
+        serde_json::json!({"success":true,"structuredContent":{"threads":[{"id":"🌿","text":"a\\n\\\"b"}]}}),
+        serde_json::json!({"success":true,"structuredContent":[]}),
+        serde_json::json!({"success":true,"structuredContent":{}}),
+        serde_json::json!({"success":true,"structuredContent":null}),
+        serde_json::json!({"success":false,"errorMessage":"History unavailable"}),
+        serde_json::json!({"success":true,"contentItems":[]}),
+    ] {
+        let mut extended = wire.clone();
+        extended["_meta"] = json!({"client": "extension"});
+        let response: DynamicToolCallResult = serde_json::from_value(extended).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
+        let fields = wire.as_object().unwrap();
+        assert!(
+            schema["anyOf"].as_array().unwrap().iter().any(|variant| {
+                let variant = match variant["$ref"].as_str() {
+                    Some(reference) => schema
+                        .pointer(reference.strip_prefix('#').unwrap())
+                        .unwrap(),
+                    None => variant,
+                };
+                let required = variant["required"].as_array().unwrap();
+                required.len() == fields.len()
+                    && required
+                        .iter()
+                        .all(|key| fields.contains_key(key.as_str().unwrap()))
+            }),
+            "schema must accept the fields in {wire}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_tool_wire_rejects_ambiguous_results_and_inconsistent_errors() {
+    for wire in [
+        json!({"success":true,"contentItems":[],"structuredContent":null}),
+        json!({"success":true,"contentItems":[],"errorMessage":null}),
+        json!({"success":false,"contentItems":null,"structuredContent":{}}),
+        json!({"success":true,"_meta":{}}),
+        json!({"success":true,"structuredContent":{},"errorMessage":"error"}),
+        json!({"success":false,"contentItems":[],"errorMessage":"error"}),
+        json!({"success":true,"errorMessage":"error"}),
+    ] {
+        assert!(
+            serde_json::from_value::<DynamicToolCallResult>(wire.clone()).is_err(),
+            "unexpectedly accepted {wire}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_tool_call_advertises_native_result_format() {
+    let without_format = serde_json::json!({"threadId":"t","turnId":"u","callId":"c","namespace":null,"tool":"lookup","arguments":{}});
+    let mut params: super::DynamicToolCallParams =
+        serde_json::from_value(without_format.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&params).unwrap(), without_format);
+    params.supported_result_format = Some(super::DynamicToolResultFormat::StructuredContent);
+    let mut expected = without_format;
+    expected["supportedResultFormat"] = serde_json::json!("structuredContent");
+    assert_eq!(serde_json::to_value(params).unwrap(), expected);
 }
 
 #[test]

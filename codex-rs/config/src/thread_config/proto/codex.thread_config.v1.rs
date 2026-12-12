@@ -93,6 +93,8 @@ pub struct ModelProvider {
     pub credential_file: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "25")]
     pub capabilities: ::core::option::Option<ModelProviderCapabilities>,
+    #[prost(string, optional, tag = "26")]
+    pub usage_url: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ModelProviderCapabilities {

@@ -130,7 +130,13 @@ async fn default_provider_change_preserves_saved_thread_route(restart: bool) -> 
         );
     }
     assert_eq!(requests.requests().len(), 2);
-    assert!(replacement.received_requests().await.unwrap().is_empty());
+    assert!(
+        replacement
+            .received_requests()
+            .await
+            .expect("replacement request recording enabled")
+            .is_empty()
+    );
     server.shutdown_gracefully().await?;
     Ok(())
 }
@@ -235,8 +241,15 @@ base_url = "{}/v1"
     for (method, params) in [
         ("thread/resume", json!({"threadId": started.thread.id})),
         (
+            "account/rateLimits/read",
+            json!({"threadId": started.thread.id}),
+        ),
+        (
             "thread/guardianReview",
-            json!({ "threadId": started.thread.id }),
+            json!({"threadId": started.thread.id, "toolCall": {
+                "type": "function_call", "name": "exec_command", "call_id": "blocked",
+                "arguments": r#"{"cmd":"pwd"}"#,
+            }}),
         ),
         (
             "thread/goal/set",

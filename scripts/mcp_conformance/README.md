@@ -11,18 +11,18 @@ Use the Node.js version in the repository's `.nvmrc` and Python 3.10 or later.
 
 ## Run the conformance gate
 
-First install the frozen workspace dependencies and build Codex:
+First install the frozen workspace dependencies and build AICodex:
 
 ```bash
 pnpm install --frozen-lockfile
-cargo build --locked --manifest-path codex-rs/Cargo.toml -p codex-cli --bin codex
+cargo build --locked --manifest-path codex-rs/Cargo.toml -p codex-cli --bin aicodex
 ```
 
-From a published Codex checkout, run:
+From the AICodex checkout, run:
 
 ```bash
 python3 scripts/mcp_conformance/run_codex_compliance.py \
-  codex-rs/target/debug/codex \
+  codex-rs/target/debug/aicodex \
   --conformance-cli node_modules/@modelcontextprotocol/conformance/dist/index.js \
   --baseline-report scripts/mcp_conformance/regression-baseline-v1.json \
   --report /tmp/codex-mcp-conformance.json
@@ -31,6 +31,8 @@ python3 scripts/mcp_conformance/run_codex_compliance.py \
 The positional executable can also point to an already built Codex binary.
 `--conformance-cli` selects the exact, lockfile-installed upstream JavaScript
 runner instead of downloading a moving version during a test.
+Each case uses temporary configuration, authentication, and SQLite directories
+and does not forward ambient model credentials.
 
 ## What the baseline means
 
@@ -115,7 +117,7 @@ authenticated suite and the separate production reviewer regression matrix.
 Neither gate can be skipped. To reproduce the focused integration locally:
 
 ```bash
-CODEX_EXEC_PATH=/absolute/path/to/codex \
-  pnpm --filter @openai/codex-sdk test -- \
+CODEX_EXEC_PATH=/absolute/path/to/aicodex \
+  pnpm --filter ./sdk/typescript test -- \
   --runInBand tests/mcpConformance.test.ts
 ```

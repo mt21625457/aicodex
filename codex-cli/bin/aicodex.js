@@ -285,6 +285,14 @@ if (process.platform !== "win32" && typeof process.execve === "function") {
 
 // Older Node versions and Windows need a child process. Spawn asynchronously
 // so Node can forward signals while the native binary is executing.
+// Only hand off pane credentials with execve. The plain env copy, unlike
+// process.env on Windows, uses case-sensitive keys.
+for (const key of Object.keys(env)) {
+  const name = process.platform === "win32" ? key.toUpperCase() : key;
+  if (name === "OSC7577_TOKEN" || name === "PROGRAM_RESUME_TOKEN") {
+    delete env[key];
+  }
+}
 const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: "inherit",
   env,
@@ -302,6 +310,11 @@ child.on("error", (err) => {
 // Keep forwarding signals until the child exits so a second signal can
 // interrupt a graceful shutdown.
 const forwardSignal = (signal) => {
+  // Windows sends console Ctrl+C to the child too. child.kill("SIGINT")
+  // would force-terminate it even if it handles the console event.
+  if (process.platform === "win32" && signal === "SIGINT") {
+    return;
+  }
   try {
     child.kill(signal);
   } catch {

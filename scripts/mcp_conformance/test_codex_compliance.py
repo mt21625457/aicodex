@@ -203,20 +203,41 @@ def test_inventory_validation_requires_modern_tool_and_all_pages() -> None:
     assert RESOURCE_URIS[1] in detail
 
 
-def test_isolated_environment_drops_model_credentials(
+def test_isolated_environment_replaces_host_paths_and_drops_model_credentials(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CODEX_API_KEY", "secret")
-    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "secret")
-    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    fixture_home = tmp_path / "fixture"
+    fixture_home.mkdir()
+    ambient_paths = {
+        "AICODEX_HOME": str(tmp_path / "ambient-aicodex"),
+        "CODEX_HOME": str(tmp_path / "ambient-codex"),
+        "CODEX_SQLITE_HOME": str(tmp_path / "ambient-state"),
+    }
+    fixture_credentials = {
+        "CODEX_API_KEY": "fixture-codex-key",
+        "CODEX_ACCESS_TOKEN": "fixture-access-token",
+        "OPENAI_API_KEY": "fixture-openai-key",
+        "OPENAI_FEDERATION_RULE_ID": "fixture-rule",
+        "OPENAI_IDENTITY_TOKEN_FILE": str(tmp_path / "ambient.jwt"),
+        "OPENAI_IDENTITY_TOKEN_SOURCE": "spiffe",
+        "OPENAI_SPIFFE_AUDIENCE": "fixture-audience",
+        "OPENAI_SPIFFE_ID": "spiffe://fixture.test/agent",
+        "OPENAI_WORKLOAD_IDENTITY_CONTEXT": "fixture-context",
+        "SPIFFE_ENDPOINT_SOCKET": "unix:///fixture.sock",
+    }
+    ambient = ambient_paths | fixture_credentials
+    for name, value in ambient.items():
+        monkeypatch.setenv(name, value)
 
-    env = _isolated_environment(tmp_path)
+    env = _isolated_environment(fixture_home)
 
-    assert env["CODEX_HOME"] == str(tmp_path)
-    assert "CODEX_API_KEY" not in env
-    assert "CODEX_ACCESS_TOKEN" not in env
-    assert "OPENAI_API_KEY" not in env
+    assert {name: env[name] for name in ambient_paths} == dict.fromkeys(
+        ambient_paths, str(fixture_home)
+    )
+    leaked_names = env.keys() & fixture_credentials.keys()
+    assert not leaked_names
+    assert {name: os.environ[name] for name in ambient} == ambient
     assert env.get("PATH") == os.environ.get("PATH")
 
 

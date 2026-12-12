@@ -1,27 +1,27 @@
 ---
 source: core/tests/suite/scenarios.rs
-assertion_line: 1215
+assertion_line: 1420
 expression: "context_snapshot::format_context_snapshot(\"Astra uses the catalog question schema to ask who a launch update is for, keeps working, and receives the user's answer in the active turn.\",\n&entries, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Astra uses the catalog question schema to ask who a launch update is for, keeps working, and receives the user's answer in the active turn.
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=4e47c5f947e55bdf):
-        - namespace/functions; hash=1f321c5169dfcdc0
+00:additional_tools/developer (4; hash=c6548975cf0e9341):
+        - namespace/functions; hash=367106090c29dbad
           - custom/exec
           - function/wait
-          - function/request_user_input
-          - function/request_user_input_async
+          - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=2c5d736685ad3d6e
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
           - function/send_message
           - function/spawn_agent
           - function/wait_agent
+        - tool_search: Search for deferred tools that are callable directly by the model. Use `exec` to discover tools a...; args=[limit, query]; hash=f3dfe964a0af72ca
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[3]:
@@ -29,7 +29,10 @@ Scenario: Astra uses the catalog question schema to ask who a launch update is f
         The runtime manages context compaction or rollover. Context-window capacity is not a task deadline or th...real failures accurately instead of claiming success. [hash=1eca8308a77806e2]
         </context_continuation>
     [02] <PERMISSIONS_INSTRUCTIONS>
-    [03] <COLLABORATION_MODE>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -40,21 +43,24 @@ Scenario: Astra uses the catalog question schema to ask who a launch update is f
     Draft a short launch update. Ask me who it is for and keep working while I answer.
 07:configuration_update:reasoning={"effort":"low"}
 -- request 2 (request) --
-08:function_call/functions.request_user_input_async:{"questions":[{"options":["Internal team","Customers"],"title":"Who should receive the launch update?"}]}
-09:function_call_output:{"accepted":true}
+08:tool_search_call
+09:tool_search_output
 -- request 3 (request) --
-10:message/assistant:
+10:function_call/message_user.request_user_input_async:{"questions":[{"options":["Internal team","Customers"],"title":"Who should receive the launch update?"}]}
+11:function_call_output:{"accepted":true}
+-- request 4 (request) --
+12:message/assistant:
     I drafted a short launch update.
-11:message/user:
+13:message/user:
     <send_user_message_question_reply>
     [{"answer":"Customers","question":"Who should receive the launch update?","questionItemId":"[\\"request_user_input_async\\",\\"audience-question\\",0]"}]
     </send_user_message_question_reply>
--- request 4 (request) --
-12:message/assistant:
+-- request 5 (request) --
+14:message/assistant:
     Here is the launch update for customers.
-13:message/developer:
+15:message/developer:
     <PERMISSIONS_INSTRUCTIONS>
-14:message/user:
+16:message/user:
     <ENVIRONMENT_CONTEXT>
-15:message/user:
+17:message/user:
     Now give it an email subject.

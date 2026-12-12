@@ -3,8 +3,6 @@ source: tui/src/status/tests.rs
 assertion_line: 1757
 expression: sanitized
 ---
-/status
-
   >_ OpenAI Codex (v0.2.11)
 
   Visit https://chatgpt.com/settings/usage for up-to-date
@@ -15,7 +13,7 @@ expression: sanitized
 
   Model:           gpt-5.1-codex-max (reasoning medium)
   Directory:       [[workspace]]
-  Permissions:     Custom (workspace with network access, Ask for approval)
+  Permissions:     Unknown
   Agents.md:       <none>
 
   Token usage:     750 total  (500 input + 250 output)

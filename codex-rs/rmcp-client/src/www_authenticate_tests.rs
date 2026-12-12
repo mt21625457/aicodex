@@ -1,10 +1,46 @@
 use codex_exec_server::HttpHeader;
 use pretty_assertions::assert_eq;
+use url::Url;
 
 use super::BearerInsufficientScope;
 use super::InsufficientScopeChallenge;
+use super::discovery_challenge;
 use super::insufficient_scope_challenge;
 use super::parse_bearer_insufficient_scope;
+
+#[test]
+fn discovery_only_exposes_validated_bearer_parameters_to_rmcp() {
+    let resource = Url::parse("https://resource.example/mcp").unwrap();
+    for invalid in [
+        r#"Basic scope="admin", resource_metadata="/unrelated""#,
+        r#"Bearer xscope="admin", xresource_metadata="/unrelated""#,
+        r#"Bearer scope="read", SCOPE="write", resource_metadata="/metadata""#,
+        r#"Bearer resource_metadata="/first", resource_metadata="/second""#,
+        r#"Bearer error_description="scope=admin""#,
+        r#"Bearer scope="read  write""#,
+        r#"Bearer resource_metadata="https://other.example/metadata""#,
+        r#"Bearer resource_metadata="/metadata?scope=admin""#,
+        r#"Bearer scope="resource_metadata=/metadata""#,
+    ] {
+        assert_eq!(discovery_challenge(invalid, &resource), None, "{invalid}");
+    }
+    for (header, expected) in [
+        (
+            r#"Basic scope="admin", Bearer xscope="admin", ScOpE = "read write", resource_metadata="/protected", Basic realm="example""#,
+            r#"Bearer scope="read write", resource_metadata="https://resource.example/protected""#,
+        ),
+        (
+            r#"Bearer error_description="bad scope=admin", scope=read"#,
+            r#"Bearer scope="read""#,
+        ),
+        (
+            r#"Bearer resource_metadata="/protected""#,
+            r#"Bearer resource_metadata="https://resource.example/protected""#,
+        ),
+    ] {
+        assert_eq!(discovery_challenge(header, &resource).unwrap(), expected);
+    }
+}
 
 #[test]
 fn extracts_scope_from_bearer_insufficient_scope_challenges() {

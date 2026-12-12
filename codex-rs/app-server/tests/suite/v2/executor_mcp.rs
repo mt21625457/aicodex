@@ -1655,6 +1655,7 @@ async fn mcp_server_statuses(
 ) -> Result<Vec<McpServerStatus>> {
     let request_id = app_server
         .send_list_mcp_server_status_request(ListMcpServerStatusParams {
+            connector_id: None,
             environment_id: None,
             server_name: None,
             cursor: None,

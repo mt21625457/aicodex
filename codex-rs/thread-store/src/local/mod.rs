@@ -26,6 +26,8 @@ mod thread_sections;
 mod unarchive_thread;
 mod update_thread_metadata;
 
+pub use thread_history::turn_sources::TurnChange;
+
 #[cfg(test)]
 #[path = "compression_writer_tests.rs"]
 mod compression_writer_tests;
@@ -47,6 +49,7 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
@@ -164,6 +167,7 @@ pub struct LocalThreadStore {
     /// Queue local history writers before they take a pool connection so readers
     /// can use the other connections while SQLite's single writer is busy.
     thread_history_writer: Arc<Semaphore>,
+    turn_changes: Arc<std::sync::OnceLock<Box<thread_history::turn_sources::Subscriber>>>,
     thread_data_cleanup: Option<Arc<ThreadDataCleanup>>,
     realtime_frames_local_enabled: Arc<AtomicBool>,
     #[cfg(test)]
@@ -202,6 +206,9 @@ struct LiveWriterLocks {
 
 #[derive(Default)]
 struct ThreadCoordination {
+    // A skipped line may belong to a later turn. Keep indexing history, but stop
+    // notifying for this thread so subscribers cannot mistake a partial turn for a complete one.
+    turn_change_notifications_stopped: AtomicBool,
     // Serializes writes and holds the next item ordinal observed in this writer’s rollout.
     writer: Arc<Mutex<u64>>,
     // Forks hold a shared lease until their child reference is durable; deletion, archive, and
@@ -301,6 +308,7 @@ impl LocalThreadStore {
             state_db,
             thread_history_db: Arc::new(OnceCell::new()),
             thread_history_writer: Arc::new(Semaphore::new(/* permits */ 1)),
+            turn_changes: Default::default(),
             thread_data_cleanup: None,
             realtime_frames_local_enabled: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -328,6 +336,11 @@ impl LocalThreadStore {
     /// Return the state DB handle used by local rollout writers.
     pub async fn state_db(&self) -> Option<StateDbHandle> {
         self.state_db.clone()
+    }
+
+    // Optional metadata must not compete with ordinary history on shared NFS storage.
+    pub async fn turn_metadata_enabled(&self) -> bool {
+        self.state_db.is_some() && matches!(self.config.sqlite.is_nfs().await, Ok(false))
     }
 
     async fn thread_history_db(&self) -> ThreadStoreResult<&sqlx::SqlitePool> {
@@ -513,7 +526,20 @@ impl LocalThreadStore {
 
     /// Lists projection-backed turns without enabling app-server routing yet.
     pub async fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreResult<TurnPage> {
-        thread_history::list_turns(self, params).await
+        thread_history::list_turns(self, params, thread_history::TurnReadOptions::default()).await
+    }
+
+    /// Reads each completed turn's source position in the same snapshot as its summary.
+    pub async fn list_turns_with_sources(
+        &self,
+        params: ListTurnsParams,
+        turn_id: Option<&str>,
+    ) -> ThreadStoreResult<TurnPage> {
+        let options = thread_history::TurnReadOptions {
+            include_sources: true,
+            turn_id,
+        };
+        thread_history::list_turns(self, params, options).await
     }
 
     /// Lists projection-backed items without enabling app-server routing yet.
@@ -566,10 +592,14 @@ impl ThreadStore for LocalThreadStore {
         )
     }
 
-    fn model_ids(&self) -> Option<Arc<dyn codex_state::SessionModelIdStore>> {
-        self.state_db
+    fn model_ids(&self) -> ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+        let state_db = self
+            .state_db
             .clone()
-            .map(|db| db as Arc<dyn codex_state::SessionModelIdStore>)
+            .ok_or_else(|| ThreadStoreError::Internal {
+                message: "session model IDs require an initialized state database".into(),
+            })?;
+        Ok(state_db)
     }
 
     fn default_history_mode(&self) -> ThreadHistoryMode {
@@ -679,6 +709,13 @@ impl ThreadStore for LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredThreadHistory> {
         Box::pin(LocalThreadStore::load_history(self, params))
+    }
+
+    fn read_session_meta(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, SessionMeta> {
+        Box::pin(read_thread::read_session_meta(self, params))
     }
 
     fn load_latest_model_context(
@@ -1350,6 +1387,7 @@ mod tests {
             store,
             params,
             &[user_message_item("legacy-only event"), parent.clone()],
+            /*create_preparation*/ None,
             &mut guard,
         )
         .await
@@ -1452,6 +1490,7 @@ mod tests {
                 TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     trace_id: None,
                     started_at: None,
@@ -1499,6 +1538,7 @@ mod tests {
                 RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
                     root_turn_id: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: None,
                     started_at: None,
                     last_agent_message: None,
                     error: None,
@@ -1894,7 +1934,7 @@ mod tests {
             .await
             .expect_err("indexing must fail");
         first
-            .ensure_no_attached_threads(&[parent])
+            .preflight_delete_threads(&[parent], /*include_fork_references*/ false)
             .await
             .expect("failed creation must not leave an attached rollout");
         assert!(
@@ -2283,7 +2323,7 @@ mod tests {
         assert!(history.items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "external history item"
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "external history item"
             )
         }));
     }
@@ -2326,7 +2366,7 @@ mod tests {
         assert!(thread.history.expect("history").items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "Hello from user"
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "Hello from user"
             )
         }));
 
@@ -2417,7 +2457,7 @@ mod tests {
         assert!(history.items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "archived live history item"
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "archived live history item"
             )
         }));
     }
@@ -2463,7 +2503,13 @@ mod tests {
                 .expect("history")
                 .items
                 .iter()
-                .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(_))))
+                .filter(|item| matches!(
+                    item,
+                    RolloutItem::EventMsg {
+                        event: EventMsg::UserMessage(_),
+                        ..
+                    }
+                ))
                 .count(),
             1
         );
@@ -2548,6 +2594,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn indexed_live_thread_without_rollout_lists_only_untargeted_turns() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = LocalThreadStore::new(config, Some(runtime));
+        let thread_id = ThreadId::new();
+        let mut create_params = create_thread_params(thread_id);
+        create_params.history_mode = ThreadHistoryMode::Paginated;
+        store
+            .create_thread(create_params)
+            .await
+            .expect("create live thread");
+        let updated = store
+            .update_thread_metadata(UpdateThreadMetadataParams {
+                thread_id,
+                patch: crate::ThreadMetadataPatch {
+                    model: Some("test-model".to_string()),
+                    ..Default::default()
+                },
+                include_archived: false,
+            })
+            .await
+            .expect("write live settings")
+            .expect("settings write should index the live thread");
+        assert!(!updated.rollout_path.expect("live rollout path").exists());
+        let params = ListTurnsParams {
+            thread_id,
+            cursor: None,
+            page_size: 10,
+            sort_direction: crate::SortDirection::Asc,
+            items_view: crate::StoredTurnItemsView::NotLoaded,
+            include_archived: false,
+        };
+        let page = store
+            .list_turns_with_sources(params.clone(), /*turn_id*/ None)
+            .await
+            .expect("untargeted history is empty");
+        assert!(page.turns.is_empty());
+        assert!(page.next_cursor.is_none());
+        assert!(page.backwards_cursor.is_none());
+        let error = store
+            .list_turns_with_sources(params, Some("missing-turn"))
+            .await
+            .expect_err("a requested turn must exist");
+        assert!(matches!(
+            error,
+            ThreadStoreError::InvalidRequest { message } if message == "turn not found: missing-turn"
+        ));
+    }
+
+    #[tokio::test]
     async fn paginated_live_appends_use_paginated_history_mode() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
@@ -2590,14 +2692,14 @@ mod tests {
         assert!(items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                RolloutItem::EventMsg { event: EventMsg::ItemCompleted(event), .. }
                     if event.turn_id == "turn-1"
             )
         }));
         assert!(!items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event))
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. }
                     if event.message == "legacy event should not persist"
             )
         }));
@@ -2622,6 +2724,8 @@ mod tests {
             multi_agent_version: None,
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -2664,7 +2768,7 @@ mod tests {
         assert!(items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == expected
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == expected
             )
         }));
     }

@@ -4,6 +4,7 @@ use codex_analytics::CompactionReason;
 use codex_otel::SessionTelemetry;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::CodexErrorSubreason;
 use tracing::warn;
 
 /// Returns whether a failed compaction attempt should use the current model.
@@ -12,7 +13,15 @@ pub(crate) fn should_retry_with_current_model(
     previous: &TurnContext,
     current: &TurnContext,
 ) -> bool {
-    if crate::responses_retry::is_terminal_sampling_outcome(error)
+    // Older endpoints reject compaction on a retired model with a message-only
+    // HTTP 400. Allow the single switch to the user's current model, never a
+    // transport retry, a structured invalid request, or an in-stream error.
+    let model_changed = previous.model_info().slug != current.model_info().slug;
+    let legacy_rejection = model_changed
+        && matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
+        && error.subreason() == Some(CodexErrorSubreason::LegacyHttpMessage);
+    if error.retry_disabled()
+        || (crate::responses_retry::is_terminal_sampling_outcome(error) && !legacy_rejection)
         || matches!(
             error.details(),
             CodexErrorDetails::TurnAborted
@@ -20,8 +29,7 @@ pub(crate) fn should_retry_with_current_model(
                 | CodexErrorDetails::WorkspaceAccessDenied(_)
                 | CodexErrorDetails::ContentPolicyViolation { .. }
         )
-        || (previous.model_info().slug == current.model_info().slug
-            && previous.cyber_access_program == current.cyber_access_program)
+        || (!model_changed && previous.cyber_access_program == current.cyber_access_program)
     {
         return false;
     }

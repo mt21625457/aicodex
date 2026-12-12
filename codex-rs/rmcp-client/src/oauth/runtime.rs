@@ -37,16 +37,20 @@ enum AccessTokenOperation {
 }
 
 impl OAuthRuntime {
+    pub(crate) async fn stored_credentials(&self) -> Option<super::StoredOAuthTokens> {
+        match self {
+            Self::Legacy(persistor) => persistor.stored_credentials().await,
+            Self::Coordinated { store, .. } => store.stored_credentials().await,
+        }
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "cleanup must follow an in-flight refresh under the manager lock"
     )]
     pub(crate) async fn cleanup_access_token(&self) -> Option<String> {
         let _manager = self.authorization_manager().lock().await;
-        let credentials = match self {
-            Self::Legacy(persistor) => persistor.stored_credentials().await,
-            Self::Coordinated { store, .. } => store.stored_credentials().await,
-        };
+        let credentials = self.stored_credentials().await;
         credentials.map(|tokens| tokens.token_response.0.access_token().secret().to_string())
     }
 

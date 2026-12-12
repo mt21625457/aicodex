@@ -9,19 +9,20 @@ use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::StepPreparationInput;
 use codex_extension_api::ThreadIdleInput;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadResumeInput;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ThreadStopInput;
 use codex_extension_api::TokenUsageContributor;
-use codex_extension_api::ToolCall;
 use codex_extension_api::ToolCallOutcome;
 use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolFinishInput;
 use codex_extension_api::ToolLifecycleContributor;
 use codex_extension_api::ToolLifecycleFuture;
+use codex_extension_api::ToolPolicy;
 use codex_extension_api::TurnAbortInput;
 use codex_extension_api::TurnErrorInput;
 use codex_extension_api::TurnLifecycleContributor;
@@ -29,11 +30,19 @@ use codex_extension_api::TurnStartInput;
 use codex_extension_api::TurnStopInput;
 use codex_otel::MetricsClient;
 use codex_protocol::ThreadId;
+use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::TurnItem;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::TokenUsageInfo;
+use codex_tools::CREATE_GOAL_TOOL_NAME;
+use codex_tools::GOALS_NAMESPACE;
+use codex_tools::TOOL_SEARCH_TOOL_NAME;
+use codex_tools::ToolExposure;
+use codex_tools::ToolName;
+use codex_tools::UPDATE_GOAL_TOOL_NAME;
 
 use crate::accounting::BudgetLimitedGoalDisposition;
 use crate::accounting::GoalAccountingState;
@@ -45,13 +54,12 @@ use crate::metrics::GoalMetrics;
 use crate::runtime::ActiveGoalStopReason;
 use crate::runtime::GoalRuntimeConfig;
 use crate::runtime::GoalRuntimeHandle;
-use crate::spec::CREATE_GOAL_TOOL_NAME;
-use crate::spec::UPDATE_GOAL_TOOL_NAME;
 use crate::tool::GoalToolExecutor;
 
 #[derive(Clone, Debug)]
 pub struct GoalExtensionConfig {
     pub enabled: bool,
+    pub deferred: bool,
     pub max_goal_token_budget: Option<i64>,
 }
 
@@ -441,6 +449,12 @@ where
     }
 }
 
+/// A tool may finish while the model is still streaming its usage for this step.
+struct FinishedGoalTool {
+    goal_id: String,
+    call_id: String,
+}
+
 impl<C> TokenUsageContributor for GoalExtension<C>
 where
     C: Send + Sync + 'static,
@@ -463,9 +477,17 @@ where
             if let Some(root_accounting_state) = runtime.root_accounting_state() {
                 root_accounting_state.record_descendant_token_usage(&token_usage.last_token_usage);
             }
-            let _ = runtime
-                .accounting_state()
-                .record_token_usage(turn_store.level_id(), &token_usage.total_token_usage);
+            let accounting = runtime.accounting_state();
+            let turn_id = turn_store.level_id();
+            if accounting
+                .record_token_usage(turn_id, &token_usage.total_token_usage)
+                .is_some()
+                && let Some(tool) = turn_store.get::<FinishedGoalTool>()
+                && accounting.current_active_goal_id_for_turn(turn_id).as_ref()
+                    == Some(&tool.goal_id)
+            {
+                account_tool_progress(&runtime, turn_store, &tool.call_id).await;
+            }
         })
     }
 }
@@ -487,7 +509,8 @@ where
                 input.tool_name,
                 input.outcome,
             );
-            if input.tool_name.is_default_namespace()
+            let goal_namespace = input.tool_name.namespace.as_deref() == Some(GOALS_NAMESPACE);
+            if goal_namespace
                 && input.tool_name.name == CREATE_GOAL_TOOL_NAME
                 && matches!(input.outcome, ToolCallOutcome::Completed { success: true })
             {
@@ -506,65 +529,105 @@ where
             }
             let should_count_for_goal_progress =
                 tool_attempt_counts_for_goal_progress(input.outcome)
-                    && !(input.tool_name.is_default_namespace()
-                        && input.tool_name.name == UPDATE_GOAL_TOOL_NAME);
+                    && !(goal_namespace && input.tool_name.name == UPDATE_GOAL_TOOL_NAME);
             if !should_count_for_goal_progress {
                 return;
             }
-            let turn_id = input.turn_id;
-            let progress = match runtime
-                .account_active_goal_progress(
-                    turn_id,
-                    input.call_id,
-                    codex_state::GoalAccountingMode::ActiveOnly,
-                    BudgetLimitedGoalDisposition::KeepActive,
-                )
-                .await
-            {
-                Ok(Some(progress)) => progress,
-                Ok(None) => return,
-                Err(err) => {
-                    tracing::warn!(
-                        "failed to account active goal progress after tool finish for {turn_id}: {err}"
-                    );
-                    return;
-                }
-            };
-            let goal = progress.goal;
-            if goal.status != ThreadGoalStatus::BudgetLimited {
-                return;
-            }
-            let Some(request) = runtime
+            // Publish before accounting so a concurrent usage callback either
+            // sees this marker or has already recorded its delta. Both paths
+            // serialize their snapshots and writes on the accounting permit.
+            if let Some(goal_id) = runtime
                 .accounting_state()
-                .request_budget_limit_stop_if_new(progress.goal_id.as_str())
-            else {
-                return;
-            };
-            input.turn_store.insert(request);
+                .current_active_goal_id_for_turn(input.turn_id)
+            {
+                input.turn_store.insert(FinishedGoalTool {
+                    goal_id,
+                    call_id: input.call_id.to_owned(),
+                });
+            }
+            account_tool_progress(&runtime, input.turn_store, input.call_id).await;
         })
     }
+}
+
+async fn account_tool_progress(
+    runtime: &GoalRuntimeHandle,
+    turn_store: &ExtensionData,
+    call_id: &str,
+) {
+    let turn_id = turn_store.level_id();
+    let progress = match runtime
+        .account_active_goal_progress(
+            turn_id,
+            call_id,
+            codex_state::GoalAccountingMode::ActiveOnly,
+            BudgetLimitedGoalDisposition::KeepActive,
+        )
+        .await
+    {
+        Ok(Some(progress)) => progress,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!("failed to account active goal progress for tool in {turn_id}: {err}");
+            return;
+        }
+    };
+    let goal = progress.goal;
+    if goal.status != ThreadGoalStatus::BudgetLimited {
+        return;
+    }
+    let Some(request) = runtime
+        .accounting_state()
+        .request_budget_limit_stop_if_new(progress.goal_id.as_str())
+    else {
+        return;
+    };
+    turn_store.insert(request);
 }
 
 impl<C> ToolContributor for GoalExtension<C>
 where
     C: Send + Sync + 'static,
 {
-    fn tools(
+    fn prepare_for_step<'a>(&'a self, input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            // A later, tool-free answer must not inherit the previous step's stop condition.
+            input.turn_store.remove::<FinishedGoalTool>();
+        })
+    }
+
+    fn tools_for_step(
         &self,
         _session_store: &ExtensionData,
         thread_store: &ExtensionData,
-    ) -> Vec<
-        Arc<dyn for<'call> codex_extension_api::ToolExecutor<codex_extension_api::ToolCall<'call>>>,
-    > {
+        step_store: &ExtensionData,
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         let Some(runtime) = goal_runtime_handle(thread_store) else {
             return Vec::new();
         };
         if !runtime.tools_visible() {
             return Vec::new();
         }
-        let max_goal_token_budget = thread_store
-            .get::<GoalExtensionConfig>()
-            .and_then(|config| config.max_goal_token_budget);
+        let config = thread_store.get::<GoalExtensionConfig>();
+        let exposure = if config.as_ref().is_some_and(|config| config.deferred)
+            && step_store
+                .get::<ModelInfo>()
+                .is_some_and(|model| model.supports_search_tool)
+            && thread_store
+                .get::<ToolPolicy>()
+                .is_none_or(|policy| policy.allows(&ToolName::plain(TOOL_SEARCH_TOOL_NAME)))
+            // Goal deferral must not activate native search over a client's own tool.
+            && step_store.get::<Arc<[DynamicToolSpec]>>().is_none_or(|tools| {
+                tools.iter().all(|tool| match tool {
+                    DynamicToolSpec::Function(tool) => tool.name != TOOL_SEARCH_TOOL_NAME,
+                    DynamicToolSpec::Namespace(namespace) => namespace.name != TOOL_SEARCH_TOOL_NAME,
+                })
+            }) {
+            ToolExposure::Deferred
+        } else {
+            ToolExposure::Direct
+        };
+        let max_goal_token_budget = config.and_then(|config| config.max_goal_token_budget);
 
         let tools = [
             GoalToolExecutor::get(
@@ -577,7 +640,6 @@ where
             ),
             GoalToolExecutor::create(
                 &runtime,
-                self.thread_manager.clone(),
                 Arc::clone(&self.state_dbs),
                 self.analytics.clone(),
                 self.event_emitter.clone(),
@@ -597,7 +659,8 @@ where
             .into_iter()
             .map(|mut tool| {
                 tool.execution_allowed = runtime.tools_available();
-                Arc::new(tool) as Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>
+                tool.exposure = exposure;
+                Arc::new(tool) as Arc<dyn ToolExecutor>
             })
             .collect()
     }

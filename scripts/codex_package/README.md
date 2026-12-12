@@ -99,6 +99,14 @@ build. Windows targets keep Cargo's release-build MSVC artifact path. Explicit
 overrides remain authoritative when both variables are already set. Set
 `V8_FROM_SOURCE=1` to leave the build with the `v8` crate source-build path.
 
+For the pinned macOS ARM64 V8 152.2.0 release, native TypedArrays use the
+64-byte inline limit in `third_party/v8/engine.BUILD.bazel`. The published Rust
+binding declares zero. After verifying both original files the Cargo resolver
+derives a separate `.inline64.rs` binding and verifies its own SHA-256.
+The correction applies only to that exact archive and binding pair.
+Run `codex-v8-poc`'s `reads_typed_array_contents_with_the_compiled_binding_size`
+test when updating the pins.
+
 `rg` is not built from this repository, so the builder fetches it from the
 DotSlash manifest at `scripts/codex_package/rg`. Downloaded archives are cached
 under `$TMPDIR/codex-package/<target>-rg` and are reused only after the recorded

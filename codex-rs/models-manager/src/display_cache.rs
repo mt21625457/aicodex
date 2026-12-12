@@ -132,12 +132,13 @@ impl OpenAiModelsManager {
                         .auth_mode()
                         .is_some_and(AuthMode::has_chatgpt_account)
                 }));
-        if remote_only {
+        if remote_only || self.endpoint_client.supports_gateway_catalog() {
             return remote_models;
         }
-        let Some(mut models) = self.catalog_source.fallback_models() else {
+        let Some(models) = self.catalog_source.fallback_models() else {
             return remote_models;
         };
+        let mut models = models.to_vec();
         for model in remote_models {
             if let Some(index) = models
                 .iter()

@@ -48,6 +48,7 @@ fn deferred_window_inventory() -> DynamicToolSpec {
                     "properties": {},
                     "additionalProperties": false,
                 }),
+                output_schema: None,
                 defer_loading: true,
             },
         )],

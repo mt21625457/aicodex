@@ -5,14 +5,17 @@ use codex_install_context::InstallMethod;
 #[cfg(any(not(debug_assertions), test))]
 use codex_install_context::StandalonePlatform;
 
+const NPM_PACKAGE_NAME: &str = "@leagsoft/aicodex";
+pub(crate) const RELEASE_NOTES_URL: &str = "https://github.com/leagsoft/aicodex/releases/latest";
+
 /// Update action the CLI should perform after the TUI exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAction {
     /// Replace the local daemon after restoring the terminal.
     Daemon(DaemonUpdateSource),
-    /// Update via `npm install -g @openai/codex@latest`.
+    /// Update via `npm install -g @leagsoft/aicodex`.
     NpmGlobalLatest,
-    /// Update via `bun install -g @openai/codex@latest`.
+    /// Update via `bun install -g @leagsoft/aicodex`.
     BunGlobalLatest,
     /// Update via `vp install -g @leagsoft/aicodex@latest`.
     VitePlusGlobalLatest,
@@ -22,7 +25,7 @@ pub enum UpdateAction {
     BrewUpgrade,
     /// Update via the standalone Unix installer.
     StandaloneUnix,
-    /// Update via `$env:CODEX_NON_INTERACTIVE=1; irm https://chatgpt.com/codex/install.ps1 | iex`.
+    /// Update via the standalone Windows installer.
     StandaloneWindows,
 }
 
@@ -47,16 +50,16 @@ impl UpdateAction {
     pub fn command_args(self) -> (&'static str, &'static [&'static str]) {
         match self {
             UpdateAction::Daemon(source) => ("codex", source.command_args()),
-            UpdateAction::NpmGlobalLatest => ("npm", &["install", "-g", "@openai/codex"]),
-            UpdateAction::BunGlobalLatest => ("bun", &["install", "-g", "@openai/codex"]),
-            UpdateAction::VitePlusGlobalLatest => ("vp", &["install", "-g", "@leagsoft/aicodex"]),
-            UpdateAction::PnpmGlobalLatest => ("pnpm", &["add", "-g", "@leagsoft/aicodex"]),
+            UpdateAction::NpmGlobalLatest => ("npm", &["install", "-g", NPM_PACKAGE_NAME]),
+            UpdateAction::BunGlobalLatest => ("bun", &["install", "-g", NPM_PACKAGE_NAME]),
+            UpdateAction::VitePlusGlobalLatest => ("vp", &["install", "-g", NPM_PACKAGE_NAME]),
+            UpdateAction::PnpmGlobalLatest => ("pnpm", &["add", "-g", NPM_PACKAGE_NAME]),
             UpdateAction::BrewUpgrade => ("brew", &["upgrade", "--cask", "codex"]),
             UpdateAction::StandaloneUnix => (
                 "sh",
                 &[
                     "-c",
-                    r#"s=$(curl -fsSL https://chatgpt.com/codex/install.sh) && CODEX_NON_INTERACTIVE=1 eval "$s""#,
+                    r#"s=$(curl -fsSL https://github.com/leagsoft/aicodex/releases/latest/download/install.sh) && CODEX_NON_INTERACTIVE=1 CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=false eval "$s""#,
                 ],
             ),
             UpdateAction::StandaloneWindows => (
@@ -65,7 +68,7 @@ impl UpdateAction {
                     "-ExecutionPolicy",
                     "Bypass",
                     "-c",
-                    "$env:CODEX_NON_INTERACTIVE=1; irm https://chatgpt.com/codex/install.ps1 | iex",
+                    "$env:CODEX_NON_INTERACTIVE=1; $env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=0; irm https://github.com/leagsoft/aicodex/releases/latest/download/install.ps1 | iex",
                 ],
             ),
         }
@@ -156,6 +159,22 @@ mod tests {
     }
 
     #[test]
+    fn npm_and_bun_update_the_aicodex_package() {
+        for (method, executable) in [(InstallMethod::Npm, "npm"), (InstallMethod::Bun, "bun")] {
+            let action = UpdateAction::from_install_context(&InstallContext {
+                method,
+                package_layout: None,
+            })
+            .expect("global package manager supports updates");
+
+            assert_eq!(
+                action.command_args(),
+                (executable, &["install", "-g", "@leagsoft/aicodex"][..]),
+            );
+        }
+    }
+
+    #[test]
     fn standalone_windows_update_command_reruns_latest_installer() {
         assert_eq!(
             UpdateAction::StandaloneWindows.command_args(),
@@ -165,7 +184,7 @@ mod tests {
                     "-ExecutionPolicy",
                     "Bypass",
                     "-c",
-                    "$env:CODEX_NON_INTERACTIVE=1; irm https://chatgpt.com/codex/install.ps1 | iex"
+                    "$env:CODEX_NON_INTERACTIVE=1; $env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=0; irm https://github.com/leagsoft/aicodex/releases/latest/download/install.ps1 | iex"
                 ][..],
             )
         );
@@ -175,7 +194,7 @@ mod tests {
     #[test]
     fn standalone_unix_update_fails_when_installer_download_fails() {
         let (command, args) = UpdateAction::StandaloneUnix.command_args();
-        let offline_command = args[1].replace("https://chatgpt.com", "file:///dev/null");
+        let offline_command = args[1].replace("https://github.com", "file:///dev/null");
         assert_ne!(offline_command, args[1], "installer URL must be replaced");
         let output = std::process::Command::new(command)
             .args([args[0], &offline_command])
@@ -186,6 +205,34 @@ mod tests {
             .expect("run standalone Unix update command");
 
         assert!(!output.status.success(), "{output:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_unix_update_selects_fork_assets_noninteractively() {
+        let directory = tempfile::tempdir().expect("installer fixture directory");
+        let installer = directory.path().join("install.sh");
+        std::fs::write(
+            &installer,
+            r#"[ "$CODEX_NON_INTERACTIVE" = 1 ] && [ "$CODEX_INSTALLER_USE_RELEASES_OPENAI_COM" = false ]"#,
+        )
+        .expect("write installer fixture");
+        let (command, args) = UpdateAction::StandaloneUnix.command_args();
+        let installer_url = url::Url::from_file_path(&installer).expect("installer fixture URL");
+        let offline_command = args[1].replace(
+            "https://github.com/leagsoft/aicodex/releases/latest/download/install.sh",
+            installer_url.as_str(),
+        );
+        assert_ne!(offline_command, args[1], "installer URL must be replaced");
+        let output = std::process::Command::new(command)
+            .args([args[0], &offline_command])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CODEX_INSTALLER_USE_RELEASES_OPENAI_COM", "true")
+            .output()
+            .expect("run standalone Unix update with a local installer fixture");
+
+        assert!(output.status.success(), "{output:?}");
     }
 }
 

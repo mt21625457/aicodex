@@ -5,6 +5,8 @@ use crate::session::session::Session;
 use crate::tools::context::ToolInvocation;
 use crate::tools::registry::CoreToolRuntime;
 use codex_tools::JsonSchema;
+use codex_tools::JsonSchemaPrimitiveType;
+use codex_tools::JsonSchemaType;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolExecutor;
@@ -28,8 +30,52 @@ pub(super) fn multi_agent_v2_handler(
     let parameters_override = parameters_override.map(|parameters| -> Result<JsonSchema, &str> {
         let mut parameters = codex_tools::parse_catalog_tool_parameters(parameters)?;
         if let ToolSpec::Function(tool) = handler.spec()
-            && let Some(properties) = tool.parameters.properties
+            && let Some(mut properties) = tool.parameters.properties
         {
+            // A legacy catalog can reintroduce CORE-001 after the built-in schema
+            // was constructed. Repair only that type, retaining all catalog text.
+            if tool.name == "wait_agent"
+                && matches!(namespace, Some("collaboration" | "multi_agent_v1"))
+                && let Some(timeout) = parameters
+                    .properties
+                    .as_mut()
+                    .and_then(|p| p.get_mut("timeout_ms"))
+                && timeout.schema_type
+                    == Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Integer))
+            {
+                timeout.schema_type = Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Number));
+                tracing::info!(
+                    operation = "normalize_catalog_wait_schema",
+                    compatibility = "wait_timeout_number_v1",
+                    repaired = 1,
+                    "normalized legacy reserved tool declaration in catalog parameters"
+                );
+            }
+            if tool.name == "spawn_agent"
+                && let Some(catalog) = parameters.properties.as_mut()
+            {
+                // Catalog overrides cannot enable the selector or require it.
+                if let Some(schema) = properties.remove("environment_ids") {
+                    catalog.insert("environment_ids".to_string(), schema);
+                } else {
+                    catalog.remove("environment_ids");
+                }
+                if let Some(tier) = properties.remove("service_tier")
+                    && catalog.contains_key("model")
+                {
+                    catalog.entry("service_tier".to_string()).or_insert(tier);
+                } else {
+                    catalog.remove("service_tier");
+                }
+                if let Some(required) = parameters.required.take() {
+                    let mut required = required.into_vec();
+                    required.retain(|name| {
+                        name != "environment_ids"
+                            && (name != "service_tier" || catalog.contains_key(name))
+                    });
+                    parameters.required = Some(required.into_boxed_slice());
+                }
+            }
             // Argument transport requires these markers even without server encryption config.
             for (name, schema) in *properties {
                 if schema.encrypted == Some(true) {
@@ -109,10 +155,7 @@ impl ToolExecutor<ToolInvocation> for MultiAgentV2ToolOverrides {
         self.handler.search_info()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         self.handler.handle(invocation)
     }
 }
@@ -139,27 +182,38 @@ pub(super) fn multi_agent_v1_handler(
 ) -> Arc<dyn CoreToolRuntime> {
     match namespace {
         Some(_) => Arc::new(handler),
-        None => Arc::new(MultiAgentV1PlainOverride {
-            handler: Arc::new(handler),
-        }),
+        None => plain_tool(handler, /*execution_name*/ None),
     }
 }
 
-struct MultiAgentV1PlainOverride {
+/// Grok needs a top-level function, while extensions can still require their
+/// namespaced identity when accounting for a completed call.
+pub(super) fn plain_tool(
+    handler: impl CoreToolRuntime + 'static,
+    execution_name: Option<ToolName>,
+) -> Arc<dyn CoreToolRuntime> {
+    Arc::new(PlainToolOverride {
+        handler: Arc::new(handler),
+        execution_name,
+    })
+}
+
+struct PlainToolOverride {
+    execution_name: Option<ToolName>,
     handler: Arc<dyn CoreToolRuntime>,
 }
 
-impl ToolExecutor<ToolInvocation> for MultiAgentV1PlainOverride {
+impl ToolExecutor<ToolInvocation> for PlainToolOverride {
     fn tool_name(&self) -> ToolName {
         ToolName::plain(self.handler.tool_name().name)
     }
 
     fn spec(&self) -> ToolSpec {
         let ToolSpec::Namespace(namespace) = self.handler.spec() else {
-            unreachable!("multi-agent v1 tools use namespace specs");
+            unreachable!("plain tool overrides require namespace specs");
         };
         let [tool] = namespace.tools.as_slice() else {
-            unreachable!("each multi-agent v1 runtime owns one tool");
+            unreachable!("each plain tool override must own one tool");
         };
         match tool {
             ResponsesApiNamespaceTool::Function(tool) => ToolSpec::Function(tool.clone()),
@@ -176,18 +230,27 @@ impl ToolExecutor<ToolInvocation> for MultiAgentV1PlainOverride {
     }
 
     fn search_info(&self) -> Option<ToolSearchInfo> {
-        self.handler.search_info()
+        if self.execution_name.is_some() {
+            ToolSearchInfo::from_tool_spec(self.spec(), /*source_info*/ None)
+        } else {
+            self.handler.search_info()
+        }
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a> {
         self.handler.handle(invocation)
     }
 }
 
-impl CoreToolRuntime for MultiAgentV1PlainOverride {
+impl CoreToolRuntime for PlainToolOverride {
+    fn execution_name(&self) -> Option<&ToolName> {
+        self.execution_name.as_ref()
+    }
+
+    fn is_builtin_control_tool(&self) -> bool {
+        self.handler.is_builtin_control_tool()
+    }
+
     fn wait_until_ready<'a>(&'a self, session: &'a Arc<Session>) -> Option<BoxFuture<'a, ()>> {
         self.handler.wait_until_ready(session)
     }

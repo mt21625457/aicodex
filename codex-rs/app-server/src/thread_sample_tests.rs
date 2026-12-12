@@ -32,7 +32,11 @@ async fn sample_collects_cited_text_and_enforces_the_same_output_limit() {
         Ok(completed()),
     ]));
     assert_eq!(
-        collect_response(stream).await.unwrap().text.as_deref(),
+        collect_response(stream, /*deltas*/ None)
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
         Some("Cited answer.")
     );
 
@@ -41,7 +45,7 @@ async fn sample_collects_cited_text_and_enforces_the_same_output_limit() {
         Ok(completed()),
     ]));
     assert!(
-        collect_response(stream)
+        collect_response(stream, /*deltas*/ None)
             .await
             .unwrap_err()
             .message
@@ -60,5 +64,11 @@ async fn sample_cited_text_does_not_hide_a_tool_attempt() {
         Ok(ResponseEvent::OutputItemAdded(tool)),
         Ok(completed()),
     ]));
-    assert_eq!(collect_response(stream).await.unwrap().text, None);
+    assert_eq!(
+        collect_response(stream, /*deltas*/ None)
+            .await
+            .unwrap()
+            .text,
+        None
+    );
 }

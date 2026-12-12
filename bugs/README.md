@@ -16,6 +16,9 @@
 | [CORE-008](CORE-008-upstream-0171-merge-compatibility.md) | 合并 0.171.0 后接口、模型目录和验收夹具兼容 | 全量已执行，发布验收受 V8 资产阻塞 | 内核、协议、模型目录、持久化与发布 |
 | [CORE-009](CORE-009-client-tool-search-call-protocol.md) | 客户端工具搜索被编码为普通函数 | 源码修复；真实网关及安装验收待完成 | 工具路由、响应协议、历史回放 |
 | [CORE-010](CORE-010-upstream-0172-merge-compatibility.md) | 合并 0.172.0 后接口、协议产物和回归夹具兼容 | 工作区编译和本机聚焦回归通过，安装验收待完成 | Responses、会话恢复、持久化与 SDK |
+| [CORE-011](CORE-011-upstream-0175-merge-compatibility.md) | 合并 0.175.0 时工具命名、会话回放和客户端契约迁移 | 本机验证记录见详情 | 内核、传输、App Server、TUI 与 SDK |
+| [CORE-012](CORE-012-upstream-0177-merge-compatibility.md) | 合并 0.177.3 时兼容本地内核、客户端及发布契约 | 本机验证记录见详情 | 内核、App Server、TUI、SDK 与发布 |
+| [CORE-013](CORE-013-mcp-conformance.md) | MCP 兼容性套件的 28 项失败和审查套件的 26 项失败 | 两套本机验收通过 | MCP 目录、交互表单、多轮输入和 OAuth |
 
 ## 记录和关闭要求
 

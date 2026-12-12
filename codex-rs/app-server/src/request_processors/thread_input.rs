@@ -13,16 +13,16 @@ pub(super) const fn loaded_thread_can_accept_direct_input() -> bool {
     true
 }
 
-/// Ownership check for unloaded persisted threads.
+/// Owner-controlled input policy for persisted children and direct history injection.
 ///
 /// Loaded-thread capability responses use [`loaded_thread_can_accept_direct_input`].
-/// This predicate only gates owner-controlled routing for unloaded v2 spawn
-/// children (resume attach and goal mutate).
+/// Loaded children bypass this policy for ordinary turn start and steering. Raw
+/// history injection permits only runtime mailbox items on those children.
 pub(super) fn can_accept_direct_input(
     multi_agent_version: Option<MultiAgentVersion>,
     session_source: &SessionSource,
 ) -> bool {
-    multi_agent_version != Some(MultiAgentVersion::V2)
+    !multi_agent_version.is_some_and(MultiAgentVersion::uses_v2_runtime)
         || !matches!(
             session_source,
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })

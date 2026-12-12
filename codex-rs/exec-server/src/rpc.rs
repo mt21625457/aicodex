@@ -74,7 +74,7 @@ type RequestRoute<S> = Box<
 type NotificationRoute<S> =
     Box<dyn Fn(Arc<S>, JSONRPCNotification) -> BoxFuture<Result<(), String>> + Send + Sync>;
 
-enum RpcCallTimeout {
+pub(crate) enum RpcCallTimeout {
     None,
     After(Duration),
 }
@@ -263,11 +263,12 @@ where
         );
     }
 
+    /// Return a result for normal delivery, or `None` when the handler sends its own reply.
     pub(crate) fn request_with_id<P, F, Fut>(&mut self, method: &'static str, handler: F)
     where
         P: DeserializeOwned + Send + 'static,
         F: Fn(Arc<S>, RequestId, P) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<(), JSONRPCErrorError>> + Send + 'static,
+        Fut: Future<Output = Result<Option<Value>, JSONRPCErrorError>> + Send + 'static,
     {
         self.request_routes.insert(
             method,
@@ -283,7 +284,10 @@ where
                         }
                     };
                     match response {
-                        Ok(()) => None,
+                        Ok(result) => result.map(|result| RpcServerOutboundMessage::Response {
+                            request_id,
+                            result,
+                        }),
                         Err(error) => Some(RpcServerOutboundMessage::Error { request_id, error }),
                     }
                 })
@@ -704,6 +708,7 @@ impl RpcClient {
         &self,
         method: &str,
         params: &P,
+        call_timeout: RpcCallTimeout,
     ) -> Result<T, RpcCallError>
     where
         P: Serialize,
@@ -720,13 +725,8 @@ impl RpcClient {
                 }
             },
         };
-        self.call_inner(
-            method,
-            params,
-            RpcCallTimeout::None,
-            /*trace_fallback*/ None,
-        )
-        .await
+        self.call_inner(method, params, call_timeout, /*trace_fallback*/ None)
+            .await
     }
 
     async fn call_inner<P, T>(
@@ -1053,6 +1053,7 @@ mod tests {
     use super::MAX_IN_FLIGHT_REGULAR_CALLS;
     use super::RESERVED_OUTBOUND_CONTROL_MESSAGES;
     use super::RpcCallError;
+    use super::RpcCallTimeout;
     use super::RpcClient;
     use super::RpcClientEvent;
     use super::RpcNotificationSender;
@@ -1413,7 +1414,7 @@ mod tests {
         calls.spawn(async move {
             let params = serde_json::json!({});
             cleanup_client
-                .call_for_cleanup::<_, serde_json::Value>("cleanup", &params)
+                .call_for_cleanup::<_, serde_json::Value>("cleanup", &params, RpcCallTimeout::None)
                 .await
         });
         timeout(Duration::from_secs(1), async {
@@ -1427,7 +1428,11 @@ mod tests {
         let cleanup_params = serde_json::json!({});
         let cleanup_overflow = timeout(
             Duration::from_secs(1),
-            client.call_for_cleanup::<_, serde_json::Value>("cleanup-overflow", &cleanup_params),
+            client.call_for_cleanup::<_, serde_json::Value>(
+                "cleanup-overflow",
+                &cleanup_params,
+                RpcCallTimeout::None,
+            ),
         )
         .await
         .expect("cleanup circuit breaker should not block");

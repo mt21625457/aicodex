@@ -83,7 +83,7 @@ async fn budget_context_follows_persisted_status_without_changing_goal() -> anyh
             let output = tool_by_name(&harness.tools(), "get_goal")
                 .handle(invocation.clone())
                 .await?;
-            let result = output.code_mode_result(&invocation.payload);
+            let result = output.code_mode_result(&invocation.payload).into_json();
             assert_eq!(
                 (
                     result["goal"]["status"].clone(),
@@ -123,6 +123,7 @@ async fn budget_context_follows_persisted_status_without_changing_goal() -> anyh
         thread_id,
         GoalExtensionConfig {
             enabled: false,
+            deferred: false,
             max_goal_token_budget: None,
         },
     )

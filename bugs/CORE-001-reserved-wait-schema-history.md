@@ -122,3 +122,15 @@ WebSocket 的错误帧可能没有 HTTP 状态，或在连接成功后携带 `st
 ## 0.172.0 合并回归
 
 保留两代等待工具的公开 `number` 契约、旧历史请求副本修正和 SSE/WebSocket 参数错误终态。合并后的结构化错误分类补齐上游分级支出限额，并保持畸形 `response.failed` 帧的结构校验。完整 `codex-api` 335 项通过，Nextest 450 项聚焦全过，包含两代等待工具以及新旧声明混合和原始记录保留回归。变更及验收边界见 [CORE-010](CORE-010-upstream-0172-merge-compatibility.md)。
+
+## 0.175.0 合并回归
+
+macOS ARM64 新编译的本地 CLI 使用回环 SSE 服务验证了新会话和两次旧会话恢复。新会话出站契约为 `number`。合成旧会话混合两代 `integer` 声明和现有 `number` 声明，恢复后的出站声明全部为 `number`，派生 ID 在两次恢复间保持稳定，原始已落盘记录、用户输入和工具结果均保留。HTTP 200 流内 `invalid_request_error` 仅发送一次请求，保留提供方消息并以失败退出，后续完成帧未覆盖错误。
+
+Responses API 的 319 项单元测试和 40 项集成测试通过，包含 SSE 和 WebSocket 结构化终态、提供方自定义 code 和专用限流分支。本次验证使用合成会话及本地服务，见 [CORE-011](CORE-011-upstream-0175-merge-compatibility.md)。
+
+## 0.177.3 合并回归
+
+模型目录覆盖内置工具描述时也要保留等待参数的公开类型。仅修正已知保留名称和参数的旧 `integer` 声明，保留第三方命名空间和未知 schema。失败后的完成事件不再发布暂存内容。HTTP 400 的历史压缩兼容只处理无结构化原因的两种消息格式，流内参数拒绝和结构化错误保持终态。见 [CORE-002](CORE-002-compaction-recovery-budget.md)。
+
+在 `codex-rs` 下执行 `cargo test --locked --offline -p codex-core --lib wait_` 和 `cargo test --locked --offline -p codex-core --lib client_`，分别通过 61 和 45 项。macOS ARM64 调试构件通过 CLI 新会话、连续两次恢复和 App Server 重启恢复。回环服务捕获的两代旧等待声明在出站请求中均为 `number`，派生 ID 稳定，原始历史行逐字节不变，用户输入和工具结果留存。HTTP 200 SSE 流内 `invalid_request_error` 后再送完成帧，CLI 和 App Server 都只请求一次并保留错误原因，后者返回 `badRequest`。所有会话均为合成数据。合并提交和其他验收见 [CORE-012](CORE-012-upstream-0177-merge-compatibility.md)。

@@ -205,7 +205,7 @@ fn request_cache_reuses_pixels_and_matches_independent_encoding() {
                 cache.optimize(&url, encoding).unwrap(),
                 optimize_data_url_for_transport(&url, encoding).unwrap()
             );
-            let prepared = cache.entries.get(&sha1_digest(url.as_bytes())).unwrap();
+            let prepared = cache.entries.get(&blake3::hash(url.as_bytes())).unwrap();
             let pointer = prepared.decoded.as_bytes().as_ptr();
             if let Some(previous) = pixels {
                 assert_eq!(pointer, previous);

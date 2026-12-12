@@ -16,12 +16,12 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (7; hash=c6eacca22dec50e5):
+  tools (7; hash=8cf3012e1dbe8f05):
     - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction.; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, tty, workdir, yield_time_ms]; hash=24f4b6739dd5d940
     - function/write_stdin: Writes characters to an existing unified exec session and returns recent output.; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=7fb62d8a3e2df4e2
-    - function/request_user_input: Request user input for one to three short questions and wait for the response. This tool is only ...; args=[questions]; hash=64a729b25c424fc6
     - custom/apply_patch: The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the pat...; hash=dea9f12b0111a4ba
     - function/view_image: View a local image file from the filesystem when visual inspection is needed. Use this for images...; args=[path]; hash=1908de9c0be7118a
+    - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
     - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=0b1310f523e8d5fb
     - web_search; hash=f103e327c6870a46
 -- request 1 (turn; Initial bundled guidance) --
@@ -31,13 +31,13 @@ Settings:
         </context_continuation>
     [02] <skills_instructions>
         ## Skills
-        A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list ...ed into an absolute path using the skill roots table. [hash=ca27c3957f42502b]
+        A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list ...ed into an absolute path using the skill roots table. [hash=d516c00c9246c269]
         ### Skill roots
         - `r0` = `<SKILLS_ROOT>`
         - `r1` = `<PLUGINS_CACHE>/test`
         ### Available skills
-        - final-check: Review a final brief (file: r0/final-check/SKILL.md)
-        <OMITTED 14 LINES; ~497 TOKENS; hash=1553c68bf4173825>
+        - final-check: (file: r0/final-check/SKILL.md)
+        <OMITTED 14 LINES; ~476 TOKENS; hash=bb3bd37d69ec24c4>
           - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.
           - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.
         - Context hygiene:
@@ -76,6 +76,7 @@ Settings:
         </plugins_instructions>
     [05] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 01:message/user:
@@ -99,13 +100,13 @@ Settings: relative to window 1
         </context_continuation>
     [02] <skills_instructions>
         ## Skills
-        A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list ...ed into an absolute path using the skill roots table. [hash=ca27c3957f42502b]
+        A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list ...ed into an absolute path using the skill roots table. [hash=d516c00c9246c269]
         ### Skill roots
         - `r0` = `<SKILLS_ROOT>`
         - `r1` = `<PLUGINS_CACHE>/test`
         ### Available skills
-        - final-check: Review a final brief (file: r0/final-check/SKILL.md)
-        <OMITTED 14 LINES; ~497 TOKENS; hash=1553c68bf4173825>
+        - final-check: (file: r0/final-check/SKILL.md)
+        <OMITTED 14 LINES; ~476 TOKENS; hash=bb3bd37d69ec24c4>
           - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.
           - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.
         - Context hygiene:
@@ -144,6 +145,7 @@ Settings: relative to window 1
         </plugins_instructions>
     [05] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 01:message/user:

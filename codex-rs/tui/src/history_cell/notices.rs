@@ -4,6 +4,7 @@ use super::*;
 use crate::style::accent_color;
 use crate::terminal_hyperlinks::LineWrapPolicy;
 use crate::terminal_hyperlinks::remap_source_wrapped_line;
+use crate::update_action::RELEASE_NOTES_URL;
 use crate::wrapping::adaptive_wrap_line_to_width;
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -39,7 +40,7 @@ impl HistoryCell for UpdateAvailableHistoryCell {
         } else {
             line![
                 "See ",
-                "https://github.com/openai/codex"
+                "https://github.com/leagsoft/aicodex"
                     .fg(accent_color())
                     .underlined(),
                 " for installation options."
@@ -56,9 +57,7 @@ impl HistoryCell for UpdateAvailableHistoryCell {
             update_instruction,
             "",
             "See full release notes:",
-            "https://github.com/openai/codex/releases/latest"
-                .fg(accent_color())
-                .underlined(),
+            RELEASE_NOTES_URL.fg(accent_color()).underlined(),
         ];
 
         let inner_width = content
@@ -73,7 +72,7 @@ impl HistoryCell for UpdateAvailableHistoryCell {
         let update_instruction = if let Some(update_action) = self.update_action {
             format!("Run {} to update.", update_action.command_str())
         } else {
-            "See https://github.com/openai/codex for installation options.".to_string()
+            "See https://github.com/leagsoft/aicodex for installation options.".to_string()
         };
         vec![
             Line::from("Update available!"),
@@ -81,7 +80,7 @@ impl HistoryCell for UpdateAvailableHistoryCell {
             Line::from(update_instruction),
             Line::from(""),
             Line::from("See full release notes:"),
-            Line::from("https://github.com/openai/codex/releases/latest"),
+            Line::from(RELEASE_NOTES_URL),
         ]
     }
 

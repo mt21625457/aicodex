@@ -31,11 +31,11 @@ pub(super) async fn tls_listener(home: &Path) -> Result<(TcpListener, TlsAccepto
 
 pub(super) async fn https_mock_server(
     home: &Path,
-    policy: &MockServer,
+    server: &MockServer,
 ) -> Result<(String, PathBuf, AbortOnDropHandle<()>)> {
     let (listener, acceptor, ca_path) = tls_listener(home).await?;
     let origin_url = format!("https://{}", listener.local_addr()?);
-    let origin = *policy.address();
+    let origin = *server.address();
     let tls = AbortOnDropHandle::new(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let acceptor = acceptor.clone();

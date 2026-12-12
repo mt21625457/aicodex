@@ -82,29 +82,25 @@ pub enum Hunk {
 }
 
 impl Hunk {
+    /// The source path and, for a move, its destination.
+    pub(crate) fn paths(&self) -> (&Path, Option<&Path>) {
+        match self {
+            Hunk::AddFile { path, .. } | Hunk::DeleteFile { path } => (path, None),
+            Hunk::UpdateFile {
+                path, move_path, ..
+            } => (path, move_path.as_deref()),
+        }
+    }
+
     pub fn resolve_path(&self, cwd: &PathUri) -> Result<PathUri, PathUriParseError> {
-        let path = match self {
-            Hunk::UpdateFile { path, .. } => path,
-            Hunk::AddFile { .. } | Hunk::DeleteFile { .. } => self.path(),
-        };
-        cwd.join(&path.to_string_lossy())
+        let (source, _) = self.paths();
+        cwd.join(&source.to_string_lossy())
     }
 
     /// Returns the path affected by this hunk, using the move destination for rename hunks.
     pub fn path(&self) -> &Path {
-        match self {
-            Hunk::AddFile { path, .. } => path,
-            Hunk::DeleteFile { path } => path,
-            Hunk::UpdateFile {
-                move_path: Some(path),
-                ..
-            } => path,
-            Hunk::UpdateFile {
-                path,
-                move_path: None,
-                ..
-            } => path,
-        }
+        let (source, destination) = self.paths();
+        destination.unwrap_or(source)
     }
 }
 
@@ -205,7 +201,6 @@ fn parse_patch_text(patch: &str, mode: ParseMode) -> Result<ApplyPatchArgs, Pars
     Ok(ApplyPatchArgs {
         hunks,
         patch,
-        workdir: None,
         environment_id,
     })
 }
@@ -759,7 +754,6 @@ fn test_parse_patch_preserves_end_of_file_marker() {
                 }],
             }],
             patch: patch.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -899,7 +893,6 @@ fn test_parse_patch_lenient() {
         Ok(ApplyPatchArgs {
             hunks: expected_patch.clone(),
             patch: patch_text.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -914,7 +907,6 @@ fn test_parse_patch_lenient() {
         Ok(ApplyPatchArgs {
             hunks: expected_patch.clone(),
             patch: patch_text.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -929,7 +921,6 @@ fn test_parse_patch_lenient() {
         Ok(ApplyPatchArgs {
             hunks: expected_patch,
             patch: patch_text.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -975,7 +966,6 @@ fn test_parse_patch_environment_id_preamble() {
                 contents: "hello\n".to_string(),
             }],
             patch: "*** Begin Patch\n*** Environment ID: remote\n*** Add File: hello.txt\n+hello\n*** End Patch".to_string(),
-            workdir: None,
             environment_id: Some("remote".to_string()),
         })
     );

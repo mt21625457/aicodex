@@ -147,6 +147,45 @@ def test_model_provider_errors_round_trip_wire_names(payload):
     assert error.model_dump(by_alias=True) == payload
 
 
+@pytest.mark.parametrize("include_client_turn_id", [False, True])
+def test_turns_list_keeps_client_turn_id_and_transcript_order(include_client_turn_id):
+    from openai_codex.generated.v2_all import ThreadTurnsListResponse, Turn, TurnItemsView
+
+    transcript_metadata = {
+        "turnId": "turn-1",
+        "backendItemId": "item-1",
+        "orderIndex": 0,
+        "eventSequence": 1,
+    }
+    turn = {
+        "id": "turn-1",
+        "status": "completed",
+        "items": [
+            {
+                "type": "reasoning",
+                "id": "item-1",
+                "summary": ["summary"],
+                "content": [],
+                "transcriptMetadata": transcript_metadata,
+            }
+        ],
+    }
+    if include_client_turn_id:
+        turn["clientTurnId"] = "from-client"
+
+    response = ThreadTurnsListResponse.model_validate({"data": [turn]})
+    assert response.data[0].items_view is TurnItemsView.full
+    assert Turn.model_validate(turn).items_view is TurnItemsView.full
+    saved = response.model_dump(mode="json", by_alias=True, exclude_none=True, warnings="error")[
+        "data"
+    ][0]
+    assert saved["id"] == turn["id"]
+    assert saved.get("clientTurnId") == turn.get("clientTurnId")
+    assert saved["itemsView"] == "full"
+    assert saved["items"][0]["transcriptMetadata"] == transcript_metadata
+    assert "turn" not in saved
+
+
 def test_answer_display_is_read_in_thread_history_and_notifications():
     from openai_codex.generated.v2_all import ItemCompletedNotification, ThreadItemsListResponse
 

@@ -4,12 +4,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rmcp::RoleClient;
 use rmcp::model::CallToolRequest;
-use rmcp::model::CallToolRequestParams;
+
 use rmcp::model::CallToolResult;
 use rmcp::model::ClientRequest;
 use rmcp::model::DEFAULT_MRTR_MAX_ROUNDS;
@@ -36,6 +37,34 @@ use crate::http_client_adapter::StreamableHttpClientAdapterError;
 use crate::request_cancellation::RequestCancellation;
 
 static NEXT_INPUT_ID: AtomicU64 = AtomicU64::new(0);
+const MAX_INPUT_REQUESTS: usize = 64;
+
+/// One budget per tool call or resource read, shared across continuation rounds
+/// and session recovery. State-only rounds consume only the separate round limit.
+pub(crate) struct InputBudget(AtomicUsize);
+
+impl InputBudget {
+    pub(crate) fn new() -> Self {
+        Self(AtomicUsize::new(MAX_INPUT_REQUESTS))
+    }
+
+    /// Admit the complete round before dispatching any of its inputs.
+    fn reserve(&self, count: usize) -> Result<(), ServiceError> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(count)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                ServiceError::McpError(rmcp::ErrorData::invalid_request(
+                    format!(
+                        "MRTR input request limit exceeded ({MAX_INPUT_REQUESTS} per operation)"
+                    ),
+                    /*data*/ None,
+                ))
+            })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,13 +76,15 @@ struct RequiredInput {
 pub(crate) async fn call_tool(
     service: &RunningService<RoleClient, ElicitationClientService>,
     input_service: &ElicitationClientService,
-    params: CallToolRequestParams,
+    call: CallToolRequest,
+    budget: &InputBudget,
 ) -> Result<CallToolResult, ServiceError> {
     match request(
         service,
         input_service,
-        ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+        ClientRequest::CallToolRequest(call),
         RequestCancellation::OnDrop,
+        budget,
     )
     .await?
     {
@@ -67,12 +98,14 @@ pub(crate) async fn read_resource(
     input_service: &ElicitationClientService,
     params: ReadResourceRequestParams,
     cancellation: RequestCancellation,
+    budget: &InputBudget,
 ) -> Result<ReadResourceResult, ServiceError> {
     match request(
         service,
         input_service,
         ClientRequest::ReadResourceRequest(ReadResourceRequest::new(params)),
         cancellation,
+        budget,
     )
     .await?
     {
@@ -86,6 +119,7 @@ async fn request(
     input_service: &ElicitationClientService,
     mut request: ClientRequest,
     cancellation: RequestCancellation,
+    budget: &InputBudget,
 ) -> Result<ServerResult, ServiceError> {
     let mut state_only_rounds = 0;
     let mut submitted_verification_proof = false;
@@ -139,6 +173,7 @@ async fn request(
         if requests.is_empty() && input.request_state.is_none() {
             return Err(ServiceError::UnexpectedResponse);
         }
+        budget.reserve(requests.len())?;
         // Parse the whole round before presenting any prompts. Only standard MCP
         // inputs and supported OpenAI elicitation modes are accepted.
         let requests = requests

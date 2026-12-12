@@ -29,13 +29,13 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_core::shell::default_user_shell;
 use codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR;
@@ -191,7 +191,7 @@ async fn thread_shell_command_history_full_responses_include_persisted_command_e
     );
     assert!(not_loaded_thread.turns[0].items.is_empty());
 
-    let ThreadTurnsListResponse { data, .. } = mcp
+    let TurnsPage { data, .. } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
@@ -206,7 +206,7 @@ async fn thread_shell_command_history_full_responses_include_persisted_command_e
     assert_eq!(data.len(), 1);
     assert_no_command_executions(&data[0].items, "thread/turns/list");
 
-    let ThreadTurnsListResponse {
+    let TurnsPage {
         data: full_data, ..
     } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {

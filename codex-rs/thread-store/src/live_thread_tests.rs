@@ -74,7 +74,10 @@ async fn append_items_with_extended_persistence_keeps_command_completion() {
         .await
         .expect("load history");
     let command_end = history.items.iter().find_map(|item| match item {
-        RolloutItem::EventMsg(EventMsg::ExecCommandEnd(event)) => Some(event),
+        RolloutItem::EventMsg {
+            event: EventMsg::ExecCommandEnd(event),
+            ..
+        } => Some(event),
         _ => None,
     });
 
@@ -104,6 +107,8 @@ fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
         multi_agent_version: None,
         history_mode: ThreadHistoryMode::Legacy,
         history_base: None,
+        last_inherited_turn_id: None,
+        inherited_history_visibility: Default::default(),
         subagent_history_start_ordinal: None,
         initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
         metadata: ThreadPersistenceMetadata {

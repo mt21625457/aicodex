@@ -680,8 +680,10 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
         .await;
 
     let codex_home = TempDir::new()?;
-    let mut config = ConfigBuilder::default()
+    let baseline_config = ConfigBuilder::default()
         .codex_home(codex_home.path().to_path_buf())
+        .fallback_cwd(Some(codex_home.path().to_path_buf()))
+        .loader_overrides(codex_config::LoaderOverrides::without_managed_config_for_tests())
         .build()
         .await?;
     let blocked_network =
@@ -690,13 +692,12 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
     // its exporter directly, independently of core's analytics-consent gate.
     // Reject all network traffic before DNS, including the built-in endpoint.
     let baseline = codex_otel::OtelProvider::try_new(&codex_otel::OtelSettings {
-        http_client_factory: config
+        http_client_factory: baseline_config
             .http_client_factory()
             .with_network_policy(blocked_network.clone()),
         service_name: "codex-app-server".into(),
         service_version: SERVICE_VERSION.into(),
-        codex_home: codex_home.path().to_path_buf(),
-        environment: config.otel.environment.to_string(),
+        environment: baseline_config.otel.environment.to_string(),
         exporter: codex_otel::OtelExporter::None,
         trace_exporter: codex_otel::OtelExporter::None,
         metrics_exporter: codex_otel::OtelExporter::Statsig,
@@ -718,6 +719,7 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
     for exporter in [
         OtelExporterKind::None,
         OtelExporterKind::Statsig,
+        OtelExporterKind::Gateway,
         OtelExporterKind::OtlpHttp {
             endpoint: format!("{}/v1/metrics", collector.uri()),
             headers: HashMap::new(),
@@ -730,11 +732,35 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
             tls: None,
         },
     ] {
-        config.application_network_policy = if matches!(exporter, OtelExporterKind::Statsig) {
-            blocked_network.clone()
-        } else {
-            codex_http_client::NetworkPolicy::unmanaged()
-        };
+        let codex_home = TempDir::new()?;
+        let builder = ConfigBuilder::default()
+            .codex_home(codex_home.path().to_path_buf())
+            .fallback_cwd(Some(codex_home.path().to_path_buf()))
+            .loader_overrides(
+                codex_config::LoaderOverrides::with_managed_config_path_for_tests(
+                    codex_home.path().join("managed_config.toml"),
+                ),
+            );
+        if exporter == OtelExporterKind::Gateway {
+            // The gateway exporter only accepts an administrator-enrolled provider.
+            std::fs::write(
+                codex_home.path().join("requirements.toml"),
+                r#"[gateway]
+base_url = "https://gateway.example/team"
+[gateway.auth]
+authorization_url = "https://login.example/authorize"
+token_url = "https://login.example/token"
+client_id = "codex"
+"#,
+            )?;
+        }
+        let mut config = builder.build().await?;
+        if matches!(
+            exporter,
+            OtelExporterKind::Statsig | OtelExporterKind::Gateway
+        ) {
+            config.application_network_policy = blocked_network.clone();
+        }
         config.otel.metrics_exporter = exporter;
         for analytics_enabled in [None, Some(false), Some(true)] {
             config.analytics_enabled = analytics_enabled;
@@ -744,7 +770,9 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
                     OtelExporterKind::Statsig => {
                         statsig_enabled && analytics_enabled.unwrap_or(default_analytics_enabled)
                     }
-                    OtelExporterKind::OtlpHttp { .. } | OtelExporterKind::OtlpGrpc { .. } => true,
+                    OtelExporterKind::Gateway
+                    | OtelExporterKind::OtlpHttp { .. }
+                    | OtelExporterKind::OtlpGrpc { .. } => true,
                 };
                 let provider = codex_core::otel_init::build_provider(
                     &config,
@@ -757,7 +785,10 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
                 let metrics_enabled = metrics.is_some();
                 // Exercise the nonempty export path that concurrent tests can
                 // trigger through process-global metrics.
+                // The gateway fixture covers consent-independent activation, but has no
+                // authenticated collector. Only exercise the flush path for the other exporters.
                 let record_result = metrics
+                    .filter(|_| config.otel.metrics_exporter != OtelExporterKind::Gateway)
                     .map(|metrics| {
                         metrics.counter("codex.test.analytics_preferences", /*inc*/ 1, &[])
                     })

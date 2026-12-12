@@ -6,6 +6,7 @@ import subprocess
 import tarfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Self
 
@@ -51,8 +52,23 @@ class SmokePackage:
             )
         )
 
-        # Isolate package configuration and state from the user's Codex setup.
+        # Isolate both home aliases and any independent database override.
+        environment["AICODEX_HOME"] = str(config_dir)
         environment["CODEX_HOME"] = str(config_dir)
+        environment["CODEX_SQLITE_HOME"] = str(config_dir)
+        for key in (
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_FEDERATION_RULE_ID",
+            "OPENAI_IDENTITY_TOKEN_FILE",
+            "OPENAI_IDENTITY_TOKEN_SOURCE",
+            "OPENAI_SPIFFE_AUDIENCE",
+            "OPENAI_SPIFFE_ID",
+            "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+            "SPIFFE_ENDPOINT_SOCKET",
+        ):
+            environment.pop(key, None)
         # Shell startup files can replace PATH and hide the packaged ripgrep.
         environment.pop("BASH_ENV", None)
         environment["ZDOTDIR"] = str(directory)
@@ -115,6 +131,10 @@ metrics_exporter = "none"
             directory=directory,
             environment=environment,
         )
+
+    @cached_property
+    def cli_version_banner(self) -> str:
+        return self.run("--version").stdout
 
     def run(
         self,

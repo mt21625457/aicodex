@@ -3,7 +3,7 @@
 //! Strategy:
 //! - Inspect `_meta["openai/fileParams"]` to discover which tool arguments are
 //!   file inputs.
-//! - At tool execution time, read those files from the primary environment,
+//! - At tool execution time, read those files from the sole selected environment,
 //!   upload them to OpenAI file storage,
 //!   and rewrite only the declared arguments into the provided-file payload
 //!   shape expected by the downstream Apps tool.
@@ -153,11 +153,16 @@ async fn build_uploaded_argument_value(
         return Err("ChatGPT auth is required to upload files for Codex Apps tools".to_string());
     }
     let turn_context = &step_context.turn;
-    let Some(turn_environment) = step_context.environments.primary() else {
-        return Err(contextualize_error(
-            "no primary turn environment is available".to_string(),
-        ));
-    };
+    // TODO(anp): Let MCP uploads name a source environment when several are selected.
+    let turn_environment = step_context
+        .environments
+        .resolve_env(/*target*/ None)
+        .map_err(|error| match error {
+            crate::environment_selection::ResolveEnvError::TargetRequired => contextualize_error(
+                "MCP file uploads require a single selected environment".to_string(),
+            ),
+            error => contextualize_error(error.to_string()),
+        })?;
     let path_uri = turn_environment
         .cwd()
         .join(file_path)
@@ -323,16 +328,16 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
 
-    fn set_primary_environment_cwd(turn_context: &mut TurnContext, cwd: &Path) {
+    fn set_environment_cwd(turn_context: &mut TurnContext, cwd: &Path) {
         let cwd = AbsolutePathBuf::try_from(cwd).expect("absolute path");
-        let TurnEnvironmentState::Ready(primary) =
+        let TurnEnvironmentState::Ready(environment) =
             &mut turn_context.initial_environments.environments[0]
         else {
-            panic!("expected ready primary environment");
+            panic!("expected ready environment");
         };
-        primary.selection.cwd = PathUri::from_abs_path(&cwd);
-        primary.selection.workspace_roots.clear();
-        primary.config_mut().workspace_roots.clear();
+        environment.selection.cwd = PathUri::from_abs_path(&cwd);
+        environment.selection.workspace_roots.clear();
+        environment.config_mut().workspace_roots.clear();
     }
 
     #[tokio::test]
@@ -408,11 +413,11 @@ mod tests {
         tokio::fs::write(&local_path, b"hello")
             .await
             .expect("write local file");
-        set_primary_environment_cwd(&mut turn_context, dir.path());
+        set_environment_cwd(&mut turn_context, dir.path());
         let environment = turn_context
             .initial_environments
-            .primary()
-            .expect("ready primary environment");
+            .resolve_env(/*target*/ None)
+            .expect("ready environment");
         let selection = environment.selection();
         let environment_config = environment.config().clone();
         let local_windows_sandbox_type = environment_config.windows_sandbox_type;
@@ -426,6 +431,7 @@ mod tests {
             crate::shell_snapshot::ShellSnapshot::disabled(),
             Default::default(),
             /*non_blocking_snapshots*/ true,
+            /*executor_discovery*/ None,
         );
         environments.update_selections(std::slice::from_ref(&selection));
         turn_context.initial_environments = environments.snapshot().await;
@@ -482,7 +488,7 @@ mod tests {
         let file = std::fs::File::create(&file_path).expect("create sparse file");
         file.set_len(OPENAI_FILE_UPLOAD_LIMIT_BYTES + 1)
             .expect("size sparse file");
-        set_primary_environment_cwd(&mut turn_context, dir.path());
+        set_environment_cwd(&mut turn_context, dir.path());
         let step_context = StepContext::for_test(Arc::new(turn_context));
 
         let error = build_uploaded_argument_value(
@@ -556,7 +562,7 @@ mod tests {
         tokio::fs::write(&local_path, b"hello")
             .await
             .expect("write local file");
-        set_primary_environment_cwd(&mut turn_context, dir.path());
+        set_environment_cwd(&mut turn_context, dir.path());
 
         let mut config = (*turn_context.config).clone();
         config.chatgpt_base_url = format!("{}/backend-api", server.uri());
@@ -670,7 +676,7 @@ mod tests {
         tokio::fs::write(dir.path().join("two.csv"), b"two")
             .await
             .expect("write second local file");
-        set_primary_environment_cwd(&mut turn_context, dir.path());
+        set_environment_cwd(&mut turn_context, dir.path());
 
         let mut config = (*turn_context.config).clone();
         config.chatgpt_base_url = format!("{}/backend-api", server.uri());

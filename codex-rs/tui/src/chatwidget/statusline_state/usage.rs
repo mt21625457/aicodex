@@ -2,6 +2,7 @@
 
 use super::ChatWidget;
 use crate::token_usage::TokenUsage;
+use crate::token_usage::TokenUsageInfo;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -115,7 +116,7 @@ impl From<&ChatWidget> for Usage {
                 used_tokens: chat
                     .token_info
                     .as_ref()
-                    .map(|info| info.tokens_in_context_window()),
+                    .map(TokenUsageInfo::tokens_in_context_window),
                 used_percentage: context_window_size
                     .and_then(|_| chat.status_line_context_used_percent()),
             },

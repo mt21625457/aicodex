@@ -1,6 +1,7 @@
 //! Exercises pending MRTR input cleanup over a real duplex transport.
 
 use super::ElicitationClientService;
+use crate::request_input::InputBudget;
 use crate::request_input::call_tool;
 use crate::rmcp_client::ElicitationPauseState;
 use codex_protocol::mcp::OPENAI_ELICITATION_EXTENSION_ID;
@@ -53,10 +54,12 @@ async fn connection_closure_releases_pending_inputs_and_timeout_pause() -> anyho
                 tokio::io::duplex(/*max_buf_size*/ 4096);
             let client = serve_directly(service, client_transport, /*peer_info*/ None);
             let mut server = IntoTransport::<RoleServer, _, _>::into_transport(server_transport);
+            let budget = InputBudget::new();
             let call = call_tool(
                 &client,
                 client.service(),
-                CallToolRequestParams::new("test"),
+                rmcp::model::CallToolRequest::new(CallToolRequestParams::new("test")),
+                &budget,
             );
             tokio::pin!(call);
             let request = tokio::select! {

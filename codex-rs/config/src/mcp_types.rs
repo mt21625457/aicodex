@@ -168,6 +168,11 @@ pub struct McpServerOAuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<RedactedString>,
 
+    /// Local environment variable containing the pre-registered client's OAuth secret.
+    /// Mutually exclusive with client_secret. Only the variable name is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env_var: Option<String>,
+
     /// Registered EMA client authentication method. Defaults to client_secret_basic
     /// when a secret is configured; requires a client secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +194,33 @@ pub struct McpServerOAuthConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub ema_registration: Option<McpEmaRegistration>,
+}
+
+impl McpServerOAuthConfig {
+    /// Validate the reference before either loading a server or resolving credentials
+    /// from an OAuth configuration supplied directly by a caller.
+    pub fn validate_client_secret_env_var(&self) -> Result<(), &'static str> {
+        let Some(name) = &self.client_secret_env_var else {
+            return Ok(());
+        };
+        if self.client_secret.is_some() {
+            return Err("oauth.client_secret_env_var conflicts with oauth.client_secret");
+        }
+        if self
+            .client_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("oauth.client_secret_env_var requires oauth.client_id");
+        }
+        if name.trim().is_empty()
+            || name.contains(['\0', '='])
+            || codex_protocol::shell_environment::is_non_inheritable_env_var(name)
+        {
+            return Err("oauth.client_secret_env_var must name an allowed environment variable");
+        }
+        Ok(())
+    }
 }
 
 /// Authentication flow for an HTTP MCP server. Explicit credentials take
@@ -414,7 +446,15 @@ pub struct RawMcpServerConfig {
     #[schemars(skip)]
     pub bearer_token: Option<String>,
     pub bearer_token_env_var: Option<String>,
+    /// Local shell command that prints a JSON object of HTTP headers. If the same entry
+    /// sets http_headers_helper_env_vars (even to []), use an unquoted absolute
+    /// executable path instead (ending in .exe on Windows).
     pub http_headers_helper: Option<String>,
+    /// Extra host environment variables to pass to the helper. A nonempty list requires
+    /// the URL and absolute helper path in the same user or administrator entry.
+    /// Set an empty list to clear an inherited grant. Revocation applies to new sessions
+    /// and to open threads after a successful MCP configuration reload.
+    pub http_headers_helper_env_vars: Option<Vec<String>>,
 
     // shared
     #[serde(default)]
@@ -480,6 +520,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             bearer_token,
             bearer_token_env_var,
             http_headers_helper,
+            http_headers_helper_env_vars,
             environment_id,
             auth,
             startup_timeout_sec,
@@ -562,12 +603,14 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
                     "http_headers_helper is only supported for local MCP servers".to_string(),
                 );
             }
+            let http_headers_helper = http_headers_helper.map(McpHttpHeadersHelper::new);
             McpServerTransportConfig::StreamableHttp {
                 url,
                 bearer_token_env_var,
                 http_headers,
                 env_http_headers,
                 http_headers_helper,
+                http_headers_helper_env_vars,
             }
         } else {
             return Err("invalid transport".to_string());
@@ -576,6 +619,17 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
         let environment_id =
             environment_id.unwrap_or_else(|| DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string());
         let auth = auth.unwrap_or_default();
+        if let Some(oauth) = &oauth {
+            oauth.validate_client_secret_env_var()?;
+            if oauth.client_secret_env_var.is_some()
+                && (environment_id != DEFAULT_MCP_SERVER_ENVIRONMENT_ID
+                    || !matches!(auth, McpServerAuth::OAuth))
+            {
+                return Err(
+                    "oauth.client_secret_env_var requires a local OAuth MCP server".to_string(),
+                );
+            }
+        }
         if let Some(oauth) = &oauth
             && let Some(client_secret) = &oauth.client_secret
         {
@@ -653,6 +707,26 @@ const fn default_enabled() -> bool {
     true
 }
 
+/// Launch settings for the local MCP HTTP header helper.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+#[serde(transparent)]
+pub struct McpHttpHeadersHelper {
+    pub command: String,
+    /// None selects shell syntax. Some selects direct execution with the resolved grant,
+    /// which can be empty after revocation.
+    #[serde(skip)]
+    pub env_vars: Option<Vec<McpServerEnvVar>>,
+}
+
+impl McpHttpHeadersHelper {
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            env_vars: None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
 #[serde(untagged, deny_unknown_fields, rename_all = "snake_case")]
 pub enum McpServerTransportConfig {
@@ -682,10 +756,13 @@ pub enum McpServerTransportConfig {
         /// HTTP headers where the value is sourced from an environment variable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_http_headers: Option<HashMap<String, String>>,
-        /// Local-only shell command that prints a JSON object of dynamic HTTP headers.
+        /// Local-only helper that prints a JSON object of dynamic HTTP headers.
         /// The command may be visible to local process inspection; do not embed credentials.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        http_headers_helper: Option<String>,
+        http_headers_helper: Option<McpHttpHeadersHelper>,
+        /// Declared names for config reads and edits. Launches use the resolved names on the helper.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_headers_helper_env_vars: Option<Vec<String>>,
     },
 }
 

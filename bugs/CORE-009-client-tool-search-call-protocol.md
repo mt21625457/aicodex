@@ -29,3 +29,9 @@ cargo test --locked -p codex-api --lib
 独立构建的 Windows CLI 使用同一回环 SSE 与合成 MCP 夹具对照：旧安装版只接受原生搜索；修复构件接受两种格式，均发现 `mcp__fixture_desktop.list_windows`，下一次实际请求包含同一 `call_id` 的原生搜索调用和输出。工具搜索集成 23 项、待处理工具链路 52 项、客户端请求 41 项、Responses API 单元 290 项通过。
 
 修复提交为 `6f94aec7ed`。验收不依赖原网关重新登录；已验证本地构建的 CLI 协议链路，未替换或重新验收桌面安装包。
+
+## 0.177.3 合并回归
+
+`release` 合入 `dev` 的 `5a8cce9aec` 时，工具路由保留上述转换逻辑和 Code Mode 的工具可见性检查。`DynamicToolFunctionSpec` 新增了可选的输出 schema，搜索测试中的合成工具仅返回文本，因此在夹具中显式设置 `output_schema: None`。
+
+合并工作区在 macOS ARM64 上通过 `cargo check --workspace --tests --locked --offline` 和上述 23 项搜索集成测试。回环服务验证了新会话的 `additional_tools` 声明、重启后回放的原生搜索调用和执行结果，以及 WebSocket 原生调用增量续传和别名转换后完整回放。未连接真实网关或验证安装包。

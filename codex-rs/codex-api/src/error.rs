@@ -1,6 +1,8 @@
 use crate::rate_limits::RateLimitError;
 use codex_client::TransportError;
 use codex_http_client::RetryAfter;
+use codex_protocol::error::AudioInputErrorKind;
+use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::error::ResponseIncompleteError;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::MisalignmentErrorDetails;
@@ -165,13 +167,13 @@ pub enum ApiError {
     #[error("{message}")]
     InvalidAudioInput {
         message: String,
-        /// True when the provider rejected an individual clip, independent of request size.
-        per_recording: bool,
+        kind: AudioInputErrorKind,
     },
     #[error("{message}")]
     ModelNotFound {
         message: String,
         status: Option<StatusCode>,
+        subreason: Option<CodexErrorSubreason>,
     },
     #[error("invalid prompt: {message}")]
     InvalidPrompt { message: String },
@@ -206,6 +208,43 @@ impl From<RateLimitError> for ApiError {
     }
 }
 
+/// Responses uses the same code and parameter for per-recording and combined
+/// limits. Only its exact combined-limit message permits dropping history.
+fn audio_input_error_kind(code: &str, message: Option<&str>) -> AudioInputErrorKind {
+    if code != "audio_too_large" {
+        return AudioInputErrorKind::Recording;
+    }
+    let message = message.unwrap_or_default().trim();
+    match message {
+        "The combined audio input is too large." => return AudioInputErrorKind::CombinedTooLarge,
+        "The audio input is too long." => return AudioInputErrorKind::RecordingTooLong,
+        "The audio input is too large." => return AudioInputErrorKind::Recording,
+        _ => {}
+    }
+
+    // For encoded recordings the sanitizer includes the measured duration
+    // or file-size limit. Recognize only those complete message formats.
+    let positive = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+    if let Some((duration, limit)) = message
+        .strip_prefix("Audio duration ")
+        .and_then(|s| s.strip_suffix('.'))
+        .and_then(|s| s.split_once(" exceeds maximum duration of "))
+        && let (Some(duration), Some(limit)) = (positive(duration), positive(limit))
+        && duration > limit
+    {
+        return AudioInputErrorKind::RecordingTooLong;
+    }
+    if message
+        .strip_prefix("Audio must be less than ")
+        .and_then(|s| s.strip_suffix(" MB in size."))
+        .and_then(positive)
+        .is_some()
+    {
+        return AudioInputErrorKind::Recording;
+    }
+    AudioInputErrorKind::UnknownSizeLimit
+}
+
 pub(crate) fn parse_terminal_provider_error(
     error: Option<&Value>,
     status: Option<StatusCode>,
@@ -214,27 +253,7 @@ pub(crate) fn parse_terminal_provider_error(
     let code = error
         .get("code")
         .and_then(Value::as_str)
-        .filter(|code| !code.is_empty());
-    // 网关已建立 SSE 后也可能拒绝请求，code=null、type=invalid_request_error
-    // 是明确的参数错误，不是断网。仅在没有更具体错误码时使用 type，保留专用分类。
-    // HTTP 非 2xx 继续由原边界保留完整错误体；这里只补齐流内错误的终态分类。
-    if status.is_none()
-        && (matches!(code, Some("invalid_request_error" | "invalid_request"))
-            || (code.is_none() && error["type"] == "invalid_request_error"))
-    {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or("Invalid request.")
-            .to_owned();
-        // 保留既有媒体错误专用分类；通用参数错误不能覆盖图片修复等上层行为。
-        return Some(match ProviderMediaErrorKind::classify(None, &message) {
-            Some(kind) => ApiError::ProviderMedia { kind, message },
-            None => ApiError::InvalidRequest { message },
-        });
-    }
-    let code = code?;
+        .filter(|code| !code.is_empty())?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -327,7 +346,7 @@ pub(crate) fn parse_terminal_provider_error(
             | "missing_audio_sample_rate",
             None | Some(StatusCode::BAD_REQUEST),
         ) => Some(ApiError::InvalidAudioInput {
-            per_recording: code != "audio_too_large",
+            kind: audio_input_error_kind(code, message),
             message: message.unwrap_or("Invalid audio input.").to_owned(),
         }),
         ("flex_unavailable", None | Some(StatusCode::TOO_MANY_REQUESTS)) => {
@@ -339,6 +358,12 @@ pub(crate) fn parse_terminal_provider_error(
         ) => Some(ApiError::ModelNotFound {
             message: message.unwrap_or(code).to_owned(),
             status,
+            subreason: match (status, error.get("subreason").and_then(Value::as_str)) {
+                (Some(StatusCode::BAD_REQUEST), Some("model_not_in_accessible_catalog")) => {
+                    Some(CodexErrorSubreason::ModelNotInAccessibleCatalog)
+                }
+                _ => None,
+            },
         }),
         _ => None,
     }

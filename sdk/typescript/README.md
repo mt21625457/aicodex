@@ -31,6 +31,11 @@ Call `run()` repeatedly on the same `Thread` instance to continue that conversat
 const nextTurn = await thread.run("Implement the fix");
 ```
 
+`turn.finalResponse` contains the last message marked `final_answer`. If no message
+has that phase, the SDK uses the last assistant message without a phase for
+compatibility with older CLIs. A turn containing only `commentary` or
+`partial_answer` messages returns an empty string. All messages remain in `turn.items`.
+
 ### Streaming responses
 
 `run()` buffers events until the turn finishes. To react to intermediate progress—tool calls, streaming responses, and file change notifications—use `runStreamed()` instead, which returns an async generator of structured events.
@@ -158,3 +163,18 @@ const codex = new Codex({
 
 Raw overrides are applied after structured `config` overrides and take precedence over them. SDK-managed settings, such as
 `baseUrl`, and thread-specific options are applied afterward and take precedence.
+
+## Developing the SDK
+
+From `sdk/typescript`, run `pnpm typecheck` to check the source, tests, and samples
+without building the SDK. It uses `tsrs`, the Rust port of TypeScript 7.1.
+`pnpm build` uses Microsoft's native TypeScript 7.1 compiler to check and emit
+the bundled declarations. `pnpm lint` runs Oxlint. To run a sample, build the
+SDK first and use the repository's Node.js 24 runtime.
+
+`pnpm test` checks types once before starting Jest so each worker only transpiles
+the files it loads. Integration tests use the checkout's debug `aicodex` binary
+or the binary specified by `CODEX_EXEC_PATH`. Keep the matching
+`codex-code-mode-host` beside it so Code Mode can start during tests.
+For continuous type checking, run `pnpm typecheck --watch`
+alongside `pnpm test:watch`.

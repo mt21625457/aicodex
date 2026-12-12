@@ -3,6 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use axum::Router;
+use axum::body::Body;
+use axum::routing::post;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::HttpClient;
 use codex_exec_server::HttpRequestParams;
@@ -275,23 +278,139 @@ impl HttpClient for DelayedMetadataHttpClient {
 
 #[tokio::test]
 async fn oauth_metadata_fallback_shares_the_original_timeout() -> Result<()> {
+    let resource = "https://resource.example/mcp";
     let adapter = OAuthHttpClientAdapter::new(
         Arc::new(DelayedMetadataHttpClient),
         Default::default(),
-        "https://resource.example/mcp",
-    );
-    let error = adapter
-        .execute_with_metadata_fallback(
-            oauth2::http::Request::builder()
-                .method("GET")
-                .uri("https://issuer.example/.well-known/oauth-authorization-server/adfs")
-                .body(Vec::new())?,
-            OAuthHttpRedirectPolicy::Stop,
-            Some(Duration::from_millis(/*millis*/ 150)),
+        resource,
+    )
+    .with_mcp_challenge_probe();
+    for url in [
+        "https://issuer.example/.well-known/oauth-authorization-server/adfs",
+        resource,
+    ] {
+        let error = adapter
+            .execute_with_metadata_fallback(
+                oauth2::http::Request::builder()
+                    .method("GET")
+                    .uri(url)
+                    .body(Vec::new())?,
+                OAuthHttpRedirectPolicy::Stop,
+                Some(Duration::from_millis(/*millis*/ 150)),
+            )
+            .await
+            .expect_err("fallback requests must share the original deadline");
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_challenge_probe_does_not_wait_for_an_open_event_stream() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let mut app = Router::new();
+    for (path, status) in [("/public", 200), ("/protected", 401)] {
+        app = app.route(
+            path,
+            post(move || async move {
+                (
+                    http::StatusCode::from_u16(status).unwrap(),
+                    [
+                        ("content-type", "text/event-stream"),
+                        ("www-authenticate", r#"Bearer scope="read""#),
+                    ],
+                    Body::from_stream(futures::stream::pending::<
+                        Result<bytes::Bytes, std::convert::Infallible>,
+                    >()),
+                )
+            }),
+        );
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    for (path, expected) in [("/public", 405), ("/protected", 401)] {
+        let resource = format!("http://{address}{path}");
+        let adapter = OAuthHttpClientAdapter::new(
+            Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
+                OutboundProxyPolicy::ReqwestDefault,
+            ))),
+            Default::default(),
+            &resource,
         )
-        .await
-        .expect_err("fallback requests must share the original deadline");
-    assert!(error.to_string().contains("timed out"), "{error}");
+        .with_mcp_challenge_probe();
+        let response = adapter
+            .execute_with_metadata_fallback(
+                oauth2::http::Request::builder()
+                    .uri(resource)
+                    .body(Vec::new())?,
+                OAuthHttpRedirectPolicy::Stop,
+                Some(Duration::from_secs(/*secs*/ 5)),
+            )
+            .await
+            .expect("challenge discovery must finish without EOF");
+        assert_eq!(response.status().as_u16(), expected);
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_probe_is_resource_specific_and_never_follows_redirects() -> Result<()> {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    let resource = format!("{}/mcp", server.uri());
+    let adapter = OAuthHttpClientAdapter::new(
+        Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
+            OutboundProxyPolicy::ReqwestDefault,
+        ))),
+        build_default_headers(
+            Some(HashMap::from([
+                ("Mcp-Session-Id".to_string(), "old".to_string()),
+                ("Mcp-Method".to_string(), "tools/call".to_string()),
+                ("Mcp-Name".to_string(), "old".to_string()),
+                ("Mcp-Param-User".to_string(), "old".to_string()),
+                ("Last-Event-Id".to_string(), "old".to_string()),
+            ])),
+            /*env_http_headers*/ None,
+        )?,
+        &resource,
+    );
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mcp = adapter.clone().with_mcp_challenge_probe();
+    for (client, url) in [
+        (&adapter, resource.clone()),
+        (&mcp, format!("{}/metadata", server.uri())),
+        (&mcp, resource),
+    ] {
+        let response = client
+            .execute_with_metadata_fallback(
+                oauth2::http::Request::builder().uri(url).body(Vec::new())?,
+                OAuthHttpRedirectPolicy::Stop,
+                Some(Duration::from_secs(/*secs*/ 5)),
+            )
+            .await
+            .expect("a redirected probe should leave the GET result unchanged");
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    let probe = &requests[3];
+    assert_eq!(probe.headers["mcp-method"], "server/discover");
+    for name in [
+        "mcp-session-id",
+        "mcp-name",
+        "mcp-param-user",
+        "last-event-id",
+    ] {
+        assert!(!probe.headers.contains_key(name));
+    }
+    assert!(target.received_requests().await.unwrap().is_empty());
+    server.verify().await;
     Ok(())
 }
 

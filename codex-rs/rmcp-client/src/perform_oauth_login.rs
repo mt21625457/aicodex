@@ -13,6 +13,8 @@ use codex_config::McpEmaTokenEndpointAuthMethod;
 use codex_config::McpServerOAuthConfig;
 use codex_exec_server::HttpClient;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use oauth2::Scope;
+use oauth2::TokenResponse;
 use rmcp::transport::AuthorizationManager;
 use rmcp::transport::AuthorizationSession;
 use rmcp::transport::auth::AuthorizationMetadata;
@@ -33,6 +35,9 @@ use crate::enterprise_oauth_login::enterprise_callback_settings;
 use crate::enterprise_oauth_login::resolve_enterprise_authorization_manager;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
 use crate::oauth::compute_expires_at_millis;
+use crate::oauth::ensure_oauth_storage_enabled;
+use crate::oauth::scope_upgrade::LoginSession;
+use crate::oauth::scope_upgrade::ScopeUpgrade;
 use crate::oauth::validate_authorization_server_endpoints;
 use crate::oauth_callback::McpOAuthCallbackMode;
 use crate::oauth_callback::append_callback_id_to_redirect_uri;
@@ -57,7 +62,15 @@ pub use callback_input::perform_oauth_login_with_callback_input;
 #[derive(Clone, Copy)]
 pub(crate) enum OAuthLoginPurpose {
     Mcp,
+    Interactive(McpOAuthLoginContext),
     EnterpriseIdp,
+}
+
+/// Identifies a sequence of interactive logins from one app-server connection.
+#[derive(Clone, Copy)]
+pub struct McpOAuthLoginContext {
+    pub connection_id: u64,
+    pub explicit_scopes: bool,
 }
 
 pub(crate) struct OAuthHttpContext {
@@ -249,6 +262,7 @@ pub async fn perform_oauth_login_return_url(
     global_callback_url: Option<&str>,
     http_client: Arc<dyn HttpClient>,
     redirect_mode: StreamableHttpRedirectMode,
+    context: Option<McpOAuthLoginContext>,
 ) -> Result<OauthLoginHandle> {
     let http_context = OAuthHttpContext {
         http_headers,
@@ -264,7 +278,7 @@ pub async fn perform_oauth_login_return_url(
         http_context,
         scopes,
         oauth_config,
-        OAuthLoginPurpose::Mcp,
+        context.map_or(OAuthLoginPurpose::Mcp, OAuthLoginPurpose::Interactive),
         client_registration,
         oauth_resource,
         /*launch_browser*/ false,
@@ -444,6 +458,8 @@ impl OauthLoginHandle {
 
 pub(crate) struct OauthLoginFlow {
     auth_url: String,
+    login_session: Option<LoginSession>,
+    upgrade: Option<ScopeUpgrade>,
     redirect_uri: String,
     oauth_state: OAuthState,
     authorization_server_issuer: Option<String>,
@@ -560,6 +576,8 @@ impl OauthLoginFlow {
     ) -> Result<Self> {
         const DEFAULT_OAUTH_TIMEOUT_SECS: i64 = 300;
 
+        ensure_oauth_storage_enabled(store_mode)?;
+
         let credentials = OAuthClientCredentials::resolve(oauth_config)?;
         let oauth_client_id = credentials.client_id.as_deref();
         let callback_port = resolve_callback_port(callback_port)?;
@@ -600,14 +618,19 @@ impl OauthLoginFlow {
                 .as_ref()
                 .is_some_and(|headers| !headers.is_empty());
         let default_headers = build_default_headers(http_headers, env_http_headers)?;
-        let oauth_http_client: Arc<dyn OAuthHttpClient> =
-            Arc::new(OAuthHttpClientAdapter::new_with_redirect_mode(
-                http_client,
-                default_headers,
-                server_url,
-                has_configured_headers,
-                redirect_mode,
-            )?);
+        let adapter = OAuthHttpClientAdapter::new_with_redirect_mode(
+            http_client,
+            default_headers,
+            server_url,
+            has_configured_headers,
+            redirect_mode,
+        )?;
+        let oauth_http_client: Arc<dyn OAuthHttpClient> = Arc::new(match purpose {
+            OAuthLoginPurpose::Mcp | OAuthLoginPurpose::Interactive(_) => {
+                adapter.with_mcp_challenge_probe()
+            }
+            OAuthLoginPurpose::EnterpriseIdp => adapter,
+        });
         let registered_authorization = if oauth_client_id.is_some() {
             Some(
                 resolve_authorization_manager(
@@ -695,6 +718,29 @@ impl OauthLoginFlow {
         };
 
         let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        let login_session = match purpose {
+            OAuthLoginPurpose::Interactive(context) => LoginSession::new(
+                context,
+                oauth_resource,
+                client_registration,
+                oauth_client_id,
+            ),
+            _ => None,
+        };
+        let upgrade = match (purpose, login_session) {
+            (OAuthLoginPurpose::Interactive(context), Some(session)) if context.explicit_scopes => {
+                session
+                    .for_login(
+                        server_name,
+                        server_url,
+                        scopes,
+                        store_mode,
+                        keyring_backend_kind,
+                    )
+                    .await?
+            }
+            _ => None,
+        };
         let PreparedOAuthLogin {
             oauth_state,
             authorization_server_issuer,
@@ -713,6 +759,8 @@ impl OauthLoginFlow {
             } else {
                 append_callback_id_to_redirect_uri(&redirect_uri, &callback_id)?
             };
+            let scope_refs =
+                ScopeUpgrade::scopes(upgrade.as_ref(), metadata.issuer.as_deref(), &scope_refs);
             start_authorization(
                 auth_manager,
                 metadata,
@@ -729,6 +777,7 @@ impl OauthLoginFlow {
                 server_url,
                 oauth_http_client,
                 &scope_refs,
+                upgrade.as_ref(),
                 &redirect_uri,
                 &callback_id,
                 client_registration,
@@ -751,6 +800,8 @@ impl OauthLoginFlow {
 
         Ok(Self {
             auth_url,
+            login_session,
+            upgrade: upgrade.filter(|u| u.matches_issuer(authorization_server_issuer.as_deref())),
             redirect_uri,
             oauth_state,
             authorization_server_issuer,
@@ -774,17 +825,29 @@ impl OauthLoginFlow {
         self.callback_closed.clone().cancelled_owned()
     }
 
-    async fn finish(self, emit_browser_url: bool) -> Result<()> {
+    async fn finish(mut self, emit_browser_url: bool) -> Result<()> {
+        let login_session = self.login_session;
+        let upgrade = self.upgrade.take();
         let store_mode = self.store_mode;
         let keyring_backend_kind = self.keyring_backend_kind;
         let stored = self.complete(emit_browser_url).await?;
-        save_oauth_tokens(
-            &stored.server_name,
-            &stored,
-            store_mode,
-            keyring_backend_kind,
-        )
-        .await
+        if let Some(upgrade) = upgrade {
+            upgrade
+                .save(&stored, store_mode, keyring_backend_kind)
+                .await?;
+        } else {
+            save_oauth_tokens(
+                &stored.server_name,
+                &stored,
+                store_mode,
+                keyring_backend_kind,
+            )
+            .await?;
+        }
+        if let Some(session) = login_session {
+            session.register(&stored);
+        }
+        Ok(())
     }
 
     pub(crate) async fn complete(mut self, emit_browser_url: bool) -> Result<StoredOAuthTokens> {
@@ -835,8 +898,18 @@ impl OauthLoginFlow {
                 .get_credentials()
                 .await
                 .context("failed to retrieve OAuth credentials")?;
-            let credentials = credentials_opt
+            let mut credentials = credentials_opt
                 .ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
+            // RMCP keeps the effective grant separately if the token response
+            // omitted scope. Never replace an explicit (possibly smaller) grant.
+            if credentials.scopes().is_none()
+                && let OAuthState::Authorized(manager) = &self.oauth_state
+            {
+                let granted = manager.get_current_scopes().await;
+                if !granted.is_empty() {
+                    credentials.set_scopes(Some(granted.into_iter().map(Scope::new).collect()));
+                }
+            }
             let expires_at = compute_expires_at_millis(&credentials);
             Ok(StoredOAuthTokens {
                 server_name: self.server_name.clone(),
@@ -1369,6 +1442,36 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_oauth_store_rejects_login_before_binding_callback() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let http_client = Arc::new(RecordingHttpClient::default());
+        let error = perform_oauth_login(
+            "configured-client",
+            "http://127.0.0.1:1/mcp",
+            OAuthCredentialsStoreMode::Disabled,
+            AuthKeyringBackendKind::default(),
+            /*http_headers*/ None,
+            /*env_http_headers*/ None,
+            &[],
+            /*oauth_config*/ None,
+            McpOAuthClientRegistration::Auto,
+            /*oauth_resource*/ None,
+            Some(listener.local_addr()?.port()),
+            /*callback_url*/ None,
+            /*global_callback_url*/ None,
+            http_client.clone(),
+        )
+        .await
+        .expect_err("local login should be disabled");
+        assert_eq!(
+            error.to_string(),
+            "local MCP OAuth credential storage is disabled by `mcp_oauth_credentials_store`"
+        );
+        assert_eq!(http_client.requests.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[tokio::test]

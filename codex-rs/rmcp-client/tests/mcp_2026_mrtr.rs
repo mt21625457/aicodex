@@ -103,6 +103,13 @@ fn elicitation_request(mode: &str) -> Value {
     json!({"method": "elicitation/create", "params": params})
 }
 
+fn form_round(count: usize, state: &str) -> Value {
+    let inputs: serde_json::Map<_, _> = (0..count)
+        .map(|index| (format!("form-{index}"), elicitation_request("form")))
+        .collect();
+    json!({"resultType": "input_required", "inputRequests": inputs, "requestState": state})
+}
+
 async fn create_client(
     server: &MockServer,
     elicitation_modes: Arc<Mutex<Vec<String>>>,
@@ -173,6 +180,112 @@ async fn create_client(
         )
         .await?;
     Ok(client)
+}
+
+#[tokio::test]
+async fn modern_mrtr_rejects_oversized_rounds_before_prompting() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            match body["method"].as_str() {
+                Some("server/discover") => discover_response(&body),
+                Some("tools/call" | "resources/read") => {
+                    result_response(&body, form_round(65, "too-many"))
+                }
+                other => panic!("unexpected MRTR request: {other:?}"),
+            }
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+    let inputs = Arc::default();
+    let client = create_client(&server, Arc::clone(&inputs)).await?;
+    let timeout = Some(Duration::from_secs(5));
+    let tool_error = client
+        .call_tool("confirm".into(), None, |_| Ok(None), timeout)
+        .await
+        .unwrap_err();
+    let resource_error = client
+        .read_resource(ReadResourceRequestParams::new("memo://confirm"), timeout)
+        .await
+        .unwrap_err();
+    for error in [tool_error, resource_error] {
+        assert!(
+            error
+                .to_string()
+                .contains("MRTR input request limit exceeded"),
+            "{error}"
+        );
+    }
+    assert!(inputs.lock().unwrap().is_empty());
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn modern_mrtr_shares_input_budget_across_rounds_but_not_calls() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            if body["method"] == "server/discover" {
+                return discover_response(&body);
+            }
+            assert_eq!(body["method"], "tools/call");
+            let params = &body["params"];
+            let result = match (params["name"].as_str(), params["requestState"].as_str()) {
+                (Some("single"), None) => form_round(64, "done"),
+                (Some("split" | "overflow"), None) => form_round(32, "first"),
+                (Some("overflow"), Some("first")) => form_round(33, "done"),
+                (Some("split"), Some("first")) => {
+                    json!({"resultType": "input_required", "requestState": "idle"})
+                }
+                (Some("split"), Some("idle")) => form_round(32, "done"),
+                (Some(name), Some("done")) => {
+                    let expected = if name == "single" { 64 } else { 32 };
+                    assert_eq!(
+                        params["inputResponses"].as_object().unwrap().len(),
+                        expected
+                    );
+                    json!({"resultType": "complete", "content": []})
+                }
+                other => panic!("unexpected MRTR round: {other:?}"),
+            };
+            result_response(&body, result)
+        })
+        .expect(9)
+        .mount(&server)
+        .await;
+    let inputs = Arc::default();
+    let client = create_client(&server, Arc::clone(&inputs)).await?;
+    for (name, expected_prompts) in [("overflow", 32), ("single", 64), ("split", 64)] {
+        inputs.lock().unwrap().clear();
+        let result = client
+            .call_tool(
+                name.into(),
+                None,
+                |_| Ok(None),
+                Some(Duration::from_secs(5)),
+            )
+            .await;
+        if name == "overflow" {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("MRTR input request limit exceeded"),
+                "{error}"
+            );
+        } else {
+            result?;
+        }
+        assert_eq!(inputs.lock().unwrap().len(), expected_prompts);
+    }
+    client.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

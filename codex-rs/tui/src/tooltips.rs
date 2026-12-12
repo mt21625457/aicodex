@@ -22,7 +22,7 @@ const IS_WINDOWS: bool = cfg!(target_os = "windows");
 const WINDOWS_APP_TOOLTIP: &str = "Use the **desktop app**. Install it from https://chatgpt.com/codex?app-landing-page=true and run `aicodex app`.";
 const MACOS_APP_TOOLTIP: &str =
     "Use the **desktop app**. Run `aicodex app` to open it. It installs automatically if needed.";
-const LINUX_APP_TOOLTIP: &str = "Use the **desktop app**. Install it from https://learn.chatgpt.com/docs/linux/linux-app and run `aicodex`.";
+const LINUX_APP_TOOLTIP: &str = "Use the **desktop app**. Install it from https://learn.chatgpt.com/docs/linux/linux-app and run `chatgpt`.";
 
 const RAW_TOOLTIPS: &str = include_str!("../assets/tooltips.txt");
 
@@ -149,11 +149,18 @@ pub(crate) fn render_tooltip(mut template: &str, keymap: Option<&RuntimeKeymap>)
     while let Some((prefix, rest)) = template.split_once("{key:") {
         let (action, suffix) = rest.split_once('}')?;
         let (context, action) = action.split_once('.')?;
-        let action = keymap_action_id(context, action)?;
-        let hint = keymap?.primary_hint(action.context, action.action)?;
+        let keymap = keymap?;
+        let label = if (context, action) == ("global", "leader") {
+            keymap.chords.leader.first()?.display_label()
+        } else {
+            let action = keymap_action_id(context, action)?;
+            keymap
+                .primary_hint(action.context, action.action)?
+                .display_label()
+        };
         rendered.push_str(prefix);
         // A key or two-key chord can contain literal backticks; use a padded code span.
-        rendered.push_str(&format!("`` {} ``", hint.display_label()));
+        rendered.push_str(&format!("`` {label} ``"));
         template = suffix;
     }
     rendered.push_str(template);
@@ -439,7 +446,7 @@ mod tests {
             is_wsl: false,
         })
         .expect("graphical native Linux should advertise the desktop app");
-        insta::assert_snapshot!(tooltip, @"Use the **desktop app**. Install it from https://learn.chatgpt.com/docs/linux/linux-app and run `aicodex`.");
+        insta::assert_snapshot!(tooltip, @"Use the **desktop app**. Install it from https://learn.chatgpt.com/docs/linux/linux-app and run `chatgpt`.");
 
         assert_eq!(
             linux_app_tooltip(LinuxDesktopSession {

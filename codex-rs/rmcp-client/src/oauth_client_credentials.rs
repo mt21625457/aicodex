@@ -21,9 +21,27 @@ impl OAuthClientCredentials {
         let client_id = config
             .and_then(|config| config.client_id.clone())
             .filter(|id| !id.trim().is_empty());
-        let client_secret = config
-            .and_then(|config| config.client_secret.as_ref())
-            .map(|secret| ClientSecret::new(secret.to_string()));
+        let client_secret = if let Some(config) = config {
+            config
+                .validate_client_secret_env_var()
+                .map_err(anyhow::Error::msg)?;
+            if let Some(name) = &config.client_secret_env_var {
+                // Never attach VarError to diagnostics: NonUnicode carries the value.
+                let value = std::env::var(name).map_err(|_| {
+                    anyhow::anyhow!(
+                        "MCP OAuth client secret environment variable is missing or invalid"
+                    )
+                })?;
+                Some(ClientSecret::new(value))
+            } else {
+                config
+                    .client_secret
+                    .as_ref()
+                    .map(|secret| ClientSecret::new(secret.to_string()))
+            }
+        } else {
+            None
+        };
         if client_secret.is_some() && client_id.is_none() {
             bail!("MCP OAuth client_secret requires a nonempty client_id");
         }
@@ -64,5 +82,26 @@ impl OAuthClientCredentials {
             manager.configure_client(config)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_conflicting_secret_source_does_not_fall_back_to_public_client() {
+        let mut config = McpServerOAuthConfig {
+            client_id: Some("registered".to_string()),
+            client_secret_env_var: Some(format!("MCP_TEST_MISSING_SECRET_{}", std::process::id())),
+            ..Default::default()
+        };
+        let error = OAuthClientCredentials::resolve(Some(&config)).unwrap_err();
+        assert!(error.to_string().contains("missing or invalid"));
+
+        config.client_secret = Some("synthetic-secret".into());
+        let error = OAuthClientCredentials::resolve(Some(&config)).unwrap_err();
+        assert!(error.to_string().contains("conflicts"));
+        assert!(!format!("{error:#}").contains("synthetic-secret"));
     }
 }

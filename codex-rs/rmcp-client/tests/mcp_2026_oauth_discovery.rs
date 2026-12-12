@@ -18,9 +18,12 @@ use pretty_assertions::assert_eq;
 use rmcp::transport::auth::AuthError;
 use serde_json::json;
 use tokio::time::timeout;
+use url::Url;
 use wiremock::Mock;
 use wiremock::MockServer;
+use wiremock::Request;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::body_partial_json;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
@@ -505,6 +508,135 @@ async fn legacy_oauth_discovery_rejects_an_explicit_mismatched_issuer() -> anyho
 }
 
 #[tokio::test]
+async fn post_only_mcp_challenge_selects_scopes_and_tenant_registration() -> anyhow::Result<()> {
+    let resource = MockServer::start().await;
+    let authorization = MockServer::start().await;
+    let url = format!("{}/mcp", resource.uri());
+    let issuer = format!("{}/tenant", authorization.uri());
+    // Discovery and interactive login must both find the POST-only challenge.
+    for status in [404, 405] {
+        Mock::given(method("GET"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(status))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&resource)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("x-api-key", RESOURCE_API_KEY))
+        .and(header("mcp-method", "server/discover"))
+        .and(header("mcp-protocol-version", "2026-07-28"))
+        .and(body_partial_json(json!({
+            "jsonrpc": "2.0",
+            "method": "server/discover",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }},
+        })))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "www-authenticate",
+            r#"Basic scope="admin", Bearer xscope="admin", scope="read", resource_metadata="/protected.json""#,
+        ))
+        .expect(2)
+        .mount(&resource)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/protected.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": url,
+            "authorization_servers": [issuer],
+            "scopes_supported": ["profile"],
+        })))
+        .expect(2)
+        .mount(&resource)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tenant/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "registration_endpoint": format!("{issuer}/clients"),
+            "token_endpoint": format!("{issuer}/token"),
+            "code_challenge_methods_supported": ["S256"],
+        })))
+        .expect(2)
+        .mount(&authorization)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tenant/clients"))
+        .respond_with(|request: &Request| {
+            let registration: serde_json::Value = request.body_json().unwrap();
+            ResponseTemplate::new(201).set_body_json(json!({
+                "client_id": "registered",
+                "redirect_uris": registration["redirect_uris"],
+            }))
+        })
+        .expect(1)
+        .mount(&authorization)
+        .await;
+
+    let scopes = discover_with_local_http_client(&url, StreamableHttpRedirectMode::Legacy)
+        .await?
+        .and_then(|discovery| discovery.scopes_supported)
+        .context("expected the POST challenge to identify the authorization server and scope")?;
+    assert_eq!(scopes, vec!["read".to_string()]);
+    let login = perform_oauth_login_return_url(
+        "post-only",
+        &url,
+        OAuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+        resource_headers(),
+        /*env_http_headers*/ None,
+        &scopes,
+        /*oauth_config*/ None,
+        McpOAuthClientRegistration::Dcr,
+        /*oauth_resource*/ None,
+        Some(/*timeout_secs*/ 5),
+        /*callback_port*/ None,
+        /*callback_url*/ None,
+        /*global_callback_url*/ None,
+        local_http_client(),
+        StreamableHttpRedirectMode::Legacy,
+        /*context*/ None,
+    )
+    .await?;
+    let authorization_url = Url::parse(login.authorization_url())?;
+    assert_eq!(authorization_url.path(), "/tenant/authorize");
+    assert!(
+        authorization_url
+            .query_pairs()
+            .any(|(key, value)| key == "scope" && value == "read")
+    );
+    assert_authorization_requests_exclude_resource_headers(&authorization).await?;
+    resource.verify().await;
+    authorization.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_only_mcp_discovery_preserves_retryable_http_errors() -> anyhow::Result<()> {
+    for status in [408, 425, 429, 503] {
+        let resource = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&resource)
+            .await;
+        let url = format!("{}/mcp", resource.uri());
+        let error = discover_with_local_http_client(&url, StreamableHttpRedirectMode::Legacy)
+            .await
+            .expect_err("a failed RPC probe must not enable legacy endpoint fallback");
+        assert!(error.to_string().contains(&status.to_string()), "{error:#}");
+        assert_eq!(resource.received_requests().await.unwrap().len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oauth_discovery_does_not_invent_support_for_an_unauthenticated_legacy_server()
 -> anyhow::Result<()> {
     let resource_server = MockServer::start().await;
@@ -665,6 +797,7 @@ async fn interactive_oauth_rejects_untrusted_authorization_metadata() -> anyhow:
                 /*global_callback_url*/ None,
                 local_http_client(),
                 StreamableHttpRedirectMode::Legacy,
+                /*context*/ None,
             )
             .await
             .err()

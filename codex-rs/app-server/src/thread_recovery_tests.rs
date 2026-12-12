@@ -8,6 +8,7 @@ use codex_protocol::stream_recovery::StreamRecovery;
 
 fn start(turn: &str) -> EventMsg {
     EventMsg::TurnStarted(TurnStartedEvent {
+        client_turn_id: None,
         turn_attribution: None,
         root_turn_id: None,
         turn_id: turn.into(),

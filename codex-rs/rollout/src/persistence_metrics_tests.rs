@@ -55,6 +55,7 @@ fn turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: None,
@@ -67,6 +68,7 @@ fn turn_complete(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         started_at: None,
         last_agent_message: None,
         error: None,
@@ -80,6 +82,7 @@ fn turn_aborted(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
         root_turn_id: None,
         turn_id: Some(turn_id.to_string()),
+        client_turn_id: None,
         started_at: None,
         reason: TurnAbortReason::Interrupted,
         error: None,
@@ -234,7 +237,7 @@ fn extended_mode_sanitizes_exec_command_end_after_measuring_original_payload() {
         super::PersistenceDecision::Kept
     );
 
-    let RolloutItem::EventMsg(EventMsg::ExecCommandEnd(event)) = &persisted[0] else {
+    let Some(EventMsg::ExecCommandEnd(event)) = persisted[0].event_msg() else {
         panic!("expected sanitized exec_command_end event");
     };
     assert!(event.aggregated_output.len() < aggregated_output.len());
@@ -528,7 +531,11 @@ fn paginated_extended_mode_combines_history_and_event_persistence() {
         ThreadHistoryMode::Paginated,
         EventPersistenceMode::Extended,
     );
-    let RolloutItem::EventMsg(EventMsg::ExecCommandEnd(sanitized_command_end)) = command_end else {
+    let RolloutItem::EventMsg {
+        event: EventMsg::ExecCommandEnd(sanitized_command_end),
+        ..
+    } = command_end
+    else {
         panic!("expected exec command end event");
     };
     let expected = [

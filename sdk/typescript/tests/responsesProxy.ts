@@ -1,5 +1,7 @@
 import http from "node:http";
 
+import type { MessagePhase } from "../src/items";
+
 const DEFAULT_RESPONSE_ID = "resp_mock";
 const DEFAULT_MESSAGE_ID = "msg_mock";
 
@@ -163,13 +165,18 @@ export function responseStarted(responseId: string = DEFAULT_RESPONSE_ID): SseEv
   };
 }
 
-export function assistantMessage(text: string, itemId: string = DEFAULT_MESSAGE_ID): SseEvent {
+export function assistantMessage(
+  text: string,
+  itemId: string = DEFAULT_MESSAGE_ID,
+  phase?: MessagePhase,
+): SseEvent {
   return {
     type: "response.output_item.done",
     item: {
       type: "message",
       role: "assistant",
       id: itemId,
+      phase,
       content: [
         {
           type: "output_text",

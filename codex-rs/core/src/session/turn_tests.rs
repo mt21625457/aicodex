@@ -1,8 +1,10 @@
 use super::*;
 use crate::realtime_history::RealtimeHistoryState;
+use crate::session::InputOrigin;
 use crate::session::UserInputMetadata;
 use crate::session::tests::make_session_and_context;
 use codex_extension_api::ExtensionData;
+use codex_extension_api::NativeRealtimeOrigin;
 use codex_extension_api::TurnItemContributor;
 use codex_protocol::ResponseItemId;
 use codex_protocol::items::AgentMessageContent;
@@ -16,9 +18,67 @@ use std::sync::Arc;
 use tracing_subscriber::prelude::*;
 
 #[tokio::test]
+async fn local_context_estimates_do_not_replay_provider_usage_to_extensions() {
+    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::Ordering;
+
+    struct UsageRecorder(AtomicI64);
+
+    impl codex_extension_api::TokenUsageContributor for UsageRecorder {
+        fn on_token_usage<'a>(
+            &'a self,
+            _session_store: &'a ExtensionData,
+            _thread_store: &'a ExtensionData,
+            _turn_store: &'a ExtensionData,
+            token_usage: &'a codex_protocol::protocol::TokenUsageInfo,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .fetch_add(token_usage.last_token_usage.input_tokens, Ordering::Relaxed);
+            })
+        }
+    }
+
+    let (mut session, turn_context) = make_session_and_context().await;
+    let recorder = Arc::new(UsageRecorder(AtomicI64::new(0)));
+    let mut builder = codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
+    builder.token_usage_contributor(recorder.clone());
+    session.services.extensions = Arc::new(builder.build());
+    let usage = TokenUsage {
+        input_tokens: 23,
+        total_tokens: 23,
+        ..Default::default()
+    };
+    session
+        .record_token_usage_info(
+            &turn_context,
+            &turn_context.initial_settings,
+            usage.clone().into(),
+            crate::session::TokenUsageContext::Sampling {
+                includes_reasoning: false,
+                input_item_count: 0,
+            },
+        )
+        .await
+        .expect("provider usage should be recorded");
+    for streamed in [Some(&usage), None] {
+        update_responses_token_usage_context_estimate(&session, &turn_context, streamed).await;
+        let info = session.token_usage_info().await.expect("usage info");
+        assert!(info.context_tokens.is_some());
+        assert_eq!(info.last_token_usage, usage);
+        assert_eq!(recorder.0.load(Ordering::Relaxed), 23);
+    }
+}
+
+#[tokio::test]
 async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
     // The fixture has no live thread, so committing a reserved handoff fails.
     let (mut session, turn_context) = make_session_and_context().await;
+    // This direct run_turn fixture has no active task to hold input during startup compaction.
+    session
+        .services
+        .thread_extension_data
+        .insert(crate::compact::AutoCompactionDisabled);
     let mut history = RealtimeHistoryState::default();
     history.frame_enrollment = Some(true);
     history.observe(&EventMsg::RealtimeConversationStarted(
@@ -44,13 +104,21 @@ async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
         metadata: UserInputMetadata {
             response_item_uuid: Some(id),
             realtime_handoff_id,
+            native_realtime_origin: if realtime_handoff_id.is_some() {
+                NativeRealtimeOrigin::Voice {
+                    media_call_id: "rtc_a".to_owned(),
+                }
+            } else {
+                NativeRealtimeOrigin::Typed
+            },
             ..Default::default()
         },
     };
     let session = Arc::new(session);
+    let turn_context = Arc::new(turn_context);
     let error = run_turn(
         Arc::clone(&session),
-        Arc::new(turn_context),
+        Arc::clone(&turn_context),
         vec![
             input(handoff.input, handoff.id, Some(handoff.id)),
             input(
@@ -66,7 +134,14 @@ async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
     )
     .await
     .expect_err("a turn with an unconfirmed handoff must fail before sampling");
-    assert!(error.to_string().contains("accept realtime handoff"));
+    assert!(
+        error.to_string().contains("accept realtime handoff"),
+        "unexpected turn error: {error}"
+    );
+    assert_eq!(
+        InputOrigin::for_tools(&turn_context),
+        NativeRealtimeOrigin::Typed
+    );
 
     let sibling = ResponseItemId::for_admitted_user_input(sibling_id);
     let voice = ResponseItemId::for_admitted_user_input(handoff.id);
@@ -77,6 +152,151 @@ async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
         .filter(|id| *id == &sibling || *id == &voice)
         .collect();
     assert_eq!(recorded, vec![&sibling]);
+}
+
+#[tokio::test]
+async fn agent_mail_clears_native_realtime_origin() {
+    use codex_protocol::AgentPath;
+    use codex_protocol::protocol::InterAgentCommunication;
+
+    let (session, turn) = make_session_and_context().await;
+    InputOrigin::Accepted(NativeRealtimeOrigin::Voice {
+        media_call_id: "rtc_a".to_owned(),
+    })
+    .record(&turn);
+    let mail = InterAgentCommunication::new(
+        AgentPath::root().join("worker").unwrap(),
+        AgentPath::root(),
+        Vec::new(),
+        "Follow up tomorrow.".to_owned(),
+        /*trigger_turn*/ false,
+    );
+    session
+        .record_inter_agent_communication(&turn, turn.model_info(), mail)
+        .await;
+    assert_eq!(
+        InputOrigin::for_tools(&turn),
+        NativeRealtimeOrigin::Ambiguous,
+    );
+}
+
+/// Additional input from the same call keeps the origin. Mixing two calls
+/// irreversibly invalidates that origin, even if the first call speaks again.
+#[tokio::test]
+async fn accepted_native_realtime_origin_cannot_switch_voice_sessions() {
+    let (session, turn_context) = make_session_and_context().await;
+    let session = Arc::new(session);
+    let turn_context = Arc::new(turn_context);
+    let model_info = &turn_context.initial_settings.model_info;
+    let voice = NativeRealtimeOrigin::Voice {
+        media_call_id: "rtc_a".to_owned(),
+    };
+    let other = NativeRealtimeOrigin::Voice {
+        media_call_id: "rtc_b".to_owned(),
+    };
+    for (origin, expected) in [
+        (voice.clone(), voice.clone()),
+        (voice.clone(), voice.clone()),
+        (other, NativeRealtimeOrigin::Ambiguous),
+        (voice, NativeRealtimeOrigin::Ambiguous),
+    ] {
+        record_pending_input(
+            &session,
+            &turn_context,
+            model_info,
+            TurnInput::UserInput {
+                content: vec![ResolvedUserInput::text("prompt".to_owned())],
+                client_id: None,
+                metadata: UserInputMetadata {
+                    native_realtime_origin: origin,
+                    ..Default::default()
+                },
+            },
+            Vec::new(),
+            PersistContext::SteeredUserInput,
+        )
+        .await
+        .unwrap();
+        assert_eq!(InputOrigin::for_tools(&turn_context), expected);
+    }
+}
+
+/// Speech can reach history before the initial handoff and between attempts.
+#[tokio::test]
+async fn realtime_sampling_pairs_history_with_confirmed_input() {
+    let (session, turn) = make_session_and_context().await;
+    let transcript = async |call: &str, text: &str| {
+        let item =
+            session.response_item_from_user_input(&[ResolvedUserInput::text(text.to_owned())]);
+        session
+            .record_input_item(
+                &turn,
+                turn.model_info(),
+                codex_history::ResponseItemEnvelope::new(item),
+                InputOrigin::transcript(Some(call)),
+            )
+            .await
+            .unwrap();
+    };
+    transcript("rtc_a", "today").await;
+    let unconfirmed = SamplingInput::capture(&session, &turn).await;
+    let voice = NativeRealtimeOrigin::Voice {
+        media_call_id: "rtc_a".to_owned(),
+    };
+    session
+        .record_user_prompt_and_emit_turn_item(
+            &turn,
+            turn.model_info(),
+            &[ResolvedUserInput::text("request".to_owned())],
+            /*client_id*/ None,
+            UserInputMetadata {
+                native_realtime_origin: voice.clone(),
+                ..Default::default()
+            },
+            PersistContext::Standard,
+        )
+        .await
+        .unwrap();
+    let initial = SamplingInput::capture(&session, &turn).await;
+    transcript("rtc_b", "tomorrow").await;
+    let retry = SamplingInput::capture(&session, &turn).await;
+
+    for (snapshot, expected_text, expected_origin) in [
+        (unconfirmed, vec!["today"], NativeRealtimeOrigin::Ambiguous),
+        (initial, vec!["today", "request"], voice),
+        (
+            retry,
+            vec!["today", "request", "tomorrow"],
+            NativeRealtimeOrigin::Ambiguous,
+        ),
+    ] {
+        let prompt = snapshot
+            .history
+            .for_prompt(
+                &turn.model_info().input_modalities,
+                session.services.image_store.as_ref(),
+            )
+            .await;
+        assert_eq!(legacy_notify_input_messages(&prompt), expected_text);
+        assert_eq!(snapshot.native_realtime_origin, expected_origin);
+    }
+}
+
+#[tokio::test]
+async fn realtime_handoff_cannot_confirm_mixed_or_unknown_early_speech() {
+    for conflicting in [Some("rtc_b"), None] {
+        let (_, turn) = make_session_and_context().await;
+        InputOrigin::transcript(Some("rtc_a")).record(&turn);
+        InputOrigin::transcript(conflicting).record(&turn);
+        InputOrigin::Accepted(NativeRealtimeOrigin::Voice {
+            media_call_id: "rtc_a".to_owned(),
+        })
+        .record(&turn);
+        assert_eq!(
+            InputOrigin::for_tools(&turn),
+            NativeRealtimeOrigin::Ambiguous
+        );
+    }
 }
 
 struct RewriteAgentMessageContributor;

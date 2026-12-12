@@ -181,6 +181,7 @@ fn model_provider_from_proto(
         name: provider.name,
         base_url: provider.base_url,
         model_catalog_url: provider.model_catalog_url.map(Into::into),
+        usage_url: provider.usage_url.map(Into::into),
         env_key: provider.env_key,
         env_key_instructions: provider.env_key_instructions,
         experimental_bearer_token: provider.experimental_bearer_token.map(Into::into),
@@ -233,6 +234,7 @@ fn model_provider_to_proto(
         name,
         base_url,
         model_catalog_url,
+        usage_url,
         env_key,
         env_key_instructions,
         experimental_bearer_token,
@@ -264,6 +266,7 @@ fn model_provider_to_proto(
         name,
         base_url,
         model_catalog_url: model_catalog_url.map(RedactedString::into_inner),
+        usage_url: usage_url.map(RedactedString::into_inner),
         credential_file: credential_file.map(|path| path.to_string_lossy().into_owned()),
         env_key,
         env_key_instructions,
@@ -509,9 +512,9 @@ mod tests {
     }
 
     #[test]
-    fn model_provider_preserves_released_wire_ids_with_vertex_fields() {
-        // Fields 18 through 21 were already released by this fork. Vertex fields
-        // must not reinterpret the existing developer-role flag, budget or URL.
+    fn model_provider_preserves_released_wire_ids_with_usage_url() {
+        // The usage endpoint must not replace the already released credential-file
+        // field or reinterpret any of the other existing wire fields.
         let encoded = [
             0x90, 0x01, 0x01, // 18: supports_developer_role
             0x98, 0x01, 0x01, // 19: supports_standalone_web_search
@@ -520,6 +523,7 @@ mod tests {
             0xb2, 0x01, 0x01, b'p', // 22: project_id
             0xba, 0x01, 0x01, b'l', // 23: location
             0xc2, 0x01, 0x01, b'f', // 24: credential_file
+            0xd2, 0x01, 0x01, b'u', // 26: usage_url
         ];
         let decoded = <proto::ModelProvider as prost::Message>::decode(encoded.as_slice())
             .expect("decode released and new provider fields");
@@ -530,6 +534,7 @@ mod tests {
         assert_eq!(decoded.project_id.as_deref(), Some("p"));
         assert_eq!(decoded.location.as_deref(), Some("l"));
         assert_eq!(decoded.credential_file.as_deref(), Some("f"));
+        assert_eq!(decoded.usage_url.as_deref(), Some("u"));
         assert_eq!(prost::Message::encode_to_vec(&decoded), encoded);
     }
 
@@ -570,9 +575,10 @@ mod tests {
     }
 
     #[test]
-    fn model_provider_proto_defaults_standalone_web_search_to_false() {
+    fn model_provider_proto_defaults_missing_fields() {
         let expected = ModelProviderInfo {
             supports_standalone_web_search: false,
+            usage_url: None,
             ..expected_provider()
         };
         let proto = model_provider_to_proto("local", expected.clone());
@@ -597,6 +603,7 @@ mod tests {
                             model_catalog_url: Some(
                                 "http://127.0.0.1:8061/api/codex/models".to_string(),
                             ),
+                            usage_url: Some("http://127.0.0.1:8061/api/codex/usage/me".to_string()),
                             capabilities: Some(proto::ModelProviderCapabilities {
                                 cyber_access_programs: Some(true),
                             }),
@@ -676,6 +683,7 @@ mod tests {
             name: "Local".to_string(),
             base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
             model_catalog_url: Some("http://127.0.0.1:8061/api/codex/models".into()),
+            usage_url: Some("http://127.0.0.1:8061/api/codex/usage/me".into()),
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,

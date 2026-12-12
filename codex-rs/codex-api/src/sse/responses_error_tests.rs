@@ -9,6 +9,7 @@ use crate::error::ApiError;
 use bytes::Bytes;
 use codex_client::StreamResponse;
 use codex_http_client::RetryAfter;
+use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::CodexErrorInfo;
 use futures::StreamExt;
@@ -31,6 +32,8 @@ async fn invalid_tool_schema_is_terminal_even_when_sse_has_started() {
         json!({"type": "response.error", "error": null, "code": "invalid_request_error", "message": message}),
         json!({"error": error}),
         json!({"type": "response.failed", "response": {"error": error}}),
+        json!({"type": "error", "error": {"type": "invalid_request_error", "code": "provider_extension", "message": message}}),
+        json!({"type": "response.failed", "response": {"error": {"type": "invalid_request_error", "code": "provider_extension", "message": message, "plan_type": 42}}}),
     ] {
         let completed = json!({"type": "response.completed", "response": {"id": "later"}});
         let bytes = stream::iter([Ok(Bytes::from(format!(
@@ -98,18 +101,53 @@ fn generic_invalid_request_type_preserves_specific_error_codes() {
 
 #[test]
 fn audio_validation_codes_map_to_non_retryable_audio_input_errors_on_all_transports() {
-    for code in [
-        "audio_too_large",
-        "audio_too_short",
-        "invalid_audio",
-        "invalid_audio_data",
-        "invalid_audio_format",
-        "missing_audio_sample_rate",
+    use AudioInputErrorKind::*;
+    let combined = "The combined audio input is too large.";
+    for (code, message, expected) in [
+        ("audio_too_large", combined, CombinedTooLarge),
+        (
+            "audio_too_large",
+            "The audio input is too long.",
+            RecordingTooLong,
+        ),
+        (
+            "audio_too_large",
+            "The audio input is too large.",
+            Recording,
+        ),
+        (
+            "audio_too_large",
+            "Audio duration 1260.01 exceeds maximum duration of 1200.0.",
+            RecordingTooLong,
+        ),
+        (
+            "audio_too_large",
+            "Audio must be less than 100.0 MB in size.",
+            Recording,
+        ),
+        (
+            "audio_too_large",
+            "Audio duration unknown exceeds maximum duration of 1200.0.",
+            UnknownSizeLimit,
+        ),
+        (
+            "audio_too_large",
+            "The combined audio input is too large. Retry later.",
+            UnknownSizeLimit,
+        ),
+        ("audio_too_large", "Invalid recording.", UnknownSizeLimit),
+        ("invalid_audio", combined, Recording),
+        ("audio_too_short", "Invalid recording.", Recording),
+        ("invalid_audio", "Invalid recording.", Recording),
+        ("invalid_audio_data", "Invalid recording.", Recording),
+        ("invalid_audio_format", "Invalid recording.", Recording),
+        ("missing_audio_sample_rate", "Invalid recording.", Recording),
     ] {
         let detail = json!({
             "type": "invalid_request_error",
             "code": code,
-            "message": "Invalid recording."
+            "message": message,
+            "param": "input"
         });
         let http_error = map_api_error(crate::error::ApiError::Transport(
             crate::TransportError::Http {
@@ -132,11 +170,14 @@ fn audio_validation_codes_map_to_non_retryable_audio_input_errors_on_all_transpo
         }
         for error in errors {
             assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
-            assert!(matches!(
-                error.details(),
-                codex_protocol::error::CodexErrorDetails::InvalidAudioInput { .. }
-            ));
-            assert_eq!(error.to_string(), "Invalid recording.");
+            assert!(
+                matches!(
+                    error.details(),
+                    codex_protocol::error::CodexErrorDetails::InvalidAudioInput { kind, .. } if *kind == expected
+                ),
+                "{code} / {message}: {error:?}"
+            );
+            assert_eq!(error.to_string(), message);
         }
     }
 }
@@ -446,7 +487,7 @@ async fn terminal_codes_exit_keep_open_sse_in_all_error_event_forms() {
                 (
                     "audio_too_large",
                     ApiError::InvalidAudioInput {
-                        per_recording: false,
+                        kind: AudioInputErrorKind::UnknownSizeLimit,
                         ..
                     },
                 )
@@ -457,7 +498,7 @@ async fn terminal_codes_exit_keep_open_sse_in_all_error_event_forms() {
                     | "invalid_audio_format"
                     | "missing_audio_sample_rate",
                     ApiError::InvalidAudioInput {
-                        per_recording: true,
+                        kind: AudioInputErrorKind::Recording,
                         ..
                     },
                 )

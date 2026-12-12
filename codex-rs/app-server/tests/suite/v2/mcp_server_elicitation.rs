@@ -233,9 +233,8 @@ async fn mcp_server_legacy_sep1034_elicitation_defaults_round_trip() -> Result<(
 
     assert_eq!(message, ELICITATION_MESSAGE);
     assert_eq!(serde_json::to_value(requested_schema)?, sep1034_schema());
-    fixture
-        .accept(request_id.clone(), sep1034_defaults())
-        .await?;
+    // The MCP client must fill the omitted optional values before replying.
+    fixture.accept(request_id.clone(), json!({})).await?;
     fixture.finish(request_id, "legacy defaults accepted").await
 }
 
@@ -1390,12 +1389,15 @@ fn openai_elicitation_form_schema() -> Value {
     })
 }
 
+const REFERENCE: i64 = 9_007_199_254_740_993;
+
 fn sep1034_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "name": {"type": "string", "default": "John Doe"},
             "age": {"type": "integer", "default": 30},
+            "reference": {"type": "integer", "minimum": REFERENCE, "maximum": REFERENCE, "default": REFERENCE},
             "score": {"type": "number", "default": 95.5},
             "status": {
                 "type": "string",
@@ -1412,6 +1414,7 @@ fn sep1034_defaults() -> Value {
     json!({
         "name": "John Doe",
         "age": 30,
+        "reference": REFERENCE,
         "score": 95.5,
         "status": "active",
         "verified": true,

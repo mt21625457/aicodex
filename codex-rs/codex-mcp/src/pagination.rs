@@ -7,7 +7,10 @@ use anyhow::anyhow;
 use rmcp::model::PaginatedRequestParams;
 
 const MAX_MCP_CATALOG_PAGES: usize = 100;
-pub(crate) const MAX_MCP_CATALOG_ITEMS: usize = 2_048;
+// Ordinary tools share one budget across all pages. Only host-owned Apps
+// registrations can opt into the larger tool catalog in the connection manager.
+pub(crate) const MAX_MCP_CATALOG_ITEMS: usize = 1_024;
+const MAX_MCP_RESOURCE_CATALOG_ITEMS: usize = 2_048;
 pub(crate) const MAX_CODEX_APPS_TOOL_CATALOG_ITEMS: usize = 8_192;
 const MAX_MCP_PAGINATION_CURSOR_BYTES: usize = 64 * 1024;
 const DEFAULT_MCP_PAGINATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -21,7 +24,11 @@ where
     F: FnMut(Option<PaginatedRequestParams>) -> Fut,
     Fut: Future<Output = Result<(Vec<T>, Option<String>)>>,
 {
-    collect_paginated_with_limit(method, overall_timeout, MAX_MCP_CATALOG_ITEMS, fetch).await
+    let max_items = match method {
+        "resources/list" | "resources/templates/list" => MAX_MCP_RESOURCE_CATALOG_ITEMS,
+        _ => MAX_MCP_CATALOG_ITEMS,
+    };
+    collect_paginated_with_limit(method, overall_timeout, max_items, fetch).await
 }
 
 pub(crate) async fn collect_paginated_with_limit<T, F, Fut>(

@@ -9,6 +9,7 @@ use rmcp::transport::auth::OAuthHttpClient;
 use rmcp::transport::auth::OAuthState;
 use url::Url;
 
+use crate::oauth::scope_upgrade::ScopeUpgrade;
 use crate::oauth::validate_authorization_server_endpoints;
 use crate::oauth_callback::McpOAuthCallbackMode;
 use crate::oauth_callback::append_callback_id_to_redirect_uri;
@@ -38,6 +39,7 @@ pub(crate) async fn start_authorization(
     server_url: &str,
     http_client: Arc<dyn OAuthHttpClient>,
     scopes: &[&str],
+    upgrade: Option<&ScopeUpgrade>,
     redirect_uri: &str,
     callback_id: &str,
     client_registration: McpOAuthClientRegistration,
@@ -48,6 +50,7 @@ pub(crate) async fn start_authorization(
     let metadata = auth_manager.resolve_metadata().await?.metadata;
     validate_authorization_server_endpoints(&metadata)?;
     let authorization_server_issuer = metadata.issuer.clone();
+    let scopes = ScopeUpgrade::scopes(upgrade, authorization_server_issuer.as_deref(), scopes);
     let callback_mode = callback_mode(&metadata)?;
 
     let cimd_advertised = metadata
