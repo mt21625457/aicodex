@@ -547,11 +547,21 @@ impl RolloutItem {
     }
 }
 
+/// 只认宿主记录的不可变 rollout ID，其他版本的未知形状原样保留但不授予继续资格。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ManualInterruptOrigin {
+    Rollout(codex_protocol::RolloutId),
+    Unknown(serde_json::Value),
+}
+
 /// Host-only data saved with a rollout event to support recovery.
 #[derive(Debug, Clone)]
 pub struct RolloutEventMetadata {
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
+    /// 绑定原记录。fork 与 revert 均不能继承前缀中的旧手停操作。
+    pub manual_interrupt_rollout_id: Option<ManualInterruptOrigin>,
 }
 
 impl Serialize for RolloutItem {

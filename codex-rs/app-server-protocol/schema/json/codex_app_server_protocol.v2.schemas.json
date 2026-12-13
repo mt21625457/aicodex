@@ -3896,6 +3896,31 @@
           "type": "object"
         },
         {
+          "description": "Start a successor to the most recent interrupted turn without adding a user message.",
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
+                "turn/continue"
+              ],
+              "title": "Turn/continueRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/TurnContinueParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Turn/continueRequest",
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "$ref": "#/definitions/RequestId"
@@ -26912,6 +26937,39 @@
         "turn"
       ],
       "title": "TurnCompletedNotification",
+      "type": "object"
+    },
+    "TurnContinueParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "description": "Continue an interrupted task in a new turn without submitting content or changing settings.",
+      "properties": {
+        "expectedPreviousTurnId": {
+          "description": "The most recently started turn must still be this interrupted turn.",
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expectedPreviousTurnId",
+        "threadId"
+      ],
+      "title": "TurnContinueParams",
+      "type": "object"
+    },
+    "TurnContinueResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "turn": {
+          "$ref": "#/definitions/Turn"
+        }
+      },
+      "required": [
+        "turn"
+      ],
+      "title": "TurnContinueResponse",
       "type": "object"
     },
     "TurnDiffUpdatedNotification": {

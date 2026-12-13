@@ -11,6 +11,9 @@ use codex_user_input::ResolvedUserInput;
 use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::oneshot;
 
+/// 已由宿主校验的停止目标，随 Op::Interrupt 在提交队列中传递，不进入模型输入。
+pub(crate) struct ManualInterruptTarget(pub(crate) String);
+
 /// Turn input crosses this queue only after the submitting host has resolved its attachments.
 pub(crate) enum SubmissionOp {
     AttachEnvironment(Box<super::environment_attach::EnvironmentAttach>),

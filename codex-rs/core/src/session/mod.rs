@@ -269,6 +269,7 @@ mod daemon_recovery;
 mod environment;
 mod environment_attach;
 mod executor_discovery;
+mod manual_continuation;
 pub(crate) use executor_discovery::ExecutorDiscovery;
 pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
@@ -2227,6 +2228,14 @@ impl Session {
                 guardian_history.as_ref(),
                 reviewer_compaction_hash.as_deref(),
             );
+            state.last_manually_interrupted_turn_id = last_started_turn_id
+                .as_ref()
+                .filter(|id| {
+                    state.manual_continuation_rollout_id.is_some_and(|owner| {
+                        manual_continuation::restore(owner, Some(id.as_str()), rollout_items)
+                    })
+                })
+                .cloned();
             state.last_started_turn_id = last_started_turn_id;
             state.turn_attribution = turn_attribution;
             state.restored_turn_routing = restored_turn_routing;
@@ -3014,7 +3023,10 @@ impl Session {
                 .extend_rejected_audio_file_ids(file_ids.iter().cloned());
             Some(RolloutEventMetadata {
                 rejected_audio_file_ids: file_ids,
+                manual_interrupt_rollout_id: None,
             })
+        } else if let EventMsg::TurnAborted(aborted) = &msg {
+            self.manual_interrupt_metadata(turn_context, aborted).await
         } else {
             None
         };

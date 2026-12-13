@@ -693,6 +693,8 @@ export type { TranscriptMetadata } from "./TranscriptMetadata";
 export type { TrustedContacts } from "./TrustedContacts";
 export type { Turn } from "./Turn";
 export type { TurnCompletedNotification } from "./TurnCompletedNotification";
+export type { TurnContinueParams } from "./TurnContinueParams";
+export type { TurnContinueResponse } from "./TurnContinueResponse";
 export type { TurnDiffUpdatedNotification } from "./TurnDiffUpdatedNotification";
 export type { TurnEnvironmentParams } from "./TurnEnvironmentParams";
 export type { TurnError } from "./TurnError";

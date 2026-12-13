@@ -755,8 +755,14 @@ impl Session {
         reason: TurnAbortReason,
         error: Option<ErrorEvent>,
     ) -> bool {
-        self.abort_turn_if_active_with_publication(turn_id, reason, error, std::future::ready(()))
-            .await
+        self.abort_turn_if_active_with_publication(
+            turn_id,
+            reason,
+            error,
+            /*manual_interrupt*/ false,
+            std::future::ready(()),
+        )
+        .await
     }
 
     /// Signal the matching task before waiting for an item that must precede TurnAborted.
@@ -766,6 +772,7 @@ impl Session {
         turn_id: &str,
         reason: TurnAbortReason,
         error: Option<ErrorEvent>,
+        manual_interrupt: bool,
         publication: impl Future<Output = ()>,
     ) -> bool {
         let active_turn = self.take_named_active_turn(turn_id, &reason).await;
@@ -774,6 +781,9 @@ impl Session {
             return false;
         };
 
+        if manual_interrupt {
+            active_turn.mark_manual_interrupt();
+        }
         self.finish_turn_abort(
             active_turn,
             reason,

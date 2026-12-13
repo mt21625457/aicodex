@@ -263,6 +263,8 @@ pub enum TurnInputMode {
     /// Start an internal continuation when idle.
     /// Reject if another task has started since the expected previous turn.
     ContinueIfIdle { expected_previous_turn_id: String },
+    /// 用户手动继续。仅接受同一线程最后一个显式中断的普通回合，无输入、无引导。
+    ContinueInterruptedIfIdle { expected_previous_turn_id: String },
     /// Steer only if this exact turn is active.
     Steer { expected_turn_id: String },
 }

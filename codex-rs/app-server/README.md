@@ -241,6 +241,7 @@ Example with notification opt-out:
 - `thread/rollback` — deprecated and will be removed soon. Drop the last N turns from the agent’s in-memory context and persist a rollback marker in the rollout so future resumes see the pruned history; returns the updated `thread` (with `turns` populated) on success. Paginated threads do not support rollback. Parent-owned Multi-Agent V2 subagents reject direct rollback requests.
 - `thread/revert` — replace a loaded paginated thread's durable history with the prefix strictly before `beforeTurnId` while preserving its thread id and resolved multi-agent version across reloads. The operation interrupts an active turn if needed, leaves older rollout files immutable, reloads the thread, returns updated thread metadata with empty `turns` plus pagination cursors, and emits `thread/reverted`. It does not revert local file changes. Parent-owned Multi-Agent V2 subagents reject direct revert requests.
 - `turn/start` — add user input or a named standalone function-call output to a thread and begin Codex generation; responds with the initial `turn` object and streams `turn/started`, `item/*`, and `turn/completed` notifications. For standalone outputs, provide `toolOutput` with an empty `input` array. Optional `turnTrigger` classifies who or what started a new turn and is sent as `turn_trigger` in Responses request metadata; it is ignored if the request steers an active turn. `clientUserMessageId` is optional; when supplied, the corresponding `userMessage` item echoes it as `clientId`. Experimental `runtimeWorkspaceRoots` supplies the default roots for newly resolved environment selections. Explicit `environments[].runtimeWorkspaceRoots` override that fallback with environment-native absolute paths. Prefer experimental `permissions` profile selection by id for permission overrides; the legacy `sandboxPolicy` field is still accepted but cannot be combined with `permissions`. For `collaborationMode`, `settings.developer_instructions: null` means "use built-in instructions for the selected mode". Deprecated experimental `multiAgentMode` is ignored; Ultra reasoning effort selects proactive behavior. Parent-owned Multi-Agent V2 subagents reject direct turns.
+- `turn/continue` — start a new turn from the latest interrupted turn without a new user message. Check `initialize.result.supportsTurnContinuation` before use.
 - `turn/startIfIdle` — experimental. Accepts the same parameters and returns the same turn object as `turn/start`. An active or pending turn causes the server to reject the request without submitting its input. Remote `exec` uses this method and requires a server that supports it.
 - `thread/inject_items` — append raw Responses API items to a loaded thread’s model-visible history without starting a turn; returns `{}` on success. Parent-owned Multi-Agent V2 subagents reject direct item injection.
 - `turn/settings/update` — experimental; publish a reviewer or model-settings patch to the exact live task identified by `threadId` and `turnId`, regardless of task kind. Model-settings updates require `step_model_switching`; reviewer-only updates do not. Returns `status: "applied"` or `status: "targetUnavailable"`, or a request error if rejected. Future-thread settings and already captured steps are unchanged. Parent-owned Multi-Agent V2 subagents reject direct settings updates.
@@ -1415,6 +1416,35 @@ You can cancel a running Turn with `turn/interrupt`.
 ```
 
 The server requests cancellation of the active turn, then emits a `turn/completed` event with `status: "interrupted"`. This does not terminate background terminals; use `thread/backgroundTerminals/clean` when you explicitly want to stop those shells. Rely on the `turn/completed` event to know when turn interruption has finished.
+
+### Example: Continue an interrupted turn
+
+When the user chooses Continue, use the ID from the interrupted `turn/completed` notification.
+If the thread is unloaded, call `thread/resume` first. Only send this method on connections
+where the initialize result includes `supportsTurnContinuation: true`.
+
+```json
+{ "method": "turn/continue", "id": 32, "params": {
+    "threadId": "thr_123",
+    "expectedPreviousTurnId": "turn_456"
+} }
+```
+
+The result contains a new `turn` with a distinct ID. Listen for the usual turn lifecycle
+notifications before sending the request. The previous turn stays interrupted. The server reuses thread settings, including
+Plan mode, and samples from existing history without adding a `userMessage`. Only the two IDs
+are accepted. No input, client message ID, or settings overrides are allowed.
+
+Only an explicitly interrupted regular turn on this same thread is eligible. An automatic
+shutdown, an interrupted turn inherited by a fork, and legacy history with no record of the
+interrupt source do not qualify. Older histories remain readable. An eligible interruption
+recorded by a supporting server can be continued after a cold resume.
+
+The server checks the previous turn and reserves the idle thread atomically. Error `-32600`
+includes `data.reason` of `turnNotContinuable` for an ineligible or stale turn, `threadBusy`
+for active or pending work, or `serverShuttingDown` for shutdown. Refresh the thread after a
+rejection or lost response before deciding whether to offer Continue again. Never replay the
+request as a user prompt.
 
 ### Example: Clean background terminals
 

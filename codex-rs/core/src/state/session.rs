@@ -104,6 +104,10 @@ pub(crate) struct SessionState {
     /// Latest task admitted in this runtime, retained across completion and history edits.
     /// Cleared by standalone settings changes to invalidate pending continuation.
     pub(crate) last_started_turn_id: Option<String>,
+    /// 仅手停普通任务的终态可授权。修改线程设置不算新任务，显式继续使用最新设置。
+    pub(crate) last_manually_interrupted_turn_id: Option<String>,
+    /// 本次会话持有的不可变记录。无本地记录时，只允许在当前会话内手动继续。
+    pub(crate) manual_continuation_rollout_id: Option<codex_protocol::RolloutId>,
     /// Latest regular turn, retained across completion, settings changes, and compaction.
     pub(crate) turn_attribution: Option<TurnAttribution>,
     /// Explicit namespaces from the recovered turn's own rollout record.
@@ -162,6 +166,8 @@ impl SessionState {
             mcp_dependency_prompted: HashSet::new(),
             previous_turn_settings: None,
             last_started_turn_id: None,
+            last_manually_interrupted_turn_id: None,
+            manual_continuation_rollout_id: None,
             turn_attribution: None,
             restored_turn_routing: None,
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),

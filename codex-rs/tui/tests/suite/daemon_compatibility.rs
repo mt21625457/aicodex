@@ -68,6 +68,7 @@ impl FeatureOverride {
             codex_home: home.path().try_into()?,
             platform_family: std::env::consts::FAMILY.into(),
             platform_os: std::env::consts::OS.into(),
+            supports_turn_continuation: false,
         };
         let server = tokio::spawn(async move {
             let mut socket = loop {

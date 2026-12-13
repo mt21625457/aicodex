@@ -1830,6 +1830,9 @@ impl Session {
                     retention,
                 ),
             );
+            // revert 保留线程 ID，但会切换写入记录；复用已解析的宿主路径绑定继续资格。
+            state.manual_continuation_rollout_id =
+                rollout_path.as_deref().and_then(codex_rollout::rollout_id_from_path);
             state
                 .history
                 .attach_guardian_evidence_changes(Arc::downgrade(&guardian_evidence));

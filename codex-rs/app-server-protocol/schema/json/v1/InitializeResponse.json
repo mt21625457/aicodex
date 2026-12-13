@@ -23,6 +23,10 @@
       "description": "Operating system for the running app-server target, for example `\"macos\"`, `\"linux\"`, or `\"windows\"`.",
       "type": "string"
     },
+    "supportsTurnContinuation": {
+      "description": "Supports `turn/continue` with an interrupted-turn precondition. Older servers omit this.",
+      "type": "boolean"
+    },
     "userAgent": {
       "type": "string"
     }

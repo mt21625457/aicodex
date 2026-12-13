@@ -1,0 +1,20 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "description": "Continue an interrupted task in a new turn without submitting content or changing settings.",
+  "properties": {
+    "expectedPreviousTurnId": {
+      "description": "The most recently started turn must still be this interrupted turn.",
+      "type": "string"
+    },
+    "threadId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "expectedPreviousTurnId",
+    "threadId"
+  ],
+  "title": "TurnContinueParams",
+  "type": "object"
+}

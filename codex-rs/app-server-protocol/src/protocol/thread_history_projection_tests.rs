@@ -110,6 +110,7 @@ fn projects_failed_turn_completion_as_snapshot() {
         }),
         metadata: Some(RolloutEventMetadata {
             rejected_audio_file_ids: vec!["file_rejected".into()],
+            manual_interrupt_rollout_id: None,
         }),
     });
 

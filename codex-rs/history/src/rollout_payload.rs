@@ -88,6 +88,10 @@ pub(super) enum RolloutItemWire<'a> {
     EventMsg {
         #[schemars(with = "EventMsg")]
         payload: RolloutEventPayload<'a>,
+        // 旧版本忽略这个宿主字段。遇到未来非字符串取值时保留事件，拒绝授予继续资格。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        manual_interrupt_rollout_id: Option<super::ManualInterruptOrigin>,
     },
     RealtimeItem {
         payload: Cow<'a, RealtimeItem>,
@@ -388,6 +392,9 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
                 payload: Cow::Borrowed(payload),
             },
             RolloutItem::EventMsg { event, metadata } => Self::EventMsg {
+                manual_interrupt_rollout_id: metadata
+                    .as_ref()
+                    .and_then(|value| value.manual_interrupt_rollout_id.clone()),
                 payload: RolloutEventPayload {
                     event: Cow::Borrowed(event),
                     rejected_audio_file_ids: Cow::Borrowed(
@@ -484,14 +491,21 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
             RolloutItemWire::SecurityRiskScore { payload } => {
                 Self::SecurityRiskScore(payload.into_owned())
             }
-            RolloutItemWire::EventMsg { payload } => Self::EventMsg {
-                event: payload.event.into_owned(),
-                metadata: (!payload.rejected_audio_file_ids.is_empty()).then(|| {
-                    RolloutEventMetadata {
-                        rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
-                    }
-                }),
-            },
+            RolloutItemWire::EventMsg {
+                payload,
+                manual_interrupt_rollout_id,
+            } => {
+                let metadata = (!payload.rejected_audio_file_ids.is_empty()
+                    || manual_interrupt_rollout_id.is_some())
+                .then(|| RolloutEventMetadata {
+                    rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
+                    manual_interrupt_rollout_id,
+                });
+                Self::EventMsg {
+                    event: payload.event.into_owned(),
+                    metadata,
+                }
+            }
             RolloutItemWire::RealtimeItem { payload } => Self::RealtimeItem(payload.into_owned()),
         }
     }

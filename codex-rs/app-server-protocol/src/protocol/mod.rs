@@ -8,6 +8,8 @@ mod mappers;
 mod serde_helpers;
 pub mod thread_history;
 pub mod thread_history_projection;
+#[cfg(test)]
+mod turn_continuation_tests;
 mod turn_items_view;
 pub mod v1;
 pub mod v2;

@@ -85,6 +85,9 @@ pub struct InitializeResponse {
     /// Operating system for the running app-server target, for example
     /// `"macos"`, `"linux"`, or `"windows"`.
     pub platform_os: String,
+    /// Supports `turn/continue` with an interrupted-turn precondition. Older servers omit this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_turn_continuation: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

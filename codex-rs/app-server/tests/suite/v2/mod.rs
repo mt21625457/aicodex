@@ -191,6 +191,7 @@ mod thread_turn_metadata;
 mod thread_unarchive;
 mod thread_unload;
 mod thread_unsubscribe;
+mod turn_continue;
 mod turn_cost_otel;
 mod turn_interrupt;
 mod turn_settings_update;

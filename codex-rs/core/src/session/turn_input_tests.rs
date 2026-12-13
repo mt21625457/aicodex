@@ -253,6 +253,155 @@ async fn saved_message_wake_checks_the_last_started_turn_during_admission() {
     }
 }
 
+/// 同样的 Interrupted 终态也用于关闭和扩展中断；仅手动中断普通任务授予继续资格。
+#[test_case(TaskKind::Regular, false; "shutdown_abort_is_not_an_explicit_stop")]
+#[test_case(TaskKind::Review, true; "stopping_a_review_does_not_authorize_sampling")]
+#[test_case(TaskKind::Compact, true; "stopping_compaction_does_not_authorize_sampling")]
+#[test_case(TaskKind::Regular, true; "manual_stop_allows_exactly_one_plan_continuation")]
+#[tokio::test]
+async fn manual_continuation_requires_an_explicit_stop(kind: TaskKind, manual: bool) {
+    let (session, turn, _rx) = make_session_and_context_with_rx().await;
+    let target = crate::session::submission::ManualInterruptTarget(turn.sub_id.clone());
+    let mode = TurnInputMode::ContinueInterruptedIfIdle {
+        expected_previous_turn_id: turn.sub_id.clone(),
+    };
+    session
+        .spawn_task(
+            turn,
+            Vec::new(),
+            NeverEndingTask {
+                kind,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    if manual {
+        crate::session::handlers::interrupt(&session, Some(&target)).await;
+        // 用户手动改设置后，旧的自动唤醒失效，但可以显式继续，且必须遵守新设置。
+        let mut updated = session.collaboration_mode().await;
+        updated.mode = ModeKind::Plan;
+        thread_settings::update(
+            &session,
+            ThreadSettingsOverrides {
+                collaboration_mode: Some(updated),
+                ..Default::default()
+            },
+            /*reply_requested*/ false,
+        )
+        .await
+        .expect("update settings after interrupt");
+        assert_eq!(session.state.lock().await.last_started_turn_id, None);
+    } else {
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    }
+    let result = handle(
+        &session,
+        TurnInputRequest::user_input(vec![]),
+        mode.clone(),
+        "continued".into(),
+    )
+    .await
+    .expect("manual continuation is a typed decision");
+    if manual && kind == TaskKind::Regular {
+        assert!(
+            matches!(result, TurnInputSubmission::Started { ref turn_id, .. } if turn_id == "continued")
+        );
+        assert_eq!(session.collaboration_mode().await.mode, ModeKind::Plan);
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+        let duplicate = handle(
+            &session,
+            TurnInputRequest::user_input(vec![]),
+            mode,
+            "duplicate".into(),
+        )
+        .await
+        .expect("duplicate decision");
+        assert_eq!(
+            duplicate,
+            TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded
+            }
+        );
+    } else {
+        assert_eq!(
+            result,
+            TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded
+            }
+        );
+    }
+    assert!(session.active_turn.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn manual_continuation_rejects_unmarked_interrupt_and_stale_host_target() {
+    let (session, turn, _rx) = make_session_and_context_with_rx().await;
+    let mode = TurnInputMode::ContinueInterruptedIfIdle {
+        expected_previous_turn_id: turn.sub_id.clone(),
+    };
+    session
+        .spawn_task(
+            turn,
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    let stale = crate::session::submission::ManualInterruptTarget("old-target".into());
+    crate::session::handlers::interrupt(&session, Some(&stale)).await;
+    assert!(session.active_turn.lock().await.is_some());
+    // 内部 Op::Interrupt 仍然可以停止任务，但不授予手动续做资格。
+    crate::session::handlers::interrupt(&session, None).await;
+    assert!(session.active_turn.lock().await.is_none());
+    let result = handle(
+        &session,
+        TurnInputRequest::user_input(vec![]),
+        mode,
+        "continued".into(),
+    )
+    .await
+    .expect("unmarked interrupt must not authorize a continuation");
+    assert_eq!(
+        result,
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::Superseded
+        }
+    );
+}
+
+#[tokio::test]
+async fn manual_continuation_cannot_inject_user_text_or_a_client_id() {
+    let (session, _turn, _rx) = make_session_and_context_with_rx().await;
+    for input in [
+        SubmittedTurnInput::UserInput {
+            content: vec![ResolvedUserInput::text("must not submit".into())],
+            client_id: None,
+        },
+        SubmittedTurnInput::UserInput {
+            content: vec![],
+            client_id: Some("not-a-message".into()),
+        },
+    ] {
+        let err = handle(
+            &session,
+            TurnInputRequest::new(input),
+            TurnInputMode::ContinueInterruptedIfIdle {
+                expected_previous_turn_id: "original".into(),
+            },
+            "continued".into(),
+        )
+        .await
+        .expect_err("continuation must take no user input");
+        assert!(matches!(
+            err.details(),
+            CodexErrorDetails::InvalidRequest(_)
+        ));
+        assert!(session.active_turn.lock().await.is_none());
+    }
+}
+
 #[tokio::test]
 async fn recovery_rejects_active_turn_without_injecting_or_applying_settings() {
     let (session, turn_context, _rx) = make_session_and_context_with_rx().await;

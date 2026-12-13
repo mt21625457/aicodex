@@ -82,12 +82,13 @@ enum TurnStartKind {
     User,
     Automatic,
     Recovery,
+    ManualContinuation,
 }
 
 impl TurnStartKind {
     fn permits_mode(self, mode: ModeKind) -> bool {
         match self {
-            Self::User | Self::Recovery => true,
+            Self::User | Self::Recovery | Self::ManualContinuation => true,
             Self::Automatic => mode != ModeKind::Plan,
         }
     }
@@ -198,11 +199,13 @@ impl PreparedTurnInputSettings {
             goal_daybreak: self.goal_daybreak.map(|admission| admission.0.clone()),
         };
         let turn_context = match kind {
-            TurnStartKind::User | TurnStartKind::Recovery => Some(
-                session
-                    .new_turn_with_sub_id(submission_id.clone(), updates, options)
-                    .await?,
-            ),
+            TurnStartKind::User | TurnStartKind::Recovery | TurnStartKind::ManualContinuation => {
+                Some(
+                    session
+                        .new_turn_with_sub_id(submission_id.clone(), updates, options)
+                        .await?,
+                )
+            }
             TurnStartKind::Automatic => {
                 session
                     .new_turn_with_sub_id_if(
@@ -217,7 +220,10 @@ impl PreparedTurnInputSettings {
         let Some((turn_context, settings_snapshot)) = turn_context else {
             return Ok(None);
         };
-        if kind == TurnStartKind::Recovery {
+        if matches!(
+            kind,
+            TurnStartKind::Recovery | TurnStartKind::ManualContinuation
+        ) {
             // Recovered prompts are already in model history, but their live provenance
             // cannot be renewed. A later steer must not reinterpret the recovered input.
             super::InputOrigin::UNKNOWN.record(&turn_context);
@@ -345,6 +351,7 @@ pub(super) async fn admit(
             .try_for_each(AdditionalContextEntry::validate)
             .map_err(|message| CodexErr::InvalidRequest(message.to_owned()))?;
     }
+    let manual_continue = matches!(mode, TurnInputMode::ContinueInterruptedIfIdle { .. });
     let result = match mode {
         TurnInputMode::StartOrSteer => {
             start_or_steer(
@@ -379,8 +386,19 @@ pub(super) async fn admit(
         }
         TurnInputMode::ContinueIfIdle {
             expected_previous_turn_id,
+        }
+        | TurnInputMode::ContinueInterruptedIfIdle {
+            expected_previous_turn_id,
         } => {
             let mut request = request;
+            if manual_continue
+                && !matches!(&request.request.input,
+                SubmittedTurnInput::UserInput { content, client_id: None } if content.is_empty())
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "manual continuation takes no input".into(),
+                ));
+            }
             match &request.request.input {
                 SubmittedTurnInput::ResponseItem(_)
                 | SubmittedTurnInput::AnnotatedResponseItem(_) => {
@@ -388,6 +406,14 @@ pub(super) async fn admit(
                 }
                 SubmittedTurnInput::UserInput { content, .. } if content.is_empty() => {
                     request.request.start = session.agent_message_wake_options().await;
+                    if manual_continue {
+                        request.request.start.turn_trigger = Some("manual_continuation".into());
+                        request
+                            .request
+                            .start
+                            .root_turn_id
+                            .get_or_insert_with(|| expected_previous_turn_id.clone());
+                    }
                 }
                 SubmittedTurnInput::UserInput { .. }
                 | SubmittedTurnInput::InterAgentCommunication(_) => {
@@ -401,7 +427,11 @@ pub(super) async fn admit(
                 session,
                 request,
                 submission_id,
-                TurnStartKind::Recovery,
+                if manual_continue {
+                    TurnStartKind::ManualContinuation
+                } else {
+                    TurnStartKind::Recovery
+                },
                 Some(expected_previous_turn_id),
                 realtime_admission,
                 /*goal_daybreak*/ None,
@@ -704,11 +734,16 @@ async fn start_if_idle(
         let mut active_turn = session.active_turn.lock().await;
         if let Some(expected) = expected_previous_turn_id {
             let state = session.state.lock().await;
+            // 设置更新使自动唤醒失效，但不改变用户手停的目标。仅空闲时检查手停资格，
+            // 与活动槽预留共用临界区；运行中的同一回合仍由下方 NotIdle 区分。
+            let previous = if kind == TurnStartKind::ManualContinuation && active_turn.is_none() {
+                state.last_manually_interrupted_turn_id.as_ref()
+            } else {
+                state.last_started_turn_id.as_ref()
+            };
             // A registered successor already owns this work, even if it is still running.
             // An unregistered reservation can still fail to start and must be retried.
-            if state.last_started_turn_id.as_ref() != Some(&expected)
-                && (state.last_started_turn_id.is_some() || active_turn.is_none())
-            {
+            if previous != Some(&expected) && (previous.is_some() || active_turn.is_none()) {
                 return Ok(TurnInputSubmission::NotSubmitted {
                     reason: NotSubmittedReason::Superseded,
                 });
@@ -793,7 +828,7 @@ async fn start_if_idle(
                 .await,
             );
         }
-        TurnStartKind::Automatic | TurnStartKind::Recovery => {
+        TurnStartKind::Automatic | TurnStartKind::Recovery | TurnStartKind::ManualContinuation => {
             // Empty automatic user input resumes sampling without a new message.
             if !matches!(&input, SubmittedTurnInput::UserInput { .. }) {
                 // Automatic turns drain their queued input before sampling. Keep the
@@ -934,6 +969,7 @@ impl Session {
     ) {
         let mut state = self.state.lock().await;
         state.last_started_turn_id = Some(turn_id.to_owned());
+        state.last_manually_interrupted_turn_id = None;
         if let Some(attribution) = attribution {
             state.pending_recorded_mail_sequence = 0;
             state.turn_attribution = Some(attribution);

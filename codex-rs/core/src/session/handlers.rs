@@ -1,5 +1,6 @@
 use super::Submission;
 use super::sampling_interrupt::SamplingInterrupt;
+use super::submission::ManualInterruptTarget;
 use super::submission::SubmissionOp;
 use crate::McpRefreshReason;
 use crate::WithTurnExtensionData;
@@ -141,11 +142,22 @@ impl PendingDeclines {
                     submissions.next().await;
                 }
                 Some(Op::Interrupt) => {
+                    let target = sub
+                        .turn_extension_init
+                        .as_ref()
+                        .and_then(|init| init.get::<ManualInterruptTarget>());
+                    if target
+                        .as_ref()
+                        .is_some_and(|target| target.0 != active_turn_id)
+                    {
+                        break;
+                    }
                     if session
                         .abort_turn_if_active_with_publication(
                             active_turn_id,
                             TurnAbortReason::Interrupted,
                             /*error*/ None,
+                            target.is_some(),
                             self.publish(),
                         )
                         .instrument(submission_dispatch_span(sub))
@@ -162,8 +174,19 @@ impl PendingDeclines {
     }
 }
 
-pub async fn interrupt(sess: &Arc<Session>) {
-    sess.interrupt_task(sess.active_turn.lock().await).await;
+/// 锁内复核手停目标，确保排队时已结束的请求既不能取消继任任务，也不能为它授权。
+pub(super) async fn interrupt(sess: &Arc<Session>, target: Option<&ManualInterruptTarget>) {
+    let active = sess.active_turn.lock().await;
+    if let Some(target) = target {
+        let Some(turn) = active
+            .as_ref()
+            .filter(|turn| turn.turn_id.as_ref() == Some(&target.0))
+        else {
+            return;
+        };
+        turn.mark_manual_interrupt();
+    }
+    sess.interrupt_task(active).await;
 }
 
 pub async fn clean_background_terminals(sess: &Arc<Session>) {
@@ -720,6 +743,7 @@ impl Session {
                     &turn_id,
                     TurnAbortReason::Interrupted,
                     /*error*/ None,
+                    /*manual_interrupt*/ false,
                     pending.resolve_command(&decision),
                 )
                 .await;
@@ -1252,7 +1276,9 @@ pub(super) async fn submission_loop(
             };
             match op {
                 Op::Interrupt => {
-                    interrupt(&sess).await;
+                    let target = sub.turn_extension_init.as_ref()
+                        .and_then(|init| init.get::<ManualInterruptTarget>());
+                    interrupt(&sess, target.as_deref()).await;
                     false
                 }
                 Op::InterruptAgent => {

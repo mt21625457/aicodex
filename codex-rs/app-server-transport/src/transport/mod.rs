@@ -375,6 +375,7 @@ mod tests {
                     codex_home,
                     platform_family: "unix".to_string(),
                     platform_os: "linux".to_string(),
+                    supports_turn_continuation: false,
                 },
             )),
         });

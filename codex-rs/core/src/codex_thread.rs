@@ -776,6 +776,46 @@ impl CodexThread {
         .await
     }
 
+    /// 仅用于宿主已校验的用户手动停止。把目标随同一次中断入队，普通 Op::Interrupt
+    /// （如子任务取消、启动清理）没有这个进程内标记，不能授予用户续做资格。
+    pub async fn interrupt_for_continuation(
+        &self,
+        expected_turn_id: String,
+        trace: Option<W3cTraceContext>,
+    ) -> CodexResult<String> {
+        let mut init = codex_extension_api::ExtensionDataInit::new();
+        init.insert(crate::session::submission::ManualInterruptTarget(
+            expected_turn_id,
+        ));
+        self.io
+            .submit_with_trace(
+                WithTurnExtensionData::new(Op::Interrupt, init),
+                trace,
+                /*parent_turn_id*/ None,
+                /*root_turn_id*/ None,
+                /*residency_guard*/ None,
+                /*message_delivery*/ None,
+            )
+            .await
+    }
+
+    /// 用户点击继续时，以原任务的上下文启动独立回合。由提交循环在空闲预留时
+    /// 核对上轮身份与中断来源，避免检查后被其他客户端抢先启动或插入输入。
+    /// 由 Core 构造无输入请求，调用方只能传入停止目标和追踪信息，不能夹带权限或上下文覆盖。
+    pub async fn continue_interrupted_turn_if_idle(
+        &self,
+        expected_previous_turn_id: String,
+        trace: Option<W3cTraceContext>,
+    ) -> CodexResult<TurnInputSubmission> {
+        self.submit_turn_input_with_mode(
+            TurnInputRequest::user_input(Vec::new()).with_trace(trace),
+            TurnInputMode::ContinueInterruptedIfIdle {
+                expected_previous_turn_id,
+            },
+        )
+        .await
+    }
+
     /// Resumes an interrupted regular turn only when the thread is idle.
     ///
     /// Recovery starts no new user input and preserves the turn ID that was

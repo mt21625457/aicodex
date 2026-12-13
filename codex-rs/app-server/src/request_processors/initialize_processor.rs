@@ -214,6 +214,7 @@ impl InitializeRequestProcessor {
             codex_home,
             platform_family: std::env::consts::FAMILY.to_string(),
             platform_os: std::env::consts::OS.to_string(),
+            supports_turn_continuation: true,
         };
 
         self.outgoing

@@ -1084,6 +1084,7 @@ impl MessageProcessor {
             | ClientRequest::ThreadGuardianReview { .. }
             | ClientRequest::TurnStart { .. }
             | ClientRequest::TurnStartIfIdle { .. }
+            | ClientRequest::TurnContinue { .. }
             | ClientRequest::TurnSteer { .. }
             | ClientRequest::ReviewStart { .. }
             | ClientRequest::ThreadCompactStart { .. }
@@ -1921,6 +1922,15 @@ impl MessageProcessor {
                 self.turn_processor
                     .thread_prepare_approved_plan(&request_id, params)
                     .await
+            }
+            ClientRequest::TurnContinue { params, .. } => {
+                Box::pin(self.turn_processor.turn_continue(
+                    &request_id,
+                    params,
+                    app_server_client_name,
+                    client_version,
+                ))
+                .await
             }
             ClientRequest::TurnSteer { params, .. } => {
                 self.turn_processor.turn_steer(&request_id, params).await

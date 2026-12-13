@@ -654,6 +654,7 @@ impl AnalyticsEventsClient {
             request,
             ClientRequest::TurnStart { .. }
                 | ClientRequest::TurnStartIfIdle { .. }
+                | ClientRequest::TurnContinue { .. }
                 | ClientRequest::TurnSteer { .. }
         ) {
             return;
@@ -918,6 +919,7 @@ impl AnalyticsEventsClient {
                 | ClientResponsePayload::ThreadFork(_)
                 | ClientResponsePayload::TurnStart(_)
                 | ClientResponsePayload::TurnStartIfIdle(_)
+                | ClientResponsePayload::TurnContinue(_)
                 | ClientResponsePayload::TurnSteer(_)
                 | ClientResponsePayload::TurnInterrupt(_)
         ) {

@@ -339,6 +339,23 @@ pub struct TurnStartIfIdleResponse {
     pub turn: Turn,
 }
 
+/// Continue an interrupted task in a new turn without submitting content or changing settings.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct TurnContinueParams {
+    pub thread_id: String,
+    /// The most recently started turn must still be this interrupted turn.
+    pub expected_previous_turn_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnContinueResponse {
+    pub turn: Turn,
+}
+
 #[derive(
     Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi,
 )]

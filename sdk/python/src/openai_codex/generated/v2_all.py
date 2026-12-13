@@ -7213,6 +7213,21 @@ class TrustedContacts(Enum):
     skip = "skip"
 
 
+class TurnContinueParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    expected_previous_turn_id: Annotated[
+        str,
+        Field(
+            alias="expectedPreviousTurnId",
+            description="The most recently started turn must still be this interrupted turn.",
+        ),
+    ]
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
 class TurnDiffUpdatedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -8358,6 +8373,15 @@ class PluginUninstallRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["plugin/uninstall"], Field(title="Plugin/uninstallRequestMethod")]
     params: PluginUninstallParams
+
+
+class TurnContinueRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["turn/continue"], Field(title="Turn/continueRequestMethod")]
+    params: TurnContinueParams
 
 
 class TurnInterruptRequest(BaseModel):
@@ -14111,6 +14135,13 @@ class TurnCompletedNotification(BaseModel):
     turn: Turn
 
 
+class TurnContinueResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    turn: Turn
+
+
 class TurnStartParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -14342,6 +14373,7 @@ class ClientRequest(
         | PluginInstallRequest
         | PluginUninstallRequest
         | TurnStartRequest
+        | TurnContinueRequest
         | TurnSteerRequest
         | TurnInterruptRequest
         | ReviewStartRequest
@@ -14455,6 +14487,7 @@ class ClientRequest(
         | PluginInstallRequest
         | PluginUninstallRequest
         | TurnStartRequest
+        | TurnContinueRequest
         | TurnSteerRequest
         | TurnInterruptRequest
         | ReviewStartRequest

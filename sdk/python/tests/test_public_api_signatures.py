@@ -564,6 +564,7 @@ def test_initialize_metadata_parses_user_agent_shape() -> None:
     parsed = validate_initialize_metadata(payload)
     assert parsed is payload
     assert parsed.userAgent == "codex-cli/1.2.3"
+    assert parsed.supportsTurnContinuation is False
     assert parsed.serverInfo is not None
     assert parsed.serverInfo.name == "codex-cli"
     assert parsed.serverInfo.version == "1.2.3"
@@ -577,11 +578,13 @@ def test_initialize_response_preserves_runtime_home_and_platform_metadata() -> N
             "codexHome": "/tmp/codex-home",
             "platformFamily": "unix",
             "platformOs": "macos",
+            "supportsTurnContinuation": True,
         }
     )
     assert payload.codexHome == "/tmp/codex-home"
     assert payload.platformFamily == "unix"
     assert payload.platformOs == "macos"
+    assert payload.supportsTurnContinuation is True
 
 
 def test_initialize_metadata_requires_non_empty_information() -> None:

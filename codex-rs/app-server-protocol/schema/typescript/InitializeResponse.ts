@@ -17,4 +17,8 @@ platformFamily: string,
  * Operating system for the running app-server target, for example
  * `"macos"`, `"linux"`, or `"windows"`.
  */
-platformOs: string, };
+platformOs: string,
+/**
+ * Supports `turn/continue` with an interrupted-turn precondition. Older servers omit this.
+ */
+supportsTurnContinuation?: boolean, };

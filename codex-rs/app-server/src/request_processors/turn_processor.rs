@@ -35,6 +35,8 @@ use codex_utils_path_uri::PathUri;
 use crate::image_url::REMOTE_IMAGE_URL_ERROR;
 use crate::image_url::is_remote_image_url;
 
+mod continuation;
+
 pub(super) fn validate_user_input_image_urls(
     input: &[V2UserInput],
 ) -> Result<(), JSONRPCErrorError> {
@@ -914,10 +916,23 @@ impl TurnRequestProcessor {
             }
         }
 
-        self.outgoing
-            .record_request_turn_id(&request_id, &turn_id)
+        let turn = self
+            .record_accepted_turn(&request_id, turn_id, root_turn_id)
             .await;
-        let turn = Turn {
+        Ok(TurnStartResponse { turn })
+    }
+
+    /// 启动与继续共享回执格式，仅在 Core 接纳后关联真实回合 ID。
+    async fn record_accepted_turn(
+        &self,
+        request_id: &ConnectionRequestId,
+        turn_id: String,
+        root_turn_id: String,
+    ) -> Turn {
+        self.outgoing
+            .record_request_turn_id(request_id, &turn_id)
+            .await;
+        Turn {
             id: turn_id,
             client_turn_id: None,
             root_turn_id: Some(root_turn_id),
@@ -928,9 +943,7 @@ impl TurnRequestProcessor {
             started_at: None,
             completed_at: None,
             duration_ms: None,
-        };
-
-        Ok(TurnStartResponse { turn })
+        }
     }
 
     async fn build_environment_override(
@@ -1528,7 +1541,7 @@ impl TurnRequestProcessor {
         Ok(TurnSteerResponse { turn_id })
     }
 
-    async fn prepare_realtime_conversation_thread(
+    async fn load_thread_with_listener(
         &self,
         request_id: &ConnectionRequestId,
         thread_id: &str,
@@ -1588,7 +1601,7 @@ impl TurnRequestProcessor {
             }
         }
         let Some((_, thread)) = self
-            .prepare_realtime_conversation_thread(request_id, &params.thread_id)
+            .load_thread_with_listener(request_id, &params.thread_id)
             .await?
         else {
             return Ok(None);
@@ -1655,7 +1668,7 @@ impl TurnRequestProcessor {
         params: ThreadRealtimeAppendAudioParams,
     ) -> Result<Option<ThreadRealtimeAppendAudioResponse>, JSONRPCErrorError> {
         let Some((_, thread)) = self
-            .prepare_realtime_conversation_thread(request_id, &params.thread_id)
+            .load_thread_with_listener(request_id, &params.thread_id)
             .await?
         else {
             return Ok(None);
@@ -1682,7 +1695,7 @@ impl TurnRequestProcessor {
         params: ThreadRealtimeAppendTextParams,
     ) -> Result<Option<ThreadRealtimeAppendTextResponse>, JSONRPCErrorError> {
         let Some((_, thread)) = self
-            .prepare_realtime_conversation_thread(request_id, &params.thread_id)
+            .load_thread_with_listener(request_id, &params.thread_id)
             .await?
         else {
             return Ok(None);
@@ -1710,7 +1723,7 @@ impl TurnRequestProcessor {
         params: ThreadRealtimeAppendSpeechParams,
     ) -> Result<Option<ThreadRealtimeAppendSpeechResponse>, JSONRPCErrorError> {
         let Some((_, thread)) = self
-            .prepare_realtime_conversation_thread(request_id, &params.thread_id)
+            .load_thread_with_listener(request_id, &params.thread_id)
             .await?
         else {
             return Ok(None);
@@ -1735,7 +1748,7 @@ impl TurnRequestProcessor {
         params: ThreadRealtimeStopParams,
     ) -> Result<Option<ThreadRealtimeStopResponse>, JSONRPCErrorError> {
         let Some((_, thread)) = self
-            .prepare_realtime_conversation_thread(request_id, &params.thread_id)
+            .load_thread_with_listener(request_id, &params.thread_id)
             .await?
         else {
             return Ok(None);
@@ -1993,7 +2006,7 @@ impl TurnRequestProcessor {
 
         // Reply when the target completes or aborts.
         let thread_state = self.thread_state_manager.thread_state(thread_uuid).await;
-        let submit_interrupt = {
+        let interrupt_target = {
             let mut thread_state = thread_state.lock().await;
             // Serialize registration with listener shutdown. A handler may also have
             // loaded the old runtime before a replacement listener was installed.
@@ -2045,19 +2058,21 @@ impl TurnRequestProcessor {
             let terminal_turn_id = terminal_turn_id.to_owned();
             thread_state
                 .pending_interrupts
-                .push((terminal_turn_id, request_id.clone()));
-            submit_interrupt
+                .push((terminal_turn_id.clone(), request_id.clone()));
+            submit_interrupt.then_some(terminal_turn_id)
         };
 
         self.outgoing
             .record_request_turn_id(request_id, &turn_id)
             .await;
-        if !submit_interrupt {
+        let Some(target) = interrupt_target else {
             return Ok(None);
-        }
+        };
 
-        match self
-            .submit_core_op(request_id, thread.as_ref(), Op::Interrupt)
+        // 只有明确指定回合的 turn/interrupt 可以授予续做资格。Core 收到请求时必须
+        // 再次核对终态归属，防止排队期间目标结束后错误中断下一轮。
+        match thread
+            .interrupt_for_continuation(target, self.request_trace_context(request_id).await)
             .await
         {
             Ok(_) => Ok(None),

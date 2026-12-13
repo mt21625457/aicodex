@@ -1448,6 +1448,15 @@ impl AnalyticsReducer {
                     }),
                 );
             }
+            ClientRequest::TurnContinue { params, .. } => {
+                self.requests.insert(
+                    (connection_id, request_id),
+                    RequestState::TurnStart(PendingTurnStartState {
+                        thread_id: params.thread_id,
+                        num_input_images: 0,
+                    }),
+                );
+            }
             ClientRequest::TurnSteer { params, .. } => {
                 self.requests.insert(
                     (connection_id, request_id),
@@ -1799,6 +1808,10 @@ impl AnalyticsReducer {
             | ClientResponse::TurnStartIfIdle {
                 request_id,
                 response: codex_app_server_protocol::TurnStartIfIdleResponse { turn },
+            }
+            | ClientResponse::TurnContinue {
+                request_id,
+                response: codex_app_server_protocol::TurnContinueResponse { turn },
             } => {
                 let turn_id = turn.id;
                 let Some(RequestState::TurnStart(pending_request)) =

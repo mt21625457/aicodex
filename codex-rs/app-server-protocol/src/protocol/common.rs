@@ -1174,6 +1174,12 @@ client_request_definitions! {
         serialization: thread_id(params.start.thread_id),
         response: v2::TurnStartIfIdleResponse,
     },
+    #[doc = "Start a successor to the most recent interrupted turn without adding a user message."]
+    TurnContinue => "turn/continue" {
+        params: v2::TurnContinueParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::TurnContinueResponse,
+    },
     #[experimental("turn/settings/update")]
     TurnSettingsUpdate => "turn/settings/update" {
         params: v2::TurnSettingsUpdateParams,
