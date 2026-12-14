@@ -20,7 +20,7 @@ pub struct StreamRecovery {
     pub budget_deadline_ms: i64,
     /// 开放字符串保留未来原因；客户端仅显示认识的原因，不改变控制流。
     pub reason: String,
-    /// 旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。
+    /// 允许手动提前结束本次等待。自动重试仍使用 retryAtMs，缺失或 false 均不授权唤醒。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub can_retry_now: Option<bool>,

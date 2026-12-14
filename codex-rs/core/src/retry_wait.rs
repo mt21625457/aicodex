@@ -15,14 +15,12 @@ use crate::codex_thread::CodexThread;
 pub enum RetryNowStatus {
     Accepted,
     Stale,
-    Blocked,
 }
 
 struct Slot {
     turn_id: String,
     attempt: u64,
     retry_at: Instant,
-    blocked: bool,
     wake: Option<oneshot::Sender<()>>,
 }
 
@@ -41,22 +39,20 @@ impl RetryWaits {
         self.0.lock().expect("retry wait registry poisoned")
     }
 
-    /// 服务端给定的等待不可提前结束；入口是否可用由内核决定。
+    /// Retry-After 只决定自动重试的时刻。用户可以通过单独的唤醒信号提前继续。
     pub(crate) fn register(
         &self,
         turn_id: &str,
         recovery: &mut StreamRecovery,
         retry_at: Instant,
-        blocked: bool,
     ) -> RetryWait<'_> {
         let (wake, receiver) = oneshot::channel();
-        recovery.can_retry_now = Some(!blocked);
+        recovery.can_retry_now = Some(true);
         let request_id = recovery.request_id.clone();
         let slot = Slot {
             turn_id: turn_id.to_owned(),
             attempt: recovery.attempt,
             retry_at,
-            blocked,
             wake: Some(wake),
         };
         // 请求标识由内核生成，同一请求的重试按顺序执行。
@@ -70,6 +66,7 @@ impl RetryWaits {
         }
     }
 
+    /// 仅匹配尚未到点的等待，原子取走唯一发送端后不可再次受理。
     pub(crate) fn wake(&self, turn_id: &str, request_id: &str, attempt: u64) -> RetryNowStatus {
         let mut slots = self.slots();
         let Some(slot) = slots.get_mut(request_id) else {
@@ -77,9 +74,6 @@ impl RetryWaits {
         };
         if slot.turn_id != turn_id || slot.attempt != attempt || Instant::now() >= slot.retry_at {
             return RetryNowStatus::Stale;
-        }
-        if slot.blocked {
-            return RetryNowStatus::Blocked;
         }
         let Some(wake) = slot.wake.take() else {
             return RetryNowStatus::Stale;

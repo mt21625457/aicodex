@@ -2,7 +2,6 @@ use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
 use super::handle_response_stream_error;
 use super::log_retry;
-use super::should_report_first_websocket_retry;
 use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
@@ -89,40 +88,24 @@ async fn exhausted_http_model_preserves_gpt_websockets_and_server_advice(
     assert_eq!(exhausted.retry_at, Some(advice.deadline()));
 }
 
-// Short reconnects remain visible. Only long server-directed waits need the
-// special notification that preserves the typed overload.
+/// 统一通过 Session 发布 typed error，长短等待不再改变恢复原因。
 #[tokio::test(start_paused = true)]
-async fn long_server_directed_wait_preserves_overload_classification() {
-    let limit = |status| {
-        CodexErr::RetryLimit(RetryLimitReachedError {
-            status,
+async fn server_directed_wait_preserves_overload_and_rate_limit_classification() {
+    for seconds in [2, 300] {
+        let advice = RetryAfter::from_delay(Duration::from_secs(seconds)).unwrap();
+        let limit = CodexErr::RetryLimit(RetryLimitReachedError {
+            status: StatusCode::TOO_MANY_REQUESTS,
             request_id: None,
-        })
-    };
-    let delay = Duration::from_secs(10);
-    let deadline = RetryAfter::from_delay(delay).expect("valid deadline");
-    let err = limit(StatusCode::TOO_MANY_REQUESTS);
-    assert!(!should_report_first_websocket_retry(&err, delay));
-    let err = err.with_retry_after(deadline);
-    assert!(should_report_first_websocket_retry(&err, delay));
-    assert!(should_report_first_websocket_retry(
-        &CodexErr::ServerOverloaded.with_retry_after(deadline),
-        delay
-    ));
-    for other in [
-        limit(StatusCode::SERVICE_UNAVAILABLE),
-        CodexErr::QuotaExceeded,
-    ] {
-        assert!(!should_report_first_websocket_retry(
-            &other.with_retry_after(deadline),
-            delay
-        ));
+        });
+        assert_eq!(
+            super::recovery_reason(&limit.with_retry_after(advice)),
+            "rate_limit"
+        );
+        assert_eq!(
+            super::recovery_reason(&CodexErr::ServerOverloaded.with_retry_after(advice)),
+            "capacity"
+        );
     }
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(!should_report_first_websocket_retry(
-        &err,
-        err.retry_delay(/*retry_count*/ 1).expect("server advice")
-    ));
 }
 
 #[test_case::test_case(ResponsesStreamRequest::Sampling; "sampling")]
@@ -457,10 +440,13 @@ async fn local_backoff_accepts_one_matching_wake_before_deadline() {
     assert_eq!(session.retry_waits.wake(turn, &request, 1), Stale);
 }
 
-/// 模拟服务端给定的容量等待。点击不可缩短截止时间，取消后立即撤销登记。
+/// 同一个五分钟计划，自动等待不能提前，点击只唤醒当前这一次，取消立即撤销登记。
+#[test_case::test_case("manual")]
+#[test_case::test_case("automatic")]
+#[test_case::test_case("cancel")]
 #[tokio::test]
-async fn server_deadline_blocks_wake_and_cancellation_drops_registration() {
-    use crate::RetryNowStatus::Blocked;
+async fn server_deadline_applies_only_to_automatic_retry(action: &str) {
+    use crate::RetryNowStatus::Accepted;
     use crate::RetryNowStatus::Stale;
     let (session, turn) = make_session_and_context().await;
     let step = StepContext::for_test(Arc::new(turn));
@@ -469,7 +455,7 @@ async fn server_deadline_blocks_wake_and_cancellation_drops_registration() {
     let request = state.request_id.clone();
     let turn = &step.turn.sub_id;
     tokio::time::pause();
-    let advice = RetryAfter::from_delay(Duration::from_secs(301)).unwrap();
+    let advice = RetryAfter::from_delay(Duration::from_secs(300)).unwrap();
     {
         let retry = handle_response_stream_error(
             &mut state,
@@ -481,9 +467,23 @@ async fn server_deadline_blocks_wake_and_cancellation_drops_registration() {
         );
         tokio::pin!(retry);
         assert!(futures::poll!(&mut retry).is_pending());
-        assert_eq!(session.retry_waits.wake(turn, &request, 1), Blocked);
-        tokio::time::advance(Duration::from_secs(300)).await;
+        tokio::time::advance(Duration::from_secs(8)).await;
         assert!(futures::poll!(&mut retry).is_pending());
+        match action {
+            "manual" => {
+                let clicked_at = Instant::now();
+                assert_eq!(session.retry_waits.wake(turn, &request, 1), Accepted);
+                assert_eq!(session.retry_waits.wake(turn, &request, 1), Stale);
+                retry.await.expect("立即继续原轮");
+                assert_eq!(Instant::now(), clicked_at);
+            }
+            "automatic" => {
+                retry.await.expect("到期后自动恢复");
+                assert!(Instant::now() >= advice.deadline());
+            }
+            "cancel" => (),
+            _ => unreachable!(),
+        }
     }
     assert_eq!(session.retry_waits.wake(turn, &request, 1), Stale);
 }

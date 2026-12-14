@@ -53,7 +53,6 @@ impl TurnRequestProcessor {
                     TurnRetryNowStatus::Accepted
                 }
                 RetryNowStatus::Stale => TurnRetryNowStatus::Stale,
-                RetryNowStatus::Blocked => TurnRetryNowStatus::Blocked,
             }
         };
         Ok(Some(TurnRetryNowResponse { status }.into()))

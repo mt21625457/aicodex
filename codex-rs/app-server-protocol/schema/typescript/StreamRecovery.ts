@@ -17,6 +17,6 @@ maxAttempts: number | null, retryAtMs: number, budgetDeadlineMs: number,
  */
 reason: string,
 /**
- * 旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。
+ * 允许手动提前结束本次等待。自动重试仍使用 retryAtMs，缺失或 false 均不授权唤醒。
  */
 canRetryNow?: boolean, } & ({ [key in string]?: number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null });

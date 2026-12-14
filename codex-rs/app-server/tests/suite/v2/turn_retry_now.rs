@@ -9,6 +9,7 @@ use app_test_support::TestAppServer;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::ThreadStartParams;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnRetryNowParams;
@@ -16,6 +17,7 @@ use codex_app_server_protocol::TurnRetryNowResponse;
 use codex_app_server_protocol::TurnRetryNowStatus;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
@@ -29,7 +31,6 @@ async fn start_wait(
     home: &TempDir,
     uri: &str,
     expected_reason: &str,
-    can_retry: bool,
 ) -> Result<(TestAppServer, TurnRetryNowParams)> {
     MockResponsesConfig::new(uri)
         .with_provider_config("supports_websockets = false")
@@ -63,7 +64,7 @@ async fn start_wait(
     assert_eq!(error.turn_id, started.turn.id);
     let recovery = error.recovery.context("missing recovery plan")?;
     assert_eq!(recovery.reason, expected_reason);
-    assert_eq!(recovery.can_retry_now, Some(can_retry));
+    assert_eq!(recovery.can_retry_now, Some(true));
     let target = TurnRetryNowParams {
         thread_id: error.thread_id,
         turn_id: error.turn_id,
@@ -103,7 +104,7 @@ async fn connection_retry_wakes_once_and_original_turn_remains_interruptible() -
     socket.bind("127.0.0.1:0".parse()?)?;
     let home = TempDir::new()?;
     let uri = format!("http://{}", socket.local_addr()?);
-    let (mut app, target) = start_wait(&home, &uri, "connection", true).await?;
+    let (mut app, target) = start_wait(&home, &uri, "connection").await?;
     let mut wrong = target.clone();
     wrong.attempt += 1;
     assert_eq!(retry(&mut app, &wrong).await?, TurnRetryNowStatus::Stale);
@@ -118,19 +119,39 @@ async fn connection_retry_wakes_once_and_original_turn_remains_interruptible() -
 }
 
 #[tokio::test]
-async fn capacity_retry_honors_server_delay_even_for_an_explicit_rpc() -> Result<()> {
+async fn manual_capacity_retry_skips_server_delay_and_finishes_the_original_turn() -> Result<()> {
     let server = responses::start_mock_server().await;
     let requests = responses::mount_response_once(
         &server,
         ResponseTemplate::new(503)
-            .insert_header("Retry-After", "120")
+            .insert_header("Retry-After", "300")
             .set_body_json(json!({"error": {"code": "server_is_overloaded"}})),
     )
     .await;
+    let resumed = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_assistant_message("message", "recovered"),
+            responses::ev_completed("completed"),
+        ]),
+    )
+    .await;
     let home = TempDir::new()?;
-    let (mut app, target) = start_wait(&home, &server.uri(), "capacity", false).await?;
-    assert_eq!(retry(&mut app, &target).await?, TurnRetryNowStatus::Blocked);
-    stop(&mut app, &target).await?;
+    let (mut app, target) = start_wait(&home, &server.uri(), "capacity").await?;
+    assert!(resumed.requests().is_empty());
+    assert_eq!(
+        retry(&mut app, &target).await?,
+        TurnRetryNowStatus::Accepted
+    );
+    let completed: TurnCompletedNotification = timeout(
+        Duration::from_secs(15),
+        app.read_notification("turn/completed"),
+    )
+    .await??;
+    assert_eq!(completed.turn.id, target.turn_id);
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert_eq!(retry(&mut app, &target).await?, TurnRetryNowStatus::Stale);
     assert_eq!(requests.requests().len(), 1);
+    assert_eq!(resumed.requests().len(), 1);
     Ok(())
 }

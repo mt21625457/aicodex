@@ -1,7 +1,7 @@
 //! Shared retry and transport fallback decisions for Responses requests.
 //! Required compaction shares sampling's retry policy. Optional post-turn work stays bounded.
 //! Content-filter guidance is recorded for sampling requests before retry decisions.
-//! Server advice controls timing without extending configured retry limits.
+//! Server advice controls automatic timing. Explicit wakes preserve retry limits.
 
 use std::time::Duration;
 
@@ -19,15 +19,11 @@ use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::StreamErrorEvent;
-use http::StatusCode;
 use tokio::time::Instant;
 use tracing::warn;
 
 // 恢复预算从首次可重试失败开始，跨传输切换保留；不限制正常工具执行时间。
 const MAX_RECOVERY_WAIT: Duration = Duration::from_secs(15 * 60);
-const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u64 = 2;
@@ -99,7 +95,7 @@ impl ResponsesStreamRetryState {
         }
     }
 
-    /// 连接退避和服务端建议都必须满足；通知交付耗时算入同一个绝对期限。
+    /// 自动重试同时遵守连接退避和服务端建议；通知交付耗时算入同一个绝对期限。
     fn connection_retry_at(&self, now: Instant, advice: Option<RetryAfter>) -> Instant {
         let local = now + self.connection_retry_delay;
         advice
@@ -107,7 +103,7 @@ impl ResponsesStreamRetryState {
             .map_or(local, |remote| remote.max(local))
     }
 
-    /// 单次请求恢复的时限由首次失败固定；服务器等待不能被截短或跨传输重置。
+    /// 单次请求恢复的时限由首次失败固定；提前唤醒和传输切换都不能重置预算。
     fn recovery_deadline(
         &mut self,
         delay: Duration,
@@ -269,33 +265,14 @@ pub(crate) async fn handle_response_stream_error_with_watchdog(
         let reason = recovery_reason(&err);
         let mut recovery =
             retry_state.recovery_status(retry_count, Some(max_retries), retry_at, deadline, reason);
-        let wait = sess.retry_waits.register(
-            &turn_context.sub_id,
-            &mut recovery,
-            retry_at,
-            retry_after.is_some(),
-        );
-        // 首次断流也必须可见；使用错误生命周期事件，不添加额外横幅或重发轮次。
-        let message = format!("Reconnecting... {retry_count}/{max_retries}");
+        // 确认预算后、通知之前登记。唯一的等待同时接收自动到期和手动唤醒。
         wait_to_retry(watchdog, retry_at, async {
-            if should_report_first_websocket_retry(&err, delay)
-                && matches!(err.details(), CodexErrorDetails::ServerOverloaded)
-            {
-                // Preserve the typed overload during a server-directed wait.
-                sess.send_event(
-                    turn_context,
-                    EventMsg::StreamError(StreamErrorEvent {
-                        message,
-                        codex_error_info: Some(err.to_codex_protocol_error()),
-                        additional_details: Some(err.to_string()),
-                        recovery: Some(recovery),
-                    }),
-                )
+            let wait = sess
+                .retry_waits
+                .register(&turn_context.sub_id, &mut recovery, retry_at);
+            let message = format!("Reconnecting... {retry_count}/{max_retries}");
+            sess.notify_stream_error(turn_context, message, &err, Some(recovery))
                 .await;
-            } else {
-                sess.notify_stream_error(turn_context, message, &err, Some(recovery))
-                    .await;
-            }
             codex_client::record_retry!(retry_count, retry_delay, operation);
             wait.wait().await;
             admit_retry_after_wait(sess, turn_context, err, retry_after, deadline)
@@ -355,15 +332,20 @@ async fn retry_after_transport_switch(
         http_status_code = err.http_status_code_value(),
         "Falling back from WebSockets to HTTPS transport"
     );
-    let recovery = retry_state.recovery_status(
+    let retry_at = retry_after.map_or_else(Instant::now, RetryAfter::deadline);
+    let mut recovery = retry_state.recovery_status(
         retry_state.retries.saturating_add(1),
         None,
-        retry_after
-            .map(RetryAfter::deadline)
-            .unwrap_or_else(Instant::now),
+        retry_at,
         deadline,
         "transport",
     );
+    // 传输切换不消耗常规尝试次数，隔离等待身份以免迟到的点击唤醒下一次重试。
+    recovery.request_id.push_str("-transport");
+    let wait = retry_after.map(|_| {
+        sess.retry_waits
+            .register(&turn_context.sub_id, &mut recovery, retry_at)
+    });
     sess.notify_stream_error(
         turn_context,
         "Reconnecting... switching transport",
@@ -371,9 +353,8 @@ async fn retry_after_transport_switch(
         Some(recovery),
     )
     .await;
-    // 先发布恢复状态，再遵守服务器等待时限，避免等待期间继续显示普通 Working。
-    if let Some(retry_after) = retry_after {
-        tokio::time::sleep_until(retry_after.deadline()).await;
+    if let Some(wait) = wait {
+        wait.wait().await;
     }
     admit_retry_after_wait(sess, turn_context, err, retry_after, deadline)
 }
@@ -414,12 +395,9 @@ async fn retry_connection(
         );
         // 连接与普通重试分别计数，隔离标识以免同一次采样的两个第 1 次互相唤醒。
         recovery.request_id.push_str("-connection");
-        let wait = sess.retry_waits.register(
-            &turn_context.sub_id,
-            &mut recovery,
-            retry_at,
-            retry_after.is_some(),
-        );
+        let wait = sess
+            .retry_waits
+            .register(&turn_context.sub_id, &mut recovery, retry_at);
         sess.notify_stream_error(
             turn_context,
             "Reconnecting... waiting for network",
@@ -482,16 +460,6 @@ async fn record_content_filter_guidance(sess: &Session, step_context: &StepConte
         &[ContextualUserFragment::into(guidance)],
     )
     .await;
-}
-
-fn should_report_first_websocket_retry(err: &CodexErr, delay: Duration) -> bool {
-    err.retry_after().is_some()
-        && delay >= LONG_RETRY_WAIT
-        && match err.details() {
-            CodexErrorDetails::ServerOverloaded => true,
-            CodexErrorDetails::RetryLimit(limit) => limit.status == StatusCode::TOO_MANY_REQUESTS,
-            _ => false,
-        }
 }
 
 fn log_retry(
