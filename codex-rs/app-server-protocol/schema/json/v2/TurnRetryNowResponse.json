@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "TurnRetryNowStatus": {
+      "description": "已接受只表示原等待收到唤醒信号，后续请求仍由内核调度并受重试预算约束。",
+      "enum": [
+        "accepted",
+        "stale",
+        "blocked"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "status": {
+      "$ref": "#/definitions/TurnRetryNowStatus"
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "title": "TurnRetryNowResponse",
+  "type": "object"
+}

@@ -6366,6 +6366,32 @@
         }
       ]
     },
+    "TurnRetryNowParams": {
+      "description": "唤醒当前等待。requestId 来自 recovery，不是外层 JSON-RPC 的 id 或模型响应标识。",
+      "properties": {
+        "attempt": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt",
+        "requestId",
+        "threadId",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "TurnStartParams": {
       "properties": {
         "approvalPolicy": {
@@ -8431,6 +8457,31 @@
         "params"
       ],
       "title": "Turn/steerRequest",
+      "type": "object"
+    },
+    {
+      "description": "Wake the matching in-flight request without starting or steering a turn.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "turn/retryNow"
+          ],
+          "title": "Turn/retryNowRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TurnRetryNowParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Turn/retryNowRequest",
       "type": "object"
     },
     {

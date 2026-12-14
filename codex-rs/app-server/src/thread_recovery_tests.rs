@@ -24,6 +24,7 @@ fn retry() -> EventMsg {
         codex_error_info: None,
         additional_details: None,
         recovery: Some(StreamRecovery {
+            can_retry_now: Some(true),
             extra: Default::default(),
             request_id: "local-request".into(),
             attempt: 1,
@@ -134,4 +135,22 @@ fn tool_input_generation_clears_retry_but_cleanup_does_not() {
     assert!(state.runtime_lifecycle_snapshot().recovery.is_some());
     state.track_current_turn_event("turn", &progress(false));
     assert!(state.runtime_lifecycle_snapshot().recovery.is_none());
+}
+
+/// 只有匹配的受理回执能消费计划。轮次仍活动，之后的恢复照常发布。
+#[test]
+fn accepted_wake_consumes_only_the_matching_retry_plan() {
+    let mut state = ThreadState::default();
+    state.track_current_turn_event("turn", &start("turn"));
+    state.track_current_turn_event("turn", &retry());
+    state.consume_retry_plan("old", "local-request", 1);
+    state.consume_retry_plan("turn", "old", 1);
+    state.consume_retry_plan("turn", "local-request", 2);
+    assert!(state.runtime_lifecycle_snapshot().recovery.is_some());
+    state.consume_retry_plan("turn", "local-request", 1);
+    let snapshot = state.runtime_lifecycle_snapshot();
+    assert!(snapshot.recovery.is_none());
+    assert_eq!(snapshot.active_turn_id.as_deref(), Some("turn"));
+    state.track_current_turn_event("turn", &retry());
+    assert!(state.runtime_lifecycle_snapshot().recovery.is_some());
 }

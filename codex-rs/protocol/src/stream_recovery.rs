@@ -20,6 +20,10 @@ pub struct StreamRecovery {
     pub budget_deadline_ms: i64,
     /// 开放字符串保留未来原因；客户端仅显示认识的原因，不改变控制流。
     pub reason: String,
+    /// 旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub can_retry_now: Option<bool>,
     /// rollout 往返保留未知扩展字段，避免旧版本读取后抹掉新版本的恢复证据。
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,

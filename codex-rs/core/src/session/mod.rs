@@ -6720,8 +6720,13 @@ impl Session {
         recovery: Option<codex_protocol::stream_recovery::StreamRecovery>,
     ) {
         let additional_details = codex_error.to_string();
-        let codex_error_info = CodexErrorInfo::ResponseStreamDisconnected {
-            http_status_code: codex_error.http_status_code_value(),
+        // 容量不足保留协议类型，旧客户端也能与普通断流区分。
+        let codex_error_info = match codex_error.to_codex_protocol_error() {
+            info @ (CodexErrorInfo::ServerOverloaded
+            | CodexErrorInfo::PolicyCapacityUnavailable) => info,
+            _ => CodexErrorInfo::ResponseStreamDisconnected {
+                http_status_code: codex_error.http_status_code_value(),
+            },
         };
         let event = EventMsg::StreamError(StreamErrorEvent {
             recovery,

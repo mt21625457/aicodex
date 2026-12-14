@@ -1791,6 +1791,31 @@
           "type": "object"
         },
         {
+          "description": "Wake the matching in-flight request without starting or steering a turn.",
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "turn/retryNow"
+              ],
+              "title": "Turn/retryNowRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/TurnRetryNowParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Turn/retryNowRequest",
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "$ref": "#/definitions/v2/RequestId"
@@ -23235,6 +23260,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "canRetryNow": {
+            "description": "旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "maxAttempts": {
             "description": "连接恢复由时间预算限制，不能伪造次数上限。",
             "format": "uint64",
@@ -29556,6 +29588,56 @@
         ],
         "title": "TurnPlanUpdatedNotification",
         "type": "object"
+      },
+      "TurnRetryNowParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "唤醒当前等待。requestId 来自 recovery，不是外层 JSON-RPC 的 id 或模型响应标识。",
+        "properties": {
+          "attempt": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "requestId",
+          "threadId",
+          "turnId"
+        ],
+        "title": "TurnRetryNowParams",
+        "type": "object"
+      },
+      "TurnRetryNowResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "status": {
+            "$ref": "#/definitions/v2/TurnRetryNowStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "TurnRetryNowResponse",
+        "type": "object"
+      },
+      "TurnRetryNowStatus": {
+        "description": "已接受只表示原等待收到唤醒信号，后续请求仍由内核调度并受重试预算约束。",
+        "enum": [
+          "accepted",
+          "stale",
+          "blocked"
+        ],
+        "type": "string"
       },
       "TurnStartParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",

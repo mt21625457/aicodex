@@ -194,6 +194,7 @@ mod thread_unsubscribe;
 mod turn_continue;
 mod turn_cost_otel;
 mod turn_interrupt;
+mod turn_retry_now;
 mod turn_settings_update;
 mod turn_start;
 mod turn_steer;

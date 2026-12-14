@@ -419,3 +419,107 @@ async fn backoff_wakeup_after_deadline_returns_original_error() {
         CodexErr::InternalServerError.to_string()
     );
 }
+
+/// 点击只释放原请求的等待。旧轮、旧请求、旧次数及重复点击不能触发额外采样。
+#[tokio::test]
+async fn local_backoff_accepts_one_matching_wake_before_deadline() {
+    use crate::RetryNowStatus::Accepted;
+    use crate::RetryNowStatus::Stale;
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    let mut state = ResponsesStreamRetryState::default();
+    let request = state.request_id.clone();
+    let turn = &step.turn.sub_id;
+    tokio::time::pause();
+    let start = Instant::now();
+    {
+        let retry = handle_response_stream_error(
+            &mut state,
+            CodexErr::InternalServerError,
+            &mut client,
+            &session,
+            &step,
+            ResponsesStreamRequest::Sampling,
+        );
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        let waits = &session.retry_waits;
+        assert_eq!(waits.wake("old", &request, 1), Stale);
+        assert_eq!(waits.wake(turn, "old", 1), Stale);
+        assert_eq!(waits.wake(turn, &request, 2), Stale);
+        assert_eq!(waits.wake(turn, &request, 1), Accepted);
+        assert_eq!(waits.wake(turn, &request, 1), Stale);
+        retry.await.expect("唤醒原请求");
+    }
+    assert_eq!(state.retries, 1);
+    assert_eq!(Instant::now(), start);
+    assert_eq!(session.retry_waits.wake(turn, &request, 1), Stale);
+}
+
+/// 模拟服务端给定的容量等待。点击不可缩短截止时间，取消后立即撤销登记。
+#[tokio::test]
+async fn server_deadline_blocks_wake_and_cancellation_drops_registration() {
+    use crate::RetryNowStatus::Blocked;
+    use crate::RetryNowStatus::Stale;
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    let mut state = ResponsesStreamRetryState::default();
+    let request = state.request_id.clone();
+    let turn = &step.turn.sub_id;
+    tokio::time::pause();
+    let advice = RetryAfter::from_delay(Duration::from_secs(301)).unwrap();
+    {
+        let retry = handle_response_stream_error(
+            &mut state,
+            CodexErr::ServerOverloaded.with_retry_after(advice),
+            &mut client,
+            &session,
+            &step,
+            ResponsesStreamRequest::Sampling,
+        );
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert_eq!(session.retry_waits.wake(turn, &request, 1), Blocked);
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(futures::poll!(&mut retry).is_pending());
+    }
+    assert_eq!(session.retry_waits.wake(turn, &request, 1), Stale);
+}
+
+#[test]
+fn structured_error_preserves_capacity_gateway_limits_and_timeout() {
+    use super::recovery_reason;
+    assert_eq!(recovery_reason(&CodexErr::ServerOverloaded), "capacity");
+    assert_eq!(
+        recovery_reason(
+            &codex_protocol::error::CodexErrorDetails::PolicyCapacityUnavailable.into()
+        ),
+        "capacity"
+    );
+    assert_eq!(
+        recovery_reason(&CodexErr::Stream("503".into())),
+        "connection"
+    );
+    assert_eq!(recovery_reason(&CodexErr::RequestTimeout), "timeout");
+    for (code, reason) in [
+        (502, "gateway"),
+        (503, "gateway"),
+        (504, "gateway"),
+        (429, "rate_limit"),
+        (408, "timeout"),
+    ] {
+        let err = CodexErr::UnexpectedStatus(UnexpectedResponseError {
+            status: http::StatusCode::from_u16(code).unwrap(),
+            body: String::new(),
+            user_message: None,
+            url: None,
+            cf_ray: None,
+            request_id: None,
+            identity_authorization_error: None,
+            identity_error_code: None,
+        });
+        assert_eq!(recovery_reason(&err), reason);
+    }
+}

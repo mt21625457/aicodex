@@ -77,6 +77,7 @@ pub(crate) struct AgentOutcomeReporting {
 ///
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
 pub(crate) struct Session {
+    pub(crate) retry_waits: crate::retry_wait::RetryWaits,
     pub(crate) thread_id: ThreadId,
     pub(crate) is_resumed: bool,
     pub(crate) context_ids: ThreadContextIds,
@@ -2257,6 +2258,7 @@ impl Session {
                     .is_some(),
                 installation_id,
                 tx_event: tx_event.clone(),
+                retry_waits: Default::default(),
                 parent_observer_event_tx: OnceLock::new(),
                 agent_status,
                 state: Mutex::new(state),

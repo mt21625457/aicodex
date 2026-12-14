@@ -15,4 +15,8 @@ maxAttempts: number | null, retryAtMs: number, budgetDeadlineMs: number,
 /**
  * 开放字符串保留未来原因；客户端仅显示认识的原因，不改变控制流。
  */
-reason: string, } & ({ [key in string]?: number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null });
+reason: string,
+/**
+ * 旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。
+ */
+canRetryNow?: boolean, } & ({ [key in string]?: number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null });

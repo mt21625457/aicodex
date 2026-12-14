@@ -94,6 +94,7 @@ impl ResponsesStreamRetryState {
             retry_at_ms: wall + retry_at.saturating_duration_since(now).as_millis() as i64,
             budget_deadline_ms: wall + deadline.saturating_duration_since(now).as_millis() as i64,
             reason: reason.to_string(),
+            can_retry_now: None,
             extra: Default::default(),
         }
     }
@@ -265,20 +266,15 @@ pub(crate) async fn handle_response_stream_error_with_watchdog(
         let now = Instant::now();
         let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
         let retry_delay = retry_at.saturating_duration_since(now);
-        let reason = if err.http_status_code_value() == Some(429)
-            || matches!(err.details(), CodexErrorDetails::RateLimitExceeded(_))
-        {
-            "rate_limit"
-        } else if matches!(
-            err.details(),
-            CodexErrorDetails::Timeout | CodexErrorDetails::RequestTimeout
-        ) {
-            "timeout"
-        } else {
-            "connection"
-        };
-        let recovery =
+        let reason = recovery_reason(&err);
+        let mut recovery =
             retry_state.recovery_status(retry_count, Some(max_retries), retry_at, deadline, reason);
+        let wait = sess.retry_waits.register(
+            &turn_context.sub_id,
+            &mut recovery,
+            retry_at,
+            retry_after.is_some(),
+        );
         // 首次断流也必须可见；使用错误生命周期事件，不添加额外横幅或重发轮次。
         let message = format!("Reconnecting... {retry_count}/{max_retries}");
         wait_to_retry(watchdog, retry_at, async {
@@ -301,10 +297,27 @@ pub(crate) async fn handle_response_stream_error_with_watchdog(
                     .await;
             }
             codex_client::record_retry!(retry_count, retry_delay, operation);
-            tokio::time::sleep_until(retry_at).await;
+            wait.wait().await;
             admit_retry_after_wait(sess, turn_context, err, retry_after, deadline)
         })
         .await
+    }
+}
+
+/// 优先保留容量这一业务原因，网关状态和连接失败独立展示。
+fn recovery_reason(err: &CodexErr) -> &'static str {
+    match err.details() {
+        CodexErrorDetails::ServerOverloaded | CodexErrorDetails::PolicyCapacityUnavailable => {
+            "capacity"
+        }
+        CodexErrorDetails::RateLimitExceeded(_) => "rate_limit",
+        CodexErrorDetails::Timeout | CodexErrorDetails::RequestTimeout => "timeout",
+        _ => match err.http_status_code_value() {
+            Some(429) => "rate_limit",
+            Some(408) => "timeout",
+            Some(502 | 503 | 504) => "gateway",
+            _ => "connection",
+        },
     }
 }
 
@@ -392,12 +405,20 @@ async fn retry_connection(
             ?retry_delay,
             "stream connection failed; waiting to retry"
         );
-        let recovery = retry_state.recovery_status(
+        let mut recovery = retry_state.recovery_status(
             retry_state.connection_retries.saturating_add(1),
             None,
             retry_at,
             deadline,
-            "connection",
+            recovery_reason(&err),
+        );
+        // 连接与普通重试分别计数，隔离标识以免同一次采样的两个第 1 次互相唤醒。
+        recovery.request_id.push_str("-connection");
+        let wait = sess.retry_waits.register(
+            &turn_context.sub_id,
+            &mut recovery,
+            retry_at,
+            retry_after.is_some(),
         );
         sess.notify_stream_error(
             turn_context,
@@ -408,7 +429,7 @@ async fn retry_connection(
         .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
-        tokio::time::sleep_until(retry_at).await;
+        wait.wait().await;
         retry_state.connection_retry_delay = retry_state
             .connection_retry_delay
             .saturating_mul(2)

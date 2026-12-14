@@ -705,6 +705,9 @@ export type { TurnModerationMetadataNotification } from "./TurnModerationMetadat
 export type { TurnPlanStep } from "./TurnPlanStep";
 export type { TurnPlanStepStatus } from "./TurnPlanStepStatus";
 export type { TurnPlanUpdatedNotification } from "./TurnPlanUpdatedNotification";
+export type { TurnRetryNowParams } from "./TurnRetryNowParams";
+export type { TurnRetryNowResponse } from "./TurnRetryNowResponse";
+export type { TurnRetryNowStatus } from "./TurnRetryNowStatus";
 export type { TurnStartParams } from "./TurnStartParams";
 export type { TurnStartResponse } from "./TurnStartResponse";
 export type { TurnStartedNotification } from "./TurnStartedNotification";

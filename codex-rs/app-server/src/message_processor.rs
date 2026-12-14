@@ -1085,6 +1085,7 @@ impl MessageProcessor {
             | ClientRequest::TurnStart { .. }
             | ClientRequest::TurnStartIfIdle { .. }
             | ClientRequest::TurnContinue { .. }
+            | ClientRequest::TurnRetryNow { .. }
             | ClientRequest::TurnSteer { .. }
             | ClientRequest::ReviewStart { .. }
             | ClientRequest::ThreadCompactStart { .. }
@@ -1939,6 +1940,9 @@ impl MessageProcessor {
                 self.turn_processor
                     .turn_settings_update(&request_id, params)
                     .await
+            }
+            ClientRequest::TurnRetryNow { params, .. } => {
+                self.turn_processor.turn_retry_now(params).await
             }
             ClientRequest::TurnInterrupt { params, .. } => {
                 self.turn_processor

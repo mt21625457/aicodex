@@ -36,6 +36,7 @@ use crate::image_url::REMOTE_IMAGE_URL_ERROR;
 use crate::image_url::is_remote_image_url;
 
 mod continuation;
+mod retry_now;
 
 pub(super) fn validate_user_input_image_urls(
     input: &[V2UserInput],

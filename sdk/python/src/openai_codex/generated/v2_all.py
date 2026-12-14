@@ -5480,6 +5480,13 @@ class StreamRecovery(BaseModel):
     )
     attempt: Annotated[int, Field(ge=0)]
     budget_deadline_ms: Annotated[int, Field(alias="budgetDeadlineMs")]
+    can_retry_now: Annotated[
+        bool | None,
+        Field(
+            alias="canRetryNow",
+            description="旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。",
+        ),
+    ] = None
     max_attempts: Annotated[
         int | None,
         Field(alias="maxAttempts", description="连接恢复由时间预算限制，不能伪造次数上限。", ge=0),
@@ -7287,6 +7294,22 @@ class TurnPlanStepStatus(Enum):
     completed = "completed"
 
 
+class TurnRetryNowParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    attempt: Annotated[int, Field(ge=0)]
+    request_id: Annotated[str, Field(alias="requestId")]
+    thread_id: Annotated[str, Field(alias="threadId")]
+    turn_id: Annotated[str, Field(alias="turnId")]
+
+
+class TurnRetryNowStatus(Enum):
+    accepted = "accepted"
+    stale = "stale"
+    blocked = "blocked"
+
+
 class TurnStatus(Enum):
     completed = "completed"
     interrupted = "interrupted"
@@ -8382,6 +8405,15 @@ class TurnContinueRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["turn/continue"], Field(title="Turn/continueRequestMethod")]
     params: TurnContinueParams
+
+
+class TurnRetryNowRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["turn/retryNow"], Field(title="Turn/retryNowRequestMethod")]
+    params: TurnRetryNowParams
 
 
 class TurnInterruptRequest(BaseModel):
@@ -12160,6 +12192,13 @@ class TurnPlanUpdatedNotification(BaseModel):
     turn_id: Annotated[str, Field(alias="turnId")]
 
 
+class TurnRetryNowResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    status: TurnRetryNowStatus
+
+
 class TurnSteerParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -14375,6 +14414,7 @@ class ClientRequest(
         | TurnStartRequest
         | TurnContinueRequest
         | TurnSteerRequest
+        | TurnRetryNowRequest
         | TurnInterruptRequest
         | ReviewStartRequest
         | ModelListRequest
@@ -14489,6 +14529,7 @@ class ClientRequest(
         | TurnStartRequest
         | TurnContinueRequest
         | TurnSteerRequest
+        | TurnRetryNowRequest
         | TurnInterruptRequest
         | ReviewStartRequest
         | ModelListRequest

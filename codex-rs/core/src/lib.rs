@@ -24,6 +24,8 @@ pub use responses_headers::UsageAttributionPolicy;
 mod responses_metadata;
 mod responses_reasoning_replay;
 mod responses_retry;
+mod retry_wait;
+pub use retry_wait::RetryNowStatus;
 pub(crate) mod session;
 pub use codex_protocol::InvalidRequestCountry;
 pub use codex_protocol::RequestCountry;

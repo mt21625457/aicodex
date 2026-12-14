@@ -414,6 +414,35 @@ pub struct TurnInterruptParams {
 #[ts(export_to = "v2/")]
 pub struct TurnInterruptResponse {}
 
+/// 唤醒当前等待。requestId 来自 recovery，不是外层 JSON-RPC 的 id 或模型响应标识。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnRetryNowParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub request_id: String,
+    #[ts(type = "number")]
+    pub attempt: u64,
+}
+
+/// 已接受只表示原等待收到唤醒信号，后续请求仍由内核调度并受重试预算约束。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum TurnRetryNowStatus {
+    Accepted,
+    Stale,
+    Blocked,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnRetryNowResponse {
+    pub status: TurnRetryNowStatus,
+}
+
 // User input types
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

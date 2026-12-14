@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "唤醒当前等待。requestId 来自 recovery，不是外层 JSON-RPC 的 id 或模型响应标识。",
+  "properties": {
+    "attempt": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "requestId": {
+      "type": "string"
+    },
+    "threadId": {
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "attempt",
+    "requestId",
+    "threadId",
+    "turnId"
+  ],
+  "title": "TurnRetryNowParams",
+  "type": "object"
+}

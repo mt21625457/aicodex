@@ -238,6 +238,19 @@ impl ThreadState {
         self.current_turn_history.active_turn_snapshot()
     }
 
+    /// 唤醒已消费当前计划。与事件处理共用监听器锁，避免查询重新发布旧按钮，
+    /// 也不能清除同一轮的后续请求或改变正在执行的回合。
+    pub(crate) fn consume_retry_plan(&mut self, turn_id: &str, request_id: &str, attempt: u64) {
+        if self.active_turn_id() == Some(turn_id)
+            && self
+                .recovery
+                .as_ref()
+                .is_some_and(|plan| plan.request_id == request_id && plan.attempt == attempt)
+        {
+            self.recovery = None;
+        }
+    }
+
     pub(crate) fn runtime_lifecycle_snapshot(&self) -> ThreadRuntimeLifecycle {
         // 生命周期只需要元数据；该快照与完整快照具有相同的“最后完成 turn”回退语义，
         // 但不会复制长回答、图片及工具输出等正文。

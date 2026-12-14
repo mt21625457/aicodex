@@ -4523,6 +4523,13 @@
           "format": "int64",
           "type": "integer"
         },
+        "canRetryNow": {
+          "description": "旧内核没有此能力。false 表示服务端指定的等待，不能提前唤醒。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "maxAttempts": {
           "description": "连接恢复由时间预算限制，不能伪造次数上限。",
           "format": "uint64",

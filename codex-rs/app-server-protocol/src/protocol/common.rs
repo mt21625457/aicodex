@@ -1193,6 +1193,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnSteerResponse,
     },
+    #[doc = "Wake the matching in-flight request without starting or steering a turn."]
+    TurnRetryNow => "turn/retryNow" {
+        params: v2::TurnRetryNowParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::TurnRetryNowResponse,
+    },
     TurnInterrupt => "turn/interrupt" {
         params: v2::TurnInterruptParams,
         serialization: thread_id(params.thread_id),
