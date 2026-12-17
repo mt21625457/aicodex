@@ -49,6 +49,8 @@ const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[path = "display_cache.rs"]
 mod display_cache;
+#[path = "etag_refresh.rs"]
+mod etag_refresh;
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
 ///
@@ -364,7 +366,7 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
 
     /// Refresh models if the provided ETag differs from the cached ETag.
     ///
-    /// Uses `Online` strategy to fetch latest models when ETags differ.
+    /// A failed background hint may back off. Explicit `Online` reads remain unconditional.
     fn refresh_if_new_etag(
         &self,
         etag: String,
@@ -456,6 +458,7 @@ pub struct OpenAiModelsManager {
     settings: ModelCatalogSettings,
     endpoint_client: SharedModelsEndpointClient,
     catalog_source: CatalogSource,
+    etag_refresh: etag_refresh::HintRefresh,
     auth_manager: Option<Arc<AuthManager>>,
 }
 
@@ -535,6 +538,7 @@ impl OpenAiModelsManager {
             settings,
             endpoint_client,
             catalog_source: CatalogSource::Default,
+            etag_refresh: etag_refresh::HintRefresh::default(),
             auth_manager,
         }
     }
@@ -670,13 +674,24 @@ impl ModelsManager for OpenAiModelsManager {
             let resolution = if refresh_strategy == RefreshStrategy::InMemory {
                 Resolution::Snapshot
             } else {
+                let started = tokio::time::Instant::now();
                 self.load_catalog(
                     CatalogLoadMode::Refresh(refresh_strategy),
                     &http_client_factory,
                 )
                 .await
                 .unwrap_or_else(|err| {
-                    error!("failed to refresh available models: {err}");
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if matches!(err.details(), CodexErrorDetails::RequestTimeout) {
+                        error!(operation = "models.refresh", trigger = "catalog",
+                            %refresh_strategy, elapsed_ms,
+                            "failed to refresh available models: request timed out");
+                    } else {
+                        error!(operation = "models.refresh", trigger = "catalog",
+                            %refresh_strategy, elapsed_ms,
+                            error_kind = ?codex_protocol::error::CodexErrKind::from(&err),
+                            "failed to refresh available models");
+                    }
                     Resolution::Failed
                 })
             };
@@ -850,44 +865,6 @@ impl OpenAiModelsManager {
         }
     }
 
-    async fn refresh_if_new_etag(&self, etag: String, http_client_factory: HttpClientFactory) {
-        let refresh_guard = self.catalog_source.refresh_lock().await;
-        let (identity, current_etag) = {
-            let entry = self.remote_models.read().await;
-            (entry.entry.identity.clone(), entry.entry.etag.clone())
-        };
-        let identity = identity.filter(|id| Some(id) == self.endpoint_client.identity().as_ref());
-        let (result, matched_identity) = match (identity.as_deref(), current_etag.as_deref()) {
-            (Some(id), Some(cached)) if cached == etag => ("match", Some(id)),
-            (Some(_), Some(_)) => ("mismatch", None),
-            _ => ("no_baseline", None),
-        };
-        if let Some(metrics) = codex_otel::global() {
-            let _ = metrics.counter(
-                "codex.remote_models.etag_hint",
-                /*inc*/ 1,
-                &[("result", result)],
-            );
-        }
-        if let Some(identity) = matched_identity {
-            if let Some(cache) = self.settings.cache.as_ref()
-                && let Err(err) = cache
-                    .refresh_ttl(&crate::client_version_to_whole(), identity, &etag)
-                    .await
-            {
-                error!("failed to renew cache TTL: {err}");
-            }
-            return;
-        }
-        drop(refresh_guard);
-        if let Err(err) = self
-            .refresh_available_models(RefreshStrategy::Online, &http_client_factory)
-            .await
-        {
-            error!("failed to refresh available models: {err}");
-        }
-    }
-
     /// Refresh available models according to the specified strategy.
     async fn refresh_available_models(
         &self,
@@ -909,6 +886,15 @@ impl OpenAiModelsManager {
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<Resolution> {
         let _refresh_guard = self.catalog_source.refresh_lock().await;
+        self.load_catalog_locked(mode, http_client_factory).await
+    }
+
+    /// 显式提供方由调用者持有目录锁，避免在核验 ETag 与发起读取之间再次排队。
+    async fn load_catalog_locked(
+        &self,
+        mode: CatalogLoadMode,
+        http_client_factory: &HttpClientFactory,
+    ) -> CoreResult<Resolution> {
         // API-key discovery must be enabled and supported before reusing a remote catalog.
         // Otherwise even a matching cache from an earlier run would bypass bundled-only behavior.
         // Command-auth providers retain their existing discovery behavior.
@@ -996,7 +982,7 @@ impl OpenAiModelsManager {
                             entry: current,
                             provider_model_ids,
                             initialized,
-                            ..
+                            generation,
                         } = &mut *current;
                         if request_identity != self.endpoint_client.identity() {
                             return Err(error);
@@ -1014,6 +1000,7 @@ impl OpenAiModelsManager {
                             current.identity.clone_from(&request_identity);
                         }
                         *initialized = true;
+                        *generation = generation.wrapping_add(1);
                         self.catalog_updates.send_replace(None);
                     }
                     if let Some(identity) = request_identity
@@ -1041,8 +1028,17 @@ impl OpenAiModelsManager {
                 }
                 if implicit_gateway && !credentials_rejected {
                     // Automatic discovery is optional. Let the picker use the available catalog.
-                    tracing::debug!(%error, "gateway model catalog unavailable");
-                    return Ok(Resolution::Failed);
+                    tracing::debug!(
+                        error_kind = ?codex_protocol::error::CodexErrKind::from(&error),
+                        "gateway model catalog unavailable"
+                    );
+                    return Ok(
+                        if matches!(error.details(), CodexErrorDetails::RequestTimeout) {
+                            Resolution::OptionalTimeout
+                        } else {
+                            Resolution::Failed
+                        },
+                    );
                 }
                 return Err(error);
             }

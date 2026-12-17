@@ -391,7 +391,7 @@ type ThreadContext<'a> = (
 
 enum MissingAnalyticsContext {
     ThreadConnection,
-    Connection { connection_id: u64 },
+    Connection,
     ThreadMetadata,
 }
 
@@ -2274,8 +2274,8 @@ impl AnalyticsReducer {
                 ) {
                     let Some(turn_state) = self.turns.get_mut(&notification.turn_id) else {
                         tracing::warn!(
-                            thread_id = %notification.thread_id,
-                            turn_id = %notification.turn_id,
+                            code = "analytics.missing_subagent_turn",
+                            operation = "analytics.reduce",
                             "dropping sub-agent activity tool count update: missing turn state"
                         );
                         return;
@@ -2316,9 +2316,8 @@ impl AnalyticsReducer {
                 };
                 let Some(turn_state) = self.turns.get_mut(&notification.turn_id) else {
                     tracing::warn!(
-                        thread_id = %notification.thread_id,
-                        turn_id = %notification.turn_id,
-                        item_id,
+                        code = "analytics.missing_turn",
+                        operation = "analytics.reduce",
                         "dropping turn tool count update: missing turn state"
                     );
                     return;
@@ -2328,9 +2327,8 @@ impl AnalyticsReducer {
                     self.tool_items_started_at_ms.remove(&key)
                 else {
                     tracing::warn!(
-                        thread_id = %notification.thread_id,
-                        turn_id = %notification.turn_id,
-                        item_id,
+                        code = "analytics.missing_item_start",
+                        operation = "analytics.reduce",
                         "dropping tool item analytics event: missing item started notification"
                     );
                     return;
@@ -2914,10 +2912,7 @@ impl AnalyticsReducer {
             return;
         };
         let Some(connection_state) = self.connections.get(&connection_id) else {
-            warn_missing_analytics_context(
-                &drop_site,
-                MissingAnalyticsContext::Connection { connection_id },
-            );
+            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::Connection);
             return;
         };
         let Some(thread_state) = self.threads.get(drop_site.thread_id) else {
@@ -2996,7 +2991,7 @@ impl AnalyticsReducer {
         let connection = self
             .connections
             .get(&connection_id)
-            .ok_or(MissingAnalyticsContext::Connection { connection_id })?;
+            .ok_or(MissingAnalyticsContext::Connection)?;
         let thread = self
             .threads
             .get(thread_id)
@@ -3013,22 +3008,21 @@ fn warn_missing_analytics_context(
     drop_site: &AnalyticsDropSite<'_>,
     missing: MissingAnalyticsContext,
 ) {
-    let (missing_context, connection_id) = match missing {
-        MissingAnalyticsContext::ThreadConnection => ("thread_connection", None),
-        MissingAnalyticsContext::Connection { connection_id } => {
-            ("connection", Some(connection_id))
-        }
-        MissingAnalyticsContext::ThreadMetadata => ("thread_metadata", None),
+    // 不用缺失的上下文推断归属，也不将线程、轮次或工具标识写入告警。
+    let missing_context = match missing {
+        MissingAnalyticsContext::ThreadConnection => "thread_connection",
+        MissingAnalyticsContext::Connection => "connection",
+        MissingAnalyticsContext::ThreadMetadata => "thread_metadata",
     };
     tracing::warn!(
-        thread_id = %drop_site.thread_id,
-        turn_id = ?drop_site.turn_id,
-        review_id = ?drop_site.review_id,
-        item_id = ?drop_site.item_id,
+        code = "analytics.missing_context",
+        operation = "analytics.reduce",
+        event_kind = drop_site.event_name,
+        has_turn = drop_site.turn_id.is_some(),
+        has_review = drop_site.review_id.is_some(),
+        has_item = drop_site.item_id.is_some(),
         missing_context,
-        connection_id,
-        "dropping {} analytics event: missing analytics context",
-        drop_site.event_name
+        "dropping analytics event: missing analytics context"
     );
 }
 

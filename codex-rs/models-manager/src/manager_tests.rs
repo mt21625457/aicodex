@@ -32,6 +32,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 
+#[path = "etag_refresh_tests.rs"]
+mod etag_refresh_tests;
+
 #[path = "display_cache_tests.rs"]
 mod display_cache_tests;
 

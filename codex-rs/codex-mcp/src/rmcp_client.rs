@@ -11,6 +11,8 @@
 
 #[path = "rmcp_client/managed_client.rs"]
 mod managed_client;
+#[path = "rmcp_client/startup_diagnostics.rs"]
+pub(crate) mod startup_diagnostics;
 #[path = "rmcp_client/status.rs"]
 mod status;
 
@@ -236,11 +238,7 @@ impl CodexAppsStartupReconnect {
                         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                         let retry_after = codex_apps_reconnect_backoff(state.consecutive_failures);
                         state.retry_not_before = Some(TokioInstant::now() + retry_after);
-                        warn!(
-                            error = %error,
-                            retry_after_ms = retry_after.as_millis(),
-                            "Apps MCP startup reconnect failed; continuing with cached tools"
-                        );
+                        startup_diagnostics::report_apps_reconnect_failure(error, retry_after);
                         false
                     }
                 }
@@ -476,43 +474,14 @@ impl ManagedClientStartup {
                     Err(StartupOutcomeError::Cancelled)
                 }
             };
-            // HTTP startup and the optional grace deadline share one warning gate.
-            if let Err(StartupOutcomeError::Failed {
-                error: detail,
-                http_status,
-                is_authentication_required,
-                ..
-            }) = &outcome
-            {
-                if let Some(warning_emitted) = startup_warning_emitted {
-                    let reason = if *is_authentication_required {
-                        "authentication required; sign in to the MCP server"
-                    } else if *http_status == Some(403) {
-                        "HTTP 403 Forbidden"
-                    } else if *http_status == Some(404) {
-                        "HTTP 404 Not Found"
-                    } else if http_status.is_some() {
-                        "HTTP response error"
-                    } else if detail.contains("certificate") {
-                        "TLS certificate error"
-                    } else if detail.contains("dns error") {
-                        "DNS lookup failed"
-                    } else if detail.contains("Connection refused") {
-                        "connection refused"
-                    } else if detail.contains("http/request failed") {
-                        "HTTP request failed"
-                    } else if detail.contains("timed out") {
-                        "startup timed out"
-                    } else {
-                        "initialization failed"
-                    };
-                    // Transport errors may contain credentials in the endpoint URL.
-                    if !warning_emitted.swap(true, Ordering::Relaxed) {
-                        warn!(target: "codex_mcp_startup", server_name = ?server_name, reason, "MCP server unavailable");
-                    }
-                } else {
-                    warn!(server_name, error = %detail, "MCP server startup failed");
-                }
+            if let Some(warning_gate) = startup_warning_emitted {
+                startup_diagnostics::report_http_outcome(
+                    &server_name,
+                    &warning_gate,
+                    outcome.as_ref().map(|_| ()),
+                );
+            } else if let Err(StartupOutcomeError::Failed { error: detail, .. }) = &outcome {
+                warn!(server_name, error = %detail, "MCP server startup failed");
             }
             if outcome.is_ok()
                 && let Some(refresh_start) = refresh_start
@@ -807,7 +776,10 @@ impl AsyncManagedClient {
             },
             Err(StartupOutcomeError::Cancelled) => {}
             Err(error) => {
-                warn!("failed to initialize MCP client during shutdown: {error:#}");
+                // HTTP 启动结果已在握手完成时脱敏记录。这里等待清理，不把原始 URL 当成新错误输出。
+                if self.startup_warning_emitted.is_none() {
+                    warn!("failed to initialize MCP client during shutdown: {error:#}");
+                }
                 error.wait_for_shutdown().await;
             }
         }

@@ -67,7 +67,7 @@ impl McpRuntime {
         Ok((config, snapshot))
     }
 
-    /// Reads tools for unchanged, connected registrations on the requested page.
+    /// 只读取这一页中身份和配置未变的注册项，共用已连接的目录或正在进行的握手。
     pub async fn matching_status_snapshot(
         &self,
         expected: &McpConfig,
@@ -94,7 +94,7 @@ impl McpRuntime {
         {
             return McpServerStatusSnapshot::default();
         }
-        let mut connected = HashMap::new();
+        let mut reusable = HashMap::new();
         for key in keys {
             let Some(registration) = config.mcp_server_catalog.server(key) else {
                 continue;
@@ -110,13 +110,13 @@ impl McpRuntime {
             if current.connections.has_reusable_status_catalog(key).await
                 && let Some(server) = effective_mcp_server(config, auth, registration)
             {
-                connected.insert(key.clone(), server);
+                reusable.insert(key.clone(), server);
             }
         }
         current
             .status_snapshot(
                 config,
-                connected,
+                reusable,
                 McpSnapshotDetail::ToolsAndAuthOnly,
                 runtime_context,
             )

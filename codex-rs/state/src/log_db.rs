@@ -228,6 +228,20 @@ impl LogDbLayer {
     }
 }
 
+/// 兼容历史 router 错误和直接写入的诊断。整条替换才能同时去除外层 cwd、目标路径和多行补丁。
+/// 仅匹配分发入口，其他模块引用示例文本时不能误改正常业务诊断。
+pub(crate) fn legacy_patch_log_body(target: &str, body: &str) -> Option<&'static str> {
+    (target == "codex_core::tools::router"
+        && (body.starts_with("apply_patch verification failed:")
+            || body.contains("error=apply_patch verification failed:")
+            || body.contains("error=\"apply_patch verification failed:")
+            || body.contains("tool_name=apply_patch ")
+            || body.contains("tool_name=apply_patch}:")
+            || body.ends_with("tool_name=apply_patch")
+            || body.contains("tool_name=\"apply_patch\"")))
+    .then_some("code=app_server.patch.verification_failed")
+}
+
 impl<S> Layer<S> for LogDbLayer
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
@@ -336,8 +350,15 @@ where
             .thread_id
             .clone()
             .or_else(|| event_thread_id(event, &ctx));
-        let message = visitor.message.map(truncate_persisted_log_body);
-        let feedback_log_body = truncate_persisted_log_body(format_feedback_log_body(event, &ctx));
+        // 先投影再截断，避免长 span 把判别错误的字段截掉后留下路径。
+        let body = format_feedback_log_body(event, &ctx);
+        let (message, feedback_log_body) = match legacy_patch_log_body(target, &body) {
+            Some(safe) => (None, safe.to_owned()),
+            None => (
+                visitor.message.map(truncate_persisted_log_body),
+                truncate_persisted_log_body(body),
+            ),
+        };
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

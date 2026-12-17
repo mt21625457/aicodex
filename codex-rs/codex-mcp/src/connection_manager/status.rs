@@ -23,17 +23,22 @@ impl McpConnectionSet {
         })
     }
 
-    /// Reads readiness without starting deferred clients or consulting the OAuth store.
+    /// 只检查现有连接。状态页可等待同一线程正在进行的握手，不能唤醒休眠连接，
+    /// 也不能在凭据可能变化或上次启动已失败时阻止独立的重新发现。
     pub(crate) async fn has_reusable_status_catalog(&self, key: &McpServerKey) -> bool {
         let Some(view) = self.servers.get(key) else {
             return false;
         };
         let connection = &view.connection;
-        connection
-            .identity
-            .as_ref()
-            .is_some_and(McpServerConnectionIdentity::has_fixed_status_credentials)
-            && connection.client.connection_status().await == McpServerConnectionStatus::Connected
+        !connection.startup_is_dormant()
+            && connection
+                .identity
+                .as_ref()
+                .is_some_and(McpServerConnectionIdentity::has_fixed_status_credentials)
+            && matches!(
+                connection.client.connection_status().await,
+                McpServerConnectionStatus::Starting | McpServerConnectionStatus::Connected
+            )
     }
 
     pub(crate) async fn connection_statuses(

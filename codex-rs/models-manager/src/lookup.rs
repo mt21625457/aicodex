@@ -43,6 +43,8 @@ pub(crate) enum Resolution {
     Fetched(Option<u64>),
     Disabled,
     Failed,
+    /// 可选网关目录仍按失败统计，后台提示还需区分超时与拒绝。
+    OptionalTimeout,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,7 +69,9 @@ impl Resolution {
             Self::Snapshot if selection == CatalogSelection::DiscoveryDisabled => {
                 LookupOutcome(CatalogLookupResult::Bypass, source)
             }
-            Self::Failed => LookupOutcome(CatalogLookupResult::Error, source),
+            Self::Failed | Self::OptionalTimeout => {
+                LookupOutcome(CatalogLookupResult::Error, source)
+            }
             Self::Fetched(generation) => {
                 if usable && generation == Some(state.generation) {
                     LookupOutcome(CatalogLookupResult::Miss, CatalogLookupSource::Endpoint)

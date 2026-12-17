@@ -19,6 +19,12 @@
 | [CORE-011](CORE-011-upstream-0175-merge-compatibility.md) | 合并 0.175.0 时工具命名、会话回放和客户端契约迁移 | 本机验证记录见详情 | 内核、传输、App Server、TUI 与 SDK |
 | [CORE-012](CORE-012-upstream-0177-merge-compatibility.md) | 合并 0.177.3 时兼容本地内核、客户端及发布契约 | 本机验证记录见详情 | 内核、App Server、TUI、SDK 与发布 |
 | [CORE-013](CORE-013-mcp-conformance.md) | MCP 兼容性套件的 28 项失败和审查套件的 26 项失败 | 两套本机验收通过 | MCP 目录、交互表单、多轮输入和 OAuth |
+| [CORE-014](CORE-014-memory-consolidation-delegation.md) | 记忆整理继承普通会话的委派能力 | 已修复，安装待验收 | 后台整理与工具选择 |
+| [CORE-015](CORE-015-patch-log-privacy.md) | 补丁校验日志泄露目标路径和代码内容 | 已修复，安装待验收 | 工具分发、日志与反馈 |
+| [CORE-016](CORE-016-model-catalog-etag-refresh.md) | 共享模型目录收到并发变更提示后重复刷新 | 已修复，真实网关待验收 | 模型目录与后台刷新 |
+| [CORE-017](CORE-017-mcp-startup-and-status.md) | 同线程 MCP 状态查询重复握手及启动结果丢失 | 已修复，真实服务待验收 | MCP 状态查询与启动诊断 |
+| [CORE-018](CORE-018-optional-request-warning-privacy.md) | 额度详情与分析事件的失败日志暴露原始内容 | 已修复，真实服务待验收 | 分析事件与额度详情 |
+| [CORE-019](CORE-019-remote-plugin-bundle-retry.md) | 插件包下载在响应中断后缺少有限重读 | 已修复，真实下载待验收 | 远程插件包 |
 
 ## 记录和关闭要求
 

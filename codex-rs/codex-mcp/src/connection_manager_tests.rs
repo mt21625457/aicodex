@@ -5,6 +5,8 @@ use crate::McpServerKey;
 mod network_policy_tests;
 #[path = "connection_manager/startup_wait_tests.rs"]
 mod startup_wait_tests;
+#[path = "connection_manager/status_tests.rs"]
+mod status_tests;
 use crate::McpBinding;
 use crate::McpServerPermissions;
 use crate::client_tool_catalog::ClientToolCatalog;

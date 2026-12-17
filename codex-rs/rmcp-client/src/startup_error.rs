@@ -18,25 +18,27 @@ pub fn startup_http_status(error: &Error) -> Option<u16> {
         if let Some(handshake) = source.downcast_ref::<HandshakeError>() {
             return handshake.status;
         }
-        let ClientOperationError::Service(ServiceError::TransportSend(error)) =
-            source.downcast_ref::<ClientOperationError>()?
-        else {
-            return None;
-        };
-        match error
-            .error
-            .downcast_ref::<StreamableHttpError<StreamableHttpClientAdapterError>>()?
-        {
-            StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
-                status,
-                ..
-            }) => Some(*status),
-            StreamableHttpError::Client(StreamableHttpClientAdapterError::SessionExpired404) => {
-                Some(404)
-            }
-            _ => None,
-        }
+        operation_http_status(source.downcast_ref::<ClientOperationError>()?)
     })
+}
+
+pub(crate) fn operation_http_status(error: &ClientOperationError) -> Option<u16> {
+    let ClientOperationError::Service(ServiceError::TransportSend(error)) = error else {
+        return None;
+    };
+    match error
+        .error
+        .downcast_ref::<StreamableHttpError<StreamableHttpClientAdapterError>>()?
+    {
+        StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
+            status,
+            ..
+        }) => Some(*status),
+        StreamableHttpError::Client(StreamableHttpClientAdapterError::SessionExpired404) => {
+            Some(404)
+        }
+        _ => None,
+    }
 }
 
 /// Returns whether an RMCP client error indicates that authentication is required.

@@ -110,15 +110,21 @@ impl RmcpClient {
             let Some((attempt, delay_ms)) = retry else {
                 return Err(error);
             };
-            if handshake.is_none() || !Self::is_retryable_initialize_error(&error) {
+            let TransportRecipe::StreamableHttp { server_name, .. } = &self.transport_recipe else {
                 return Err(error);
-            }
+            };
+            let Some(operation) = Self::retryable_initialize_operation(&error) else {
+                return Err(error);
+            };
 
+            // 传输错误可带完整 URL、响应正文或动态凭据。保留服务器和失败阶段，不展开错误链。
             warn!(
+                ?server_name,
+                operation,
+                http_status = ?crate::startup_http_status(&error),
                 attempt = attempt + 1,
                 max_attempts = retry_delays_ms.len() + 1,
                 delay_ms,
-                error = %error,
                 "streamable HTTP MCP initialize failed with a retryable error; retrying"
             );
             let delay = Duration::from_millis(delay_ms);
@@ -135,28 +141,27 @@ impl RmcpClient {
         }
     }
 
-    fn is_retryable_initialize_error(error: &anyhow::Error) -> bool {
-        error.chain().any(|source| {
-            source
+    /// 只返回允许重试的握手阶段。回退后的失败仍由最后一次协议协商决定。
+    fn retryable_initialize_operation(error: &anyhow::Error) -> Option<&'static str> {
+        error.chain().find_map(|source| {
+            let initialize = source
                 .downcast_ref::<HandshakeError>()
-                .is_some_and(|error| Self::is_retryable_client_initialize_error(&error.source))
-                || source
-                    .downcast_ref::<ClientInitializeError>()
-                    .is_some_and(Self::is_retryable_client_initialize_error)
+                .map(|error| &error.source)
+                .or_else(|| source.downcast_ref::<ClientInitializeError>())?;
+            let (context, transport) = handshake_http_error(initialize)?;
+            let retryable = Self::is_retryable_streamable_http_error(transport);
+            match context {
+                "send initialize request" if retryable => Some("initialize"),
+                "send discover request" if retryable => Some("server/discover"),
+                "send initialized notification"
+                    if retryable
+                        || matches!(transport, StreamableHttpError::TransportChannelClosed) =>
+                {
+                    Some("notifications/initialized")
+                }
+                _ => None,
+            }
         })
-    }
-
-    fn is_retryable_client_initialize_error(error: &ClientInitializeError) -> bool {
-        match handshake_http_error(error) {
-            Some(("send initialize request" | "send discover request", error)) => {
-                Self::is_retryable_streamable_http_error(error)
-            }
-            Some(("send initialized notification", error)) => {
-                matches!(error, StreamableHttpError::TransportChannelClosed)
-                    || Self::is_retryable_streamable_http_error(error)
-            }
-            _ => false,
-        }
     }
 
     pub(super) fn is_retryable_streamable_http_error(

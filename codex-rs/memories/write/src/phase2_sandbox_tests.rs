@@ -96,13 +96,14 @@ async fn consolidation_uses_canonical_parent_enforcement() -> anyhow::Result<()>
         Constrained::allow_only(AskForApproval::Never),
         Constrained::allow_only(PermissionProfile::read_only()),
     )?;
-    assert!(
+    assert_eq!(
         agent::get_config(
             &constrained_config,
             PermissionProfile::workspace_write(),
             provider.as_ref(),
         )
-        .is_none()
+        .unwrap_err(),
+        "failed_sandbox_policy"
     );
 
     test.codex.shutdown_and_wait().await?;

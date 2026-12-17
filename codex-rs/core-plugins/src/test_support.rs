@@ -412,6 +412,7 @@ pub(crate) fn isolated_loopback_bundle_test(test_name: &str) -> anyhow::Result<b
         .args(["--exact", test_name, "--nocapture"])
         .env(CHILD, test_name)
         .env("CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
         .output()?;
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),

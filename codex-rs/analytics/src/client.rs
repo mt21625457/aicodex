@@ -1184,7 +1184,14 @@ async fn send_track_events(
     }
     while let Some(result) = requests.join_next().await {
         if let Err(error) = result {
-            tracing::warn!(%error, "analytics product stream failed");
+            warn_delivery_failure(
+                if error.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "worker_panic"
+                },
+                None,
+            );
         }
     }
 }
@@ -1212,6 +1219,17 @@ fn track_event_request_batches(events: Vec<TrackEventRequest>) -> Vec<Vec<TrackE
     batches
 }
 
+/// 投递失败只记录固定阶段与数值状态。网络错误可能携带 URL，响应正文可能包含用户数据。
+fn warn_delivery_failure(stage: &'static str, status: Option<u16>) {
+    tracing::warn!(
+        code = "analytics.delivery_failed",
+        operation = "analytics.send",
+        stage,
+        status,
+        "analytics delivery failed"
+    );
+}
+
 async fn send_track_events_request(
     auth: &CodexAuth,
     destination: &AnalyticsEventsDestination,
@@ -1235,15 +1253,15 @@ async fn send_track_events_request(
         return;
     };
     if runtime_auth.is_some()
-        && let Err(error) = codex_model_provider::validate_runtime_destination(Some(&url))
+        && codex_model_provider::validate_runtime_destination(Some(&url)).is_err()
     {
-        tracing::warn!("failed to authenticate events request: {error}");
+        warn_delivery_failure("destination", None);
         return;
     }
     let runtime = match runtime_auth {
         Some((slot, mode)) => {
             let Some(manager) = slot.get() else {
-                tracing::warn!("runtime authentication has not been initialized for events");
+                warn_delivery_failure("runtime_not_ready", None);
                 return;
             };
             Some((Arc::clone(manager), *mode))
@@ -1270,22 +1288,22 @@ async fn send_track_events_request(
     .await;
     let (headers, factory) = match resolved {
         Ok(resolved) => resolved,
-        Err(error) => {
-            tracing::warn!("failed to authenticate events request: {error}");
+        Err(_) => {
+            warn_delivery_failure("authenticate", None);
             return;
         }
     };
-    let client = codex_login::default_client::create_client_for_route_async(
-        factory,
-        url.clone(),
-        codex_http_client::ClientRouteClass::Api,
-        codex_login::default_client::ClientRedirectPolicy::Default,
-    )
-    .await;
+    let client =
+        codex_login::default_client::create_client_for_route_without_request_logging_async(
+            factory,
+            url.clone(),
+            codex_http_client::ClientRouteClass::Api,
+        )
+        .await;
     let client = match client {
         Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(%error, "failed to build events client");
+        Err(_) => {
+            warn_delivery_failure("build_client", None);
             return;
         }
     };
@@ -1303,12 +1321,18 @@ async fn send_track_events_request(
     match response {
         Ok(response) if response.status().is_success() => {}
         Ok(response) => {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            tracing::warn!("events failed with status {status}: {body}");
+            // 失败时无需等待或缓冲整个响应正文，也不自动重投状态不明的事件。
+            warn_delivery_failure("http_status", Some(response.status().as_u16()));
         }
         Err(err) => {
-            tracing::warn!("failed to send events request: {err}");
+            let stage = if err.is_timeout() {
+                "timeout"
+            } else if err.is_connect() {
+                "connect"
+            } else {
+                "transport"
+            };
+            warn_delivery_failure(stage, None);
         }
     }
 }

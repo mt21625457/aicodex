@@ -739,3 +739,102 @@ fn namespace_function_names(specs: &[ToolSpec], namespace_name: &str) -> Vec<Str
         })
         .unwrap_or_default()
 }
+
+#[tokio::test]
+async fn patch_log_privacy_preserves_tool_error_in_both_dispatch_paths() -> anyhow::Result<()> {
+    use crate::tools::context::ToolCallState;
+    use crate::tools::handlers::ApplyPatchHandler;
+    use crate::tools::registry::ToolRegistry;
+    use codex_feedback::CodexFeedback;
+    use codex_protocol::openai_models::ToolMode;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let (session, turn) = make_session_and_context().await;
+    let session = Arc::new(session);
+    let step = StepContext::for_test(Arc::new(turn));
+    let router = ToolRouter::from_parts(
+        ToolRegistry::with_handler_for_test(Arc::new(ApplyPatchHandler::new(
+            /*multi_environment*/ false,
+        ))),
+        Vec::new(),
+        ToolMode::Direct,
+        BTreeMap::new(),
+        /*exec_definitions*/ None,
+        /*tool_namespaces_info*/ None,
+        &[],
+    );
+    let feedback = CodexFeedback::new();
+    let _guard = tracing_subscriber::registry()
+        .with(feedback.logger_layer())
+        .set_default();
+
+    // 空更新块在解析阶段报错，真实校验器会在工具返回值中携带路径，且不会访问文件系统。
+    let name = "synthetic-private-target.txt";
+    for stateful in [false, true] {
+        let call = ToolCall {
+            tool_name: ToolName::plain("apply_patch"),
+            call_id: if stateful { "patch-a" } else { "patch-b" }.into(),
+            payload: ToolPayload::Custom {
+                input: format!("*** Begin Patch\n*** Update File: {name}\n*** End Patch"),
+            },
+            encrypted_function_args: None,
+            native_call: None,
+        };
+        let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
+        let result = if stateful {
+            router
+                .dispatch_tool_call_with_state(
+                    Arc::clone(&session),
+                    Arc::clone(&step),
+                    CancellationToken::new(),
+                    tracker,
+                    call,
+                    ToolCallSource::Direct,
+                    Arc::new(ToolCallState::default()),
+                )
+                .await
+        } else {
+            router
+                .dispatch_tool_call_with_code_mode_result(
+                    Arc::clone(&session),
+                    Arc::clone(&step),
+                    CancellationToken::new(),
+                    tracker,
+                    call,
+                    ToolCallSource::Direct,
+                )
+                .await
+        };
+        let Err(error) = result else {
+            panic!("empty patch must fail validation")
+        };
+        assert!(error.to_string().contains(name));
+    }
+    let result = router
+        .dispatch_tool_call_with_code_mode_result(
+            session,
+            step,
+            CancellationToken::new(),
+            Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+            ToolCall {
+                tool_name: ToolName::namespaced("synthetic", "apply_patch"),
+                call_id: "external-patch".into(),
+                payload: ToolPayload::Custom {
+                    input: String::new(),
+                },
+                encrypted_function_args: None,
+                native_call: None,
+            },
+            ToolCallSource::Direct,
+        )
+        .await;
+    let Err(external_error) = result else {
+        panic!("unregistered third-party tool must fail dispatch")
+    };
+    let logs = String::from_utf8(feedback.snapshot(None).log_attachment(None).buffer)?;
+    assert_eq!(logs.matches("app_server.patch.invalid_format").count(), 2);
+    assert!(!logs.contains(name));
+    assert!(logs.contains(&external_error.to_string()));
+    Ok(())
+}

@@ -36,9 +36,15 @@ fn retryable_initialize_error_includes_discovery_and_initialized_notification_co
 
     assert_eq!(
         contexts.map(|context| {
-            RmcpClient::is_retryable_client_initialize_error(&retryable_initialize_error(context))
+            let error = anyhow::Error::new(retryable_initialize_error(context));
+            RmcpClient::retryable_initialize_operation(&error)
         }),
-        [true, true, true, false],
+        [
+            Some("server/discover"),
+            Some("initialize"),
+            Some("notifications/initialized"),
+            None,
+        ],
     );
 }
 
@@ -154,6 +160,15 @@ async fn discovery_retries_remember_offers_across_transports() -> anyhow::Result
     use wiremock::ResponseTemplate;
     use wiremock::matchers::method;
 
+    // 只采集本线程握手重试的日志，最终返回给调用者的错误仍需保留原始响应。
+    let capture = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Arc::new(capture.reopen()?))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
     for (offer_status, rejection_status, expected) in [
         (
             None,
@@ -201,7 +216,7 @@ async fn discovery_retries_remember_offers_across_transports() -> anyhow::Result
         let client = RmcpClient::new_streamable_http_client_with_protocol_mode(
             "test",
             &server.uri(),
-            /*bearer_token*/ None,
+            /*bearer_token*/ Some("loopback-fixture".to_string()),
             /*http_headers*/ None,
             /*env_http_headers*/ None,
             OAuthCredentialsStoreMode::File,
@@ -247,6 +262,100 @@ async fn discovery_retries_remember_offers_across_transports() -> anyhow::Result
         } else {
             result?;
         }
+    }
+    let output = std::fs::read_to_string(capture.path())?;
+    let retries = output
+        .lines()
+        .filter(|line| line.contains("streamable HTTP MCP initialize failed"))
+        .collect::<Vec<_>>();
+    assert!(!retries.is_empty());
+    for line in retries {
+        assert!(line.contains("server/discover"));
+        assert!(line.contains(r#"server_name="test""#));
+        assert!(!line.contains("discovery failed"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tools_list_retry_logs_status_without_the_response_body() -> anyhow::Result<()> {
+    use codex_config::types::AuthKeyringBackendKind;
+    use codex_config::types::OAuthCredentialsStoreMode;
+    use rmcp::model::ClientCapabilities;
+    use rmcp::model::Implementation;
+    use rmcp::model::InitializeRequestParams;
+    use serde_json::Value;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::Request;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::method;
+
+    let capture = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Arc::new(capture.reopen()?))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let detail = "sensitive tool list response";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let body: Value = req.body_json().expect("JSON-RPC request");
+            match body["method"].as_str().expect("method") {
+                "initialize" => ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": body["id"], "result": {
+                        "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "test", "version": "1"}
+                    }
+                })),
+                "notifications/initialized" => ResponseTemplate::new(202),
+                "tools/list" => ResponseTemplate::new(503).set_body_string(detail),
+                other => panic!("unexpected method: {other}"),
+            }
+        })
+        .mount(&server)
+        .await;
+    let client = RmcpClient::new_streamable_http_client(
+        "catalog",
+        &server.uri(),
+        /*bearer_token*/ Some("loopback-fixture".to_string()),
+        /*http_headers*/ None,
+        /*env_http_headers*/ None,
+        OAuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+        codex_exec_server::Environment::default_for_tests().get_http_client(),
+        /*auth_provider*/ None,
+    )
+    .await?;
+    let timeout = Some(Duration::from_secs(5));
+    client
+        .initialize(
+            InitializeRequestParams::new(
+                ClientCapabilities::default(),
+                Implementation::new("test", "1"),
+            ),
+            timeout,
+            Box::new(|_, _| panic!("unexpected elicitation")),
+        )
+        .await?;
+    let error = client
+        .list_tools(/*params*/ None, timeout)
+        .await
+        .expect_err("all tool listings fail");
+    assert!(format!("{error:#}").contains(detail));
+    let output = std::fs::read_to_string(capture.path())?;
+    let retries = output
+        .lines()
+        .filter(|line| line.contains("streamable HTTP MCP tools/list failed"))
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 2);
+    for line in retries {
+        assert!(line.contains(r#"server_name=Some("catalog")"#));
+        assert!(line.contains("http_status=Some(503)"));
+        assert!(!line.contains(detail));
     }
     Ok(())
 }

@@ -15,7 +15,6 @@ use tracing::Instrument;
 use tracing::instrument;
 use tracing::trace;
 use tracing::trace_span;
-use tracing::warn;
 
 use super::McpConnectionSet;
 use super::McpServerView;
@@ -36,6 +35,7 @@ use crate::rmcp_client::MCP_TOOLS_LIST_DURATION_METRIC;
 use crate::rmcp_client::ManagedClient;
 use crate::rmcp_client::StartupOutcomeError;
 use crate::rmcp_client::list_tools_for_client_uncached;
+use crate::rmcp_client::startup_diagnostics::report_http_omission;
 use crate::runtime::emit_duration;
 use crate::tools::ToolInfo;
 use crate::tools::normalize_tools_for_model_with_prefix;
@@ -471,10 +471,8 @@ impl McpConnectionSet {
                     && !(accepts_cached_catalog
                         && self.required_servers.binary_search(server_name).is_ok())
                 {
-                    if let Some(warning_emitted) = &view.connection.client.startup_warning_emitted
-                        && !warning_emitted.swap(true, Ordering::Relaxed)
-                    {
-                        warn!(target: "codex_mcp_startup", server_name = ?server_name.name(), reason = "startup still pending; omitted from this turn", "MCP server unavailable");
+                    if let Some(gate) = &view.connection.client.startup_warning_emitted {
+                        report_http_omission(server_name.name(), gate);
                     }
                     return None;
                 }

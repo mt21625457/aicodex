@@ -95,15 +95,17 @@ pub async fn run(
     }
 
     // 3. Build the locked-down config used by the consolidation agent.
-    let Some(agent_config) = agent::get_config(
+    let agent_config = match agent::get_config(
         config.as_ref(),
         parent_permission_profile,
         context.provider(),
-    ) else {
-        // If we can't get the config, we can't consolidate.
-        tracing::error!("failed to get agent config");
-        job::failed(context.as_ref(), &db, &claim, "failed_sandbox_policy").await;
-        return;
+    ) {
+        Ok(agent_config) => agent_config,
+        Err(reason) => {
+            tracing::error!(reason, "failed to get memory consolidation agent config");
+            job::failed(context.as_ref(), &db, &claim, reason).await;
+            return;
+        }
     };
 
     // 4. Load current DB-backed Phase 2 inputs.
@@ -311,7 +313,7 @@ mod agent {
         config: &Config,
         parent_permission_profile: PermissionProfile,
         provider: &dyn ModelProvider,
-    ) -> Option<Config> {
+    ) -> Result<Config, &'static str> {
         let root = config
             .codex_home
             .join(config.memories.version.directory_name());
@@ -328,8 +330,19 @@ mod agent {
         agent_config.mcp_servers = Constrained::allow_only(HashMap::new());
         // Approval policy
         agent_config.permissions.approval_policy = Constrained::allow_only(AskForApproval::Never);
-        // Consolidation runs as an internal worker and must not recursively delegate.
-        let _ = agent_config.features.disable(Feature::Collab);
+        // V2 takes precedence over agents_enabled. Otherwise agents_enabled=false
+        // disables both model-selected delegation and the Collab fallback.
+        agent_config.agents_enabled = false;
+        let mut features = agent_config.features.get().clone();
+        features
+            .disable(Feature::Collab)
+            .disable(Feature::MultiAgentV2);
+        // Managed requirements can restore V2 even when set succeeds.
+        if agent_config.features.set(features).is_err()
+            || agent_config.features.enabled(Feature::MultiAgentV2)
+        {
+            return Err("failed_delegation_policy");
+        }
         let _ = agent_config.features.disable(Feature::MemoryTool);
         let _ = agent_config.features.disable(Feature::Apps);
         let _ = agent_config.features.disable(Feature::Plugins);
@@ -359,7 +372,7 @@ mod agent {
         agent_config
             .permissions
             .set_permission_profile(permission_profile)
-            .ok()?;
+            .map_err(|_| "failed_sandbox_policy")?;
 
         agent_config.model = Some(
             config
@@ -371,7 +384,7 @@ mod agent {
         agent_config.model_reasoning_effort = Some(crate::stage_two::REASONING_EFFORT);
         agent_config.service_tier = Some(config.memories.consolidation_service_tier.clone());
 
-        Some(agent_config)
+        Ok(agent_config)
     }
 
     pub(super) fn get_prompt(root: &Path, version: MemoryVersion) -> Vec<UserInput> {
@@ -564,6 +577,9 @@ mod agent {
     }
 }
 
+#[cfg(test)]
+#[path = "phase2_delegation_tests.rs"]
+mod delegation_tests;
 #[cfg(test)]
 #[path = "phase2_sandbox_tests.rs"]
 mod sandbox_tests;

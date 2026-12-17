@@ -2140,14 +2140,15 @@ impl RmcpClient {
             timeout
         };
 
-        match Self::run_service_operation_with_transient_retries(
-            Arc::clone(&session.service),
-            label,
-            operation_timeout,
-            pause_state.clone(),
-            &operation,
-        )
-        .await
+        match self
+            .run_service_operation_with_transient_retries(
+                Arc::clone(&session.service),
+                label,
+                operation_timeout,
+                pause_state.clone(),
+                &operation,
+            )
+            .await
         {
             Ok(result) => Ok(result),
             Err(error) if Self::is_session_expired_404(&error) => {
@@ -2162,7 +2163,7 @@ impl RmcpClient {
                             tracing::error!(server = ?server_name, operation = label, "MCP operation failed during session recovery");
                         }
                     })?;
-                Self::run_service_operation_with_transient_retries(
+                self.run_service_operation_with_transient_retries(
                     Arc::clone(&recovered.service),
                     label,
                     timeout,
@@ -2177,6 +2178,7 @@ impl RmcpClient {
     }
 
     async fn run_service_operation_with_transient_retries<T, F, Fut, E>(
+        &self,
         service: Arc<RunningService<RoleClient, ElicitationClientService>>,
         label: &str,
         timeout: Option<Duration>,
@@ -2212,11 +2214,17 @@ impl RmcpClient {
                         return Err(error);
                     };
                     let delay = Duration::from_millis(retry_delay_ms);
+                    let server_name = match &self.transport_recipe {
+                        TransportRecipe::StreamableHttp { server_name, .. } => Some(server_name),
+                        _ => None,
+                    };
                     warn!(
+                        ?server_name,
+                        operation = label,
+                        http_status = ?crate::startup_error::operation_http_status(&error),
                         attempt = attempt + 1,
                         max_attempts = STREAMABLE_HTTP_RETRY_DELAYS_MS.len() + 1,
                         delay_ms = delay.as_millis(),
-                        error = %error,
                         "streamable HTTP MCP tools/list failed with a retryable error; retrying"
                     );
                     if !sleep_with_retry_deadline(delay, retry_deadline).await {

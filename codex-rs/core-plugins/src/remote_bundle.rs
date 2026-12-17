@@ -372,9 +372,59 @@ async fn download_remote_plugin_bundle_with_limit(
     bundle_download_url: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, RemotePluginBundleInstallError> {
+    // 同一 GET 最多重读一次。每次重新检查权限和重定向，共用原有超时预算。
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+    let deadline = tokio::time::Instant::now() + REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT;
+    let (response, host) = request_bundle(
+        config,
+        bundle_download_url,
+        REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT,
+    )
+    .await?;
+    let expected = response.content_length();
+    let mut body = Vec::new();
+    let Err(error) = read_response_body_with_limit(response, &host, max_bytes, &mut body).await
+    else {
+        return Ok(body);
+    };
+
+    // reqwest 的 decode 也可能表示完整响应格式错误。仅在已知传输长度且字节不足时重试，
+    // 不重试内容解压、未知长度、超时、权限撤销、超限或完整性校验失败。
+    let interrupted = expected.is_some_and(|len| (body.len() as u64) < len)
+        && matches!(
+            &error,
+            RemotePluginBundleInstallError::DownloadBody {
+                source: RouteAwareRequestError::Request(source), ..
+            } if !source.is_timeout() && (source.is_body() || source.is_decode())
+        );
+    if !interrupted
+        || deadline.saturating_duration_since(tokio::time::Instant::now()) <= RETRY_DELAY
+    {
+        return Err(error);
+    }
+    tokio::time::sleep(RETRY_DELAY).await;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(error);
+    }
+    tracing::debug!(
+        code = "remote_plugin.bundle.body_retry",
+        "retrying truncated plugin bundle download"
+    );
+    body.clear();
+    let (response, host) = request_bundle(config, bundle_download_url, remaining).await?;
+    read_response_body_with_limit(response, &host, max_bytes, &mut body).await?;
+    Ok(body)
+}
+
+async fn request_bundle(
+    config: &RemotePluginServiceConfig,
+    bundle_download_url: &str,
+    timeout: Duration,
+) -> Result<(HttpResponse, String), RemotePluginBundleInstallError> {
     let response = config
         .http_request(Method::GET, bundle_download_url)
-        .timeout(REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|source| RemotePluginBundleInstallError::DownloadRequest {
@@ -435,19 +485,19 @@ async fn download_remote_plugin_bundle_with_limit(
         return Err(RemotePluginBundleInstallError::DownloadStatus { host, status, body });
     }
 
-    read_response_body_with_limit(response, &host, max_bytes).await
+    Ok((response, host))
 }
 
 async fn read_response_body_with_limit(
     mut response: HttpResponse,
     host: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, RemotePluginBundleInstallError> {
+    body: &mut Vec<u8>,
+) -> Result<(), RemotePluginBundleInstallError> {
     if let Some(content_length) = response.content_length() {
         enforce_download_size_limit(host, content_length, max_bytes)?;
     }
 
-    let mut body = Vec::new();
     while let Some(chunk) =
         response
             .chunk()
@@ -462,7 +512,7 @@ async fn read_response_body_with_limit(
         body.extend_from_slice(&chunk);
     }
 
-    Ok(body)
+    Ok(())
 }
 
 fn enforce_download_size_limit(
@@ -1223,3 +1273,7 @@ mod runtime_auth_tests;
 #[cfg(test)]
 #[path = "remote_bundle_signing_key_cache_tests.rs"]
 mod signing_key_cache_tests;
+
+#[cfg(test)]
+#[path = "remote_bundle_retry_tests.rs"]
+mod retry_tests;

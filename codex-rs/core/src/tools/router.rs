@@ -48,6 +48,9 @@ use tracing::instrument;
 
 pub use crate::tools::context::ToolCallSource;
 
+#[path = "router_patch_log.rs"]
+mod patch_log;
+
 const EXPOSURE_DIRECT: &str = "direct";
 const EXPOSURE_DIRECT_MODEL_ONLY: &str = "direct_model_only";
 const EXPOSURE_DEFERRED: &str = "deferred";
@@ -486,7 +489,7 @@ impl ToolRouter {
     }
 
     #[allow(dead_code)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all)]
     pub async fn dispatch_tool_call_with_code_mode_result(
         &self,
         session: Arc<Session>,
@@ -496,6 +499,9 @@ impl ToolRouter {
         call: ToolCall,
         source: ToolCallSource,
     ) -> Result<AnyToolResult, FunctionCallError> {
+        let thread_id = session.thread_id;
+        let is_patch =
+            call.tool_name.is_default_namespace() && call.tool_name.name == "apply_patch";
         self.dispatch_tool_call_with_code_mode_result_inner(
             session,
             step_context,
@@ -506,9 +512,10 @@ impl ToolRouter {
             /*call_state*/ None,
         )
         .await
+        .inspect_err(|error| patch_log::record_dispatch_error(thread_id, is_patch, error))
     }
 
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_tool_call_with_state(
         &self,
@@ -520,6 +527,9 @@ impl ToolRouter {
         source: ToolCallSource,
         call_state: Arc<ToolCallState>,
     ) -> Result<AnyToolResult, FunctionCallError> {
+        let thread_id = session.thread_id;
+        let is_patch =
+            call.tool_name.is_default_namespace() && call.tool_name.name == "apply_patch";
         self.dispatch_tool_call_with_code_mode_result_inner(
             session,
             step_context,
@@ -530,6 +540,7 @@ impl ToolRouter {
             Some(call_state),
         )
         .await
+        .inspect_err(|error| patch_log::record_dispatch_error(thread_id, is_patch, error))
     }
 
     #[allow(clippy::too_many_arguments)]

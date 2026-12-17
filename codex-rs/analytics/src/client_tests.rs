@@ -115,6 +115,8 @@ use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
+#[path = "delivery_warning_tests.rs"]
+mod delivery_warning_tests;
 #[path = "client_product_tests.rs"]
 mod product_tests;
 #[path = "client_transport_tests.rs"]

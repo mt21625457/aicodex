@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_db::legacy_patch_log_body;
 use crate::model::bounded_persisted_log_body;
 use std::borrow::Cow;
 
@@ -41,6 +42,7 @@ impl StateRuntime {
                     .feedback_log_body
                     .as_deref()
                     .or(entry.message.as_deref())
+                    .map(|body| legacy_patch_log_body(&entry.target, body).unwrap_or(body))
                     .map(bounded_persisted_log_body),
                 thread_id: entry.thread_id.as_deref(),
                 process_uuid: entry.process_uuid.as_deref(),
@@ -341,10 +343,18 @@ WHERE id IN (
             builder.push(" LIMIT ").push_bind(limit as i64);
         }
 
-        let rows = builder
+        let mut rows = builder
             .build_query_as::<LogRow>()
             .fetch_all(self.diagnostic_logs_pool()?)
             .await?;
+        // 历史记录只在读出时投影，不改写已有数据库。
+        for row in &mut rows {
+            if let Some(body) = &mut row.message
+                && let Some(safe) = legacy_patch_log_body(&row.target, body)
+            {
+                *body = safe.to_owned();
+            }
+        }
         Ok(rows)
     }
 
@@ -416,7 +426,7 @@ latest_processes AS (
     FROM requested_threads
 ),
 feedback_logs AS (
-    SELECT ts, ts_nanos, level, feedback_log_body, estimated_bytes, id
+    SELECT ts, ts_nanos, level, target, feedback_log_body, estimated_bytes, id
     FROM logs
     WHERE feedback_log_body IS NOT NULL AND (
         thread_id IN (SELECT thread_id FROM requested_threads)
@@ -435,6 +445,7 @@ bounded_feedback_logs AS (
         ts,
         ts_nanos,
         level,
+        target,
         feedback_log_body,
         id,
         SUM(estimated_bytes) OVER (
@@ -442,7 +453,7 @@ bounded_feedback_logs AS (
         ) AS cumulative_estimated_bytes
     FROM feedback_logs
 )
-SELECT ts, ts_nanos, level, feedback_log_body
+SELECT ts, ts_nanos, level, target, feedback_log_body
 FROM bounded_feedback_logs
 WHERE cumulative_estimated_bytes <=
 "#,
@@ -457,8 +468,10 @@ WHERE cumulative_estimated_bytes <=
         let mut lines = Vec::new();
         let mut total_bytes = 0usize;
         for row in rows {
-            let line =
-                format_feedback_log_line(row.ts, row.ts_nanos, &row.level, &row.feedback_log_body);
+            // 当前与历史 SQLite 文件共用此出口，按整行投影后再计算反馈字节预算。
+            let body = legacy_patch_log_body(&row.target, &row.feedback_log_body)
+                .unwrap_or(&row.feedback_log_body);
+            let line = format_feedback_log_line(row.ts, row.ts_nanos, &row.level, body);
             if total_bytes.saturating_add(line.len()) > max_bytes {
                 break;
             }
@@ -540,6 +553,7 @@ struct FeedbackLogRow {
     ts: i64,
     ts_nanos: i64,
     level: String,
+    target: String,
     feedback_log_body: String,
 }
 
@@ -626,6 +640,10 @@ fn push_like_filters(builder: &mut QueryBuilder<Sqlite>, column: &str, filters: 
     }
     builder.push(")");
 }
+
+#[cfg(test)]
+#[path = "patch_log_privacy_tests.rs"]
+mod patch_log_privacy_tests;
 
 #[cfg(test)]
 mod tests {
