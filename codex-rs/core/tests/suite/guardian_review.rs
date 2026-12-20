@@ -161,8 +161,11 @@ async fn guardian_session_inherits_parent_http_fallback(
     expected_guardian_path: &str,
     response_id_present: bool,
 ) -> Result<()> {
-    let credits_enabled = auth.uses_codex_backend() && provider_name == "OpenAI";
-    let requests_parent_credits = credits_enabled && auth.is_chatgpt_auth();
+    let follows_actor = codex_guardian_reviewer::follow_active_model();
+    let backend = auth.uses_codex_backend() && provider_name == "OpenAI";
+    let requests_parent_credits = backend && auth.is_chatgpt_auth();
+    // 夹具主模型 gpt-5.5 保留普通 Guardian 归因，不继承专用模型的计费资格。
+    let credits_enabled = backend && !follows_actor;
     skip_if_no_network!(Ok(()));
 
     let configured_policy = "Use the task-configured Guardian policy.";
@@ -289,6 +292,10 @@ async fn guardian_session_inherits_parent_http_fallback(
     for request in responses.requests() {
         let body = request.body_json();
         if body["client_metadata"]["x-openai-subagent"] != "guardian" {
+            if follows_actor {
+                assert_eq!(body["model"], "gpt-5.5");
+                assert_eq!(guardian_request.body_json()["model"], body["model"]);
+            }
             assert_eq!(request.header("x-codex-guardian"), None);
             assert_eq!(
                 (
@@ -445,6 +452,11 @@ async fn guardian_custom_gateway_selects_reviewer_by_catalog_origin(
         .iter()
         .find(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
         .expect("Guardian must review the action");
+    let expected_model = if codex_guardian_reviewer::follow_active_model() {
+        "gateway-main"
+    } else {
+        expected_model
+    };
     assert_eq!(reviewer.body_json()["model"], expected_model);
     test.codex.shutdown_and_wait().await?;
     Ok(())

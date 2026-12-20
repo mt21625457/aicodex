@@ -205,6 +205,14 @@ impl ThreadConfigSnapshot {
     }
 }
 
+/// Provider, model, and request service tier captured from one settings snapshot.
+pub struct CurrentModelConfig {
+    pub config: Arc<crate::config::Config>,
+    pub model: Arc<CatalogModel>,
+    pub service_tier: Option<String>,
+    pub originator: String,
+}
+
 /// Thread settings overrides that app-server validates before starting a turn.
 #[derive(Clone, Default)]
 pub struct CodexThreadSettingsOverrides {
@@ -518,6 +526,11 @@ impl CodexThread {
             return None;
         }
         Some(task.turn_context.capture_current_model_info().slug.clone())
+    }
+
+    /// Captures the running turn's next-step model settings, or the thread defaults when idle.
+    pub async fn current_model_config(&self) -> CurrentModelConfig {
+        self.session.current_model_config().await
     }
 
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {

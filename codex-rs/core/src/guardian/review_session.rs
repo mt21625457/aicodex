@@ -153,8 +153,10 @@ pub struct GuardianReviewSessionReuseKey {
     node_repl_auto_review_required: bool,
     node_repl_policy: String,
     model: Option<String>,
+    actor_model: Option<Arc<codex_protocol::openai_models::CatalogModel>>,
     model_provider_id: String,
     model_provider: ModelProviderInfo,
+    service_tier: Option<String>,
     model_context_window: Option<i64>,
     model_auto_compact_token_limit: Option<i64>,
     model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope,
@@ -198,8 +200,10 @@ impl GuardianReviewSessionReuseKey {
             node_repl_auto_review_required: false,
             node_repl_policy: String::new(),
             model: spawn_config.model.clone(),
+            actor_model: None,
             model_provider_id: spawn_config.model_provider_id.clone(),
             model_provider: spawn_config.model_provider.clone(),
+            service_tier: spawn_config.service_tier.clone(),
             model_context_window: spawn_config.model_context_window,
             model_auto_compact_token_limit: spawn_config.model_auto_compact_token_limit,
             model_auto_compact_token_limit_scope: spawn_config.model_auto_compact_token_limit_scope,
@@ -309,11 +313,12 @@ async fn run_review_on_session(
         .guardian_model_provider
         .is_none()
         .then_some(actor_turn.as_ref());
-    let models_manager = if inherited_turn.is_some() {
-        &params.parent_session.services.models_manager
-    } else {
-        &review_session.session.services.models_manager
-    };
+    let models_manager =
+        if inherited_turn.is_some() && review_session.reuse_key.actor_model.is_none() {
+            &params.parent_session.services.models_manager
+        } else {
+            &review_session.session.services.models_manager
+        };
     let model_info = models_manager
         .get_model_info(
             review_model.model.as_str(),

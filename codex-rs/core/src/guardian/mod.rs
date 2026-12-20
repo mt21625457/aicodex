@@ -26,6 +26,7 @@ mod review_session;
 mod reviewer_config;
 pub use inference::GuardianInferenceContext;
 pub(crate) use inference::GuardianReviewerInference;
+pub(crate) use inference::GuardianReviewerModel;
 pub use reviewer_config::guardian_policy_model;
 pub(crate) use reviewer_config::resolve_review_model;
 mod routing;
@@ -130,6 +131,7 @@ pub(crate) struct GuardianReviewContext {
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) reasoning_summary: ReasoningSummary,
     pub(crate) personality: Option<Personality>,
+    pub(crate) service_tier: Option<String>,
     pub(crate) approval_policy: AskForApproval,
     pub(crate) approvals_reviewer: ApprovalsReviewer,
 }
@@ -181,6 +183,7 @@ impl GuardianReviewContext {
             reasoning_effort: settings.reasoning_effort().cloned(),
             reasoning_summary: settings.reasoning_summary,
             personality: settings.personality(),
+            service_tier: settings.service_tier.clone(),
             approval_policy: settings.approval_policy(),
             approvals_reviewer: settings.approvals_reviewer(),
             turn,
@@ -217,6 +220,7 @@ impl From<&Arc<StepContext>> for GuardianReviewContext {
             reasoning_effort: step.settings.reasoning_effort().cloned(),
             reasoning_summary: step.settings.reasoning_summary,
             personality: step.settings.personality(),
+            service_tier: step.settings.service_tier.clone(),
             approval_policy: step.settings.approval_policy(),
             approvals_reviewer: step.settings.approvals_reviewer(),
         }
@@ -242,6 +246,7 @@ impl From<Arc<TurnContext>> for GuardianReviewContext {
             reasoning_effort: turn.reasoning_effort().cloned(),
             reasoning_summary: turn.reasoning_summary(),
             personality: turn.personality(),
+            service_tier: turn.initial_settings.service_tier.clone(),
             approval_policy: turn.approval_policy(),
             approvals_reviewer: turn.config.approvals_reviewer,
             reviewed_action_root_turn_id: turn.turn_metadata_state.root_turn_id(),

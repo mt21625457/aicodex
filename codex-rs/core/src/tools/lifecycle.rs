@@ -41,11 +41,24 @@ pub(crate) async fn notify_tool_start(
         .originating_call()
         .await
         .and_then(|origin| origin.item_id);
+    let settings = &invocation.step_context.settings;
+    let sampling_service_tier = settings
+        .model_info
+        .service_tier_for_request(settings.service_tier.clone())
+        .filter(|tier| {
+            crate::client_common::provider_allows_service_tier(
+                invocation.turn.provider.info(),
+                &settings.model_info,
+                tier,
+            )
+        });
 
     for contributor in contributors {
         contributor
             .on_tool_start(ToolStartInput {
-                sampling_model: &invocation.step_context.settings.model_info.slug,
+                sampling_model: &settings.model_info.slug,
+                sampling_model_info: Some(&settings.model_info),
+                sampling_service_tier: sampling_service_tier.as_deref(),
                 serving_assessment: invocation
                     .step_context
                     .serving_assessment

@@ -960,6 +960,8 @@ async fn delayed_classification_skips_after_newer_score_and_history_complete() -
     let observe = |call_id, permissions| {
         fixture.registry.tool_lifecycle_contributors()[0].on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: Some(true),
             permissions,

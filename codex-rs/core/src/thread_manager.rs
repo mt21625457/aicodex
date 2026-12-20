@@ -3167,7 +3167,9 @@ impl ThreadManagerState {
         };
         let inherited_guardian =
             thread_extension_init.get::<crate::guardian::GuardianReviewerInference>();
-        if inherited_guardian.is_some()
+        let guardian_actor_model =
+            thread_extension_init.get::<crate::guardian::GuardianReviewerModel>();
+        if (inherited_guardian.is_some() || guardian_actor_model.is_some())
             && !matches!(
                 &session_source,
                 SessionSource::Internal(InternalSessionSource::Guardian)
@@ -3217,6 +3219,14 @@ impl ThreadManagerState {
                 }
                 if let Some(inference) = inherited_guardian {
                     Arc::clone(&inference.0.models_manager)
+                } else if let Some(actor_model) = guardian_actor_model {
+                    Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+                        Some(Arc::clone(&auth_manager)),
+                        codex_protocol::openai_models::ModelsResponse {
+                            models: vec![actor_model.0.model.as_ref().clone()],
+                        },
+                        actor_model.0.origin,
+                    ))
                 } else {
                     self.models_for_thread(
                         &config,

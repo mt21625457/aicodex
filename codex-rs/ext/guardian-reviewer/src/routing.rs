@@ -110,6 +110,8 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
             };
             let permissions = self.host.permissions();
             let input = ApprovalDecisionInput {
+                sampling_model: self.sampling_model,
+                model: self.model,
                 serving_assessment: self.serving_assessment,
                 permissions: permissions.as_ref(),
                 approval_id: self.approval_id,

@@ -13,6 +13,30 @@ use pretty_assertions::assert_eq;
 use super::CLASSIFICATION_OUTPUT_INSTRUCTIONS;
 use super::GuardianV2Config;
 
+#[test]
+fn active_classifier_requires_matching_step_and_thread_models() {
+    use super::classifier_model;
+
+    let chosen = "deepseek-v4-pro";
+    assert_eq!(
+        classifier_model(true, chosen, Some(chosen), false),
+        Some(chosen)
+    );
+    for (step, thread, dedicated) in [
+        (chosen, Some("gpt-5.5"), false),
+        (chosen, None, false),
+        ("   ", Some("   "), false),
+        (chosen, Some(chosen), true),
+    ] {
+        assert_eq!(classifier_model(true, step, thread, dedicated), None);
+    }
+    // 无桌面策略的 CLI 继续按上游专用分类器处理。
+    assert_eq!(
+        classifier_model(false, chosen, Some(chosen), false),
+        Some("gpt-5.6-luna")
+    );
+}
+
 fn rendered_classifier_text(config: &GuardianV2Config, policy: &str) -> String {
     let (_, content) = config
         .render_classifier_instructions(policy, "")

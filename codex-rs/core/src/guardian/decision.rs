@@ -164,7 +164,14 @@ pub(crate) fn decide_approval(
                 .get::<Arc<dyn crate::guardian_review::AttachedReviewer>>()
                 .map(|reviewer| Arc::clone(reviewer.as_ref()))
         };
-        let mut require_synchronous_review = options.require_synchronous_review
+        let follow_active_model = codex_guardian_reviewer::follow_active_model();
+        let needs_model_check = follow_active_model
+            && !super::reviewer_config::can_reuse_model_scores(
+                &session.services.thread_extension_data,
+                &context,
+            );
+        let mut require_synchronous_review = needs_model_check
+            || options.require_synchronous_review
             || context.hook_rewrote_input
             || attached_reviewer.is_some();
         let host_deadline = session.host_guardian_context().map(|_| {
@@ -236,8 +243,12 @@ pub(crate) fn decide_approval(
             cancellation: cancellation.clone(),
             timeout: turn.config.guardian_review_timeout,
             host_deadline,
-            // Keep the existing turn-level reporting policy during this ownership move.
-            model: turn.model_info(),
+            // 桌面模式下拒绝文案和快速批准归因也必须来自发起动作的步骤。
+            model: if follow_active_model {
+                context.model_info.model.as_ref()
+            } else {
+                turn.model_info()
+            },
             telemetry: &turn.session_telemetry,
             log_assessments: turn.config.otel.guardian_assessment_logging_enabled(),
             analytics: &session.services.analytics_events_client,

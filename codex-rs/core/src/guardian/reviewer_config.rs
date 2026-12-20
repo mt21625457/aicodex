@@ -9,7 +9,9 @@ use codex_protocol::openai_models::CatalogModel;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use codex_extension_api::ExtensionData;
 use codex_features::Feature;
+use codex_guardian_reviewer::follow_active_model;
 use codex_guardian_reviewer::reviewer_instructions;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
@@ -113,6 +115,83 @@ pub fn build_guardian_review_session_config(
     Ok(guardian_config)
 }
 
+/// 动作可能跨步骤存活。线程评分只适用于同一个模型快照，专用路由另由同步审批核对。
+pub(super) fn can_reuse_model_scores(
+    store: &ExtensionData,
+    context: &super::GuardianReviewContext,
+) -> bool {
+    context.turn().config.guardian_model_provider.is_none()
+        && !context.model_info.slug.trim().is_empty()
+        && store
+            .get::<ModelInfo>()
+            .is_some_and(|model| Arc::ptr_eq(&model, &context.model_info.model))
+}
+
+/// 两条审批路径都从触发动作的模型快照取值。受管专用路由必须保留，发生冲突时阻断审查。
+fn reviewer_inference(
+    config: &Config,
+    store: &ExtensionData,
+    active: &ModelInfo,
+) -> anyhow::Result<Option<(Arc<super::GuardianInferenceContext>, &'static str)>> {
+    let inference = super::GuardianInferenceContext::for_config(config, store)?.map(|route| {
+        let preferred = route.provider.approval_review_preferred_model();
+        (route, preferred)
+    });
+    if follow_active_model() {
+        let required = inference.as_ref().map(|(_, preferred)| *preferred);
+        validate_active_model(&active.slug, required)?;
+    }
+    Ok(inference)
+}
+
+fn validate_active_model(active: &str, required: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !active.trim().is_empty(),
+        "Guardian requires an active model"
+    );
+    if let Some(required) = required {
+        anyhow::ensure!(
+            required == active,
+            "host-selected Guardian model {required:?} conflicts with active model {active:?}"
+        );
+    }
+    Ok(())
+}
+
+/// 桌面审批使用发起动作的完整模型和策略元数据。目录只供现有审计字段使用，
+/// 不触发在线刷新，也不通过别名、首选审批模型或 auto_review_model_override 重新选模。
+async fn active_review_model(
+    session: &crate::session::session::Session,
+    context: &super::GuardianReviewContext,
+) -> (codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>) {
+    let turn = context.turn();
+    let active = &context.model_info;
+    let preferred = turn.provider.approval_review_preferred_model();
+    let catalog = eligible_review_models(
+        session.services.models_manager.as_ref(),
+        turn.config.http_client_factory(),
+        Some(&active.slug),
+    )
+    .await;
+    let fallback_effort = context
+        .reasoning_effort
+        .as_ref()
+        .or(active.default_reasoning_level.as_ref())
+        .cloned();
+    let review_model = codex_guardian_reviewer::ReviewModel {
+        model: active.slug.clone(),
+        reasoning_effort: codex_guardian_reviewer::preferred_reasoning_effort(
+            active,
+            fallback_effort,
+        ),
+        default_review_model_id: preferred.to_owned(),
+        catalog_contains_auto_review: catalog.iter().any(|entry| entry.slug == preferred),
+        model_overridden: true,
+        model_override: Some(active.slug.clone()),
+    };
+    (review_model, Arc::clone(active))
+}
+
 /// Resolves the reviewer from its inference provider's catalog.
 /// Inherited routing retries a missing default once before falling back to the parent;
 /// host-selected routing keeps its provider's preferred model on a catalog miss.
@@ -121,15 +200,20 @@ pub(crate) async fn resolve_review_model(
     context: &super::GuardianReviewContext,
 ) -> anyhow::Result<(codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>)> {
     let turn = context.turn();
-    if let Some(inference) = super::GuardianInferenceContext::for_config(
+    if let Some((inference, preferred)) = reviewer_inference(
         &turn.config,
         &session.services.thread_extension_data,
+        &context.model_info,
     )? {
         return Ok(resolve_explicit_guardian_reviewer(
             &inference,
+            preferred,
             GuardianCatalogLookup::InitializeIfNeeded,
         )
         .await);
+    }
+    if follow_active_model() {
+        return Ok(active_review_model(session, context).await);
     }
     // Check before resolving: a refresh that finishes during the lookup still
     // requires a reread, but later calls only need one catalog resolution.
@@ -198,11 +282,17 @@ pub async fn guardian_policy_model(
     parent_model: Arc<ModelInfo>,
 ) -> anyhow::Result<Arc<ModelInfo>> {
     let thread_store = thread.thread_extension_data();
-    if let Some(inference) = super::GuardianInferenceContext::for_config(config, thread_store)? {
-        let (_, model) =
-            resolve_explicit_guardian_reviewer(&inference, GuardianCatalogLookup::UseAvailable)
-                .await;
+    if let Some((inference, preferred)) = reviewer_inference(config, thread_store, &parent_model)? {
+        let (_, model) = resolve_explicit_guardian_reviewer(
+            &inference,
+            preferred,
+            GuardianCatalogLookup::UseAvailable,
+        )
+        .await;
         return Ok(Arc::clone(&model.model));
+    }
+    if follow_active_model() {
+        return Ok(parent_model);
     }
     #[expect(clippy::expect_used, reason = "Required thread startup invariant")]
     let auth = thread_store
@@ -222,10 +312,10 @@ pub async fn guardian_policy_model(
 
 async fn resolve_explicit_guardian_reviewer(
     inference: &super::GuardianInferenceContext,
+    preferred: &str,
     lookup: GuardianCatalogLookup,
 ) -> (codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>) {
     let catalog = &inference.models_manager;
-    let preferred = inference.provider.approval_review_preferred_model();
     let http_client_factory = inference.http_client_factory.clone();
     let model_config = ModelsManagerConfig::default();
     // Async scoring uses the available metadata while its background retry runs.
@@ -330,4 +420,91 @@ async fn eligible_review_models(
                 ))
     });
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guardian::GuardianReviewContext;
+    use crate::session::tests::make_session_and_context_with_rx;
+    use codex_models_manager::manager::StaticModelsManager;
+    use codex_protocol::openai_models::ModelOrigin;
+    use codex_protocol::openai_models::ModelsResponse;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn active_review_keeps_issuing_step_even_when_preferred_model_is_available() {
+        let (mut session, turn, _rx) = make_session_and_context_with_rx().await;
+        let mut preferred = turn.model_info().model.as_ref().clone();
+        preferred.slug = turn.provider.approval_review_preferred_model().to_owned();
+        preferred.supported_in_api = true;
+        Arc::get_mut(&mut session)
+            .expect("unique session")
+            .services
+            .models_manager = Arc::new(StaticModelsManager::new(
+            None,
+            ModelsResponse {
+                models: vec![preferred],
+            },
+            ModelOrigin::ExplicitConfig,
+        ));
+        let mut context = GuardianReviewContext::from(&turn);
+        for (slug, origin) in [
+            ("deepseek-v4-pro", ModelOrigin::Provider),
+            ("gpt-5.5", ModelOrigin::Bundled),
+            ("local-alias", ModelOrigin::Synthetic),
+            ("custom", ModelOrigin::ExplicitConfig),
+        ] {
+            let active = Arc::make_mut(&mut context.model_info);
+            active.slug = slug.to_owned();
+            active.origin = origin;
+            active.supported_reasoning_levels.clear();
+            active.auto_review_model_override = Some("other-reviewer".to_owned());
+            context.reasoning_effort = Some(ReasoningEffort::High);
+            let (reviewer, model) = active_review_model(&session, &context).await;
+            assert_eq!(reviewer.model, slug);
+            assert_eq!(reviewer.reasoning_effort, Some(ReasoningEffort::High));
+            assert!(reviewer.catalog_contains_auto_review);
+            assert_eq!(reviewer.model_override.as_deref(), Some(slug));
+            assert!(Arc::ptr_eq(&model, &context.model_info));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_review_model_respects_host_mode_and_never_reuses_other_model_scores()
+    -> anyhow::Result<()> {
+        let (session, turn, _rx) = make_session_and_context_with_rx().await;
+        let mut context = GuardianReviewContext::from(&turn);
+        assert!(Arc::ptr_eq(turn.model_info(), &context.model_info));
+        let store = ExtensionData::new("test-thread");
+        assert!(!can_reuse_model_scores(&store, &context));
+        // 另一轮或另一提供方可以发布同名、同参数的模型，不能凭结构相等复用审批。
+        store.insert(context.model_info.model.as_ref().clone());
+        assert!(!can_reuse_model_scores(&store, &context));
+        store.insert_arc(Arc::clone(&context.model_info.model));
+        assert!(can_reuse_model_scores(&store, &context));
+        let active = Arc::make_mut(&mut context.model_info);
+        active.slug = "deepseek-v4-flash".to_owned();
+        active.auto_review_model_override = Some("codex-auto-review".to_owned());
+        assert!(!can_reuse_model_scores(&store, &context));
+        let (reviewer, model) = resolve_review_model(&session, &context).await?;
+        // 由独立测试进程分别验证桌面和默认模式，避免在并行单测中修改环境。
+        if std::env::var_os("AICODEX_GUARDIAN_FOLLOW_MODEL").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            assert_eq!(reviewer.model, "deepseek-v4-flash");
+            assert!(Arc::ptr_eq(&model, &context.model_info));
+        } else {
+            assert_eq!(reviewer.model, "codex-auto-review");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_model_rejects_empty_or_conflicting_managed_routes() {
+        assert!(validate_active_model(" ", None).is_err());
+        assert!(validate_active_model("deepseek", Some("codex-auto-review")).is_err());
+        assert!(validate_active_model("deepseek", Some("deepseek")).is_ok());
+        assert!(validate_active_model("deepseek", None).is_ok());
+    }
 }

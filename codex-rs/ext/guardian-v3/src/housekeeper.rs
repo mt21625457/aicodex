@@ -109,6 +109,7 @@ impl Housekeeper {
                 parent,
                 manager,
                 settings.routing_instructions.as_deref(),
+                codex_guardian_reviewer::follow_active_model(),
             )
             .await?,
             batch_limit: settings.batch_limit,
@@ -142,15 +143,22 @@ impl Housekeeper {
         let deadline = ReviewDeadline::from_timeout(Some(self.batch_timeout));
         let active = cancellation.child_token();
         let account_stop = CancellationToken::new();
+        check_active(deadline, &active)?;
+        ensure!(
+            snapshot.thread_id() == self.owner,
+            "housekeeper snapshot owner mismatch"
+        );
+        let pending = self.cursor().pending(snapshot)?;
+        // 取证任务跨多个回合复用。先绑定本批模型、窗口和供应商，再订阅该供应商的账号变更。
+        if !pending.is_empty() {
+            run_before_review_deadline(deadline, Some(&active), self.sampler.refresh_model())
+                .await
+                .map_err(BatchInterruption::during("selecting housekeeper model"))??;
+        }
         let account_changed = self.sampler.account_changed();
         let cancellation = &active;
         let routing = async {
             check_active(deadline, cancellation)?;
-            ensure!(
-                snapshot.thread_id() == self.owner,
-                "housekeeper snapshot owner mismatch"
-            );
-            let pending = self.cursor().pending(snapshot)?;
             if pending.is_empty() {
                 // Advance past records intentionally excluded from evidence selection.
                 self.delivery.acknowledge(snapshot, /*count*/ 0)?;

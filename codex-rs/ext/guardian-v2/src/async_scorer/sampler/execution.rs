@@ -1,5 +1,5 @@
 //! Executes one prepared classifier request with the existing retry and streaming rules.
-//! Retained requests publish the same early result but keep ownership through completion.
+//! Dedicated classifier requests can publish the first token while retaining ownership through completion.
 //! Sampling outcomes describe score delivery, independently of retained response draining.
 //! Requests and retries stop when the account owner that started the classification changes.
 //! Dropped responses interrupt and drain before their transport can return to the pool.
@@ -39,6 +39,8 @@ const RESPONSES_LITE_METADATA_KEY: &str =
 const TURN_METADATA_KEY: &str = "x-codex-turn-metadata";
 
 pub(super) struct SamplingExecution {
+    pub(super) use_responses_lite: bool,
+    pub(super) service_tier: Option<String>,
     pub(super) auth_owner: Option<AuthOwner>,
     pub(super) cyber_access_program: Option<CyberAccessProgram>,
     pub(super) config: Arc<LunaSamplerConfig>,
@@ -239,7 +241,7 @@ impl SamplingExecution {
             let lease = match tokio::select! {
                 biased;
                 _ = &mut owner_changed => return Err(account_changed_error()),
-                lease = self.connections.lease() => lease,
+                lease = self.connections.lease_for_model(&self.request.model, self.use_responses_lite) => lease,
             } {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -279,7 +281,7 @@ impl SamplingExecution {
             self.request.service_tier = if lease.request_kind == RequestMode::GuardianClassifier {
                 None
             } else {
-                self.config.service_tier.clone()
+                self.service_tier.clone()
             };
             let thread_id = &lease.thread_id;
             let mut turn_metadata = json!({
@@ -299,8 +301,10 @@ impl SamplingExecution {
                 ("x-openai-subagent".to_owned(), "guardian".to_owned()),
                 // Classifier requests do not advance their own context window.
                 ("x-codex-window-id".to_owned(), format!("{thread_id}:0")),
-                (RESPONSES_LITE_METADATA_KEY.to_owned(), "true".to_owned()),
             ]);
+            if self.use_responses_lite {
+                client_metadata.insert(RESPONSES_LITE_METADATA_KEY.to_owned(), "true".to_owned());
+            }
             if let Some(root_turn_id) = &self.root_turn_id {
                 client_metadata.insert("root_turn_id".to_owned(), root_turn_id.clone());
                 turn_metadata["root_turn_id"] = json!(root_turn_id);
@@ -370,7 +374,13 @@ impl SamplingExecution {
                         if delta.len() > MAX_OUTPUT_BYTES {
                             return Err(LunaSamplerError::OutputTooLarge);
                         }
-                        // The first output token is the complete classification.
+                        // 通用模型的首个分片可能只是句子开头，须等完整的终态消息通过严格校验。
+                        if codex_guardian_reviewer::follow_active_model()
+                            || self.request.model != super::MODEL
+                        {
+                            continue;
+                        }
+                        // The first output token is the complete Luna classification.
                         // Later output cannot revise that decision; drain it only
                         // to preserve connection reuse and token accounting.
                         completion.early_score = Some(delta.clone());

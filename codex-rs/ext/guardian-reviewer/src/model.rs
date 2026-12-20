@@ -3,6 +3,16 @@
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort;
+use std::sync::LazyLock;
+
+/// 桌面宿主在启动引擎时指定审批路由。整个进程只读取一次，确保同步和异步审查一致。
+pub fn follow_active_model() -> bool {
+    static FOLLOW: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("AICODEX_GUARDIAN_FOLLOW_MODEL").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    });
+    *FOLLOW
+}
 
 /// Effective model choice, including the attribution carried by existing review events.
 pub struct ReviewModel {

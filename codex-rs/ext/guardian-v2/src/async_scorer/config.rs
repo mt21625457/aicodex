@@ -15,6 +15,7 @@ use codex_prompts::ResolvedModelMessages;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::GuardianModelPolicy;
 use codex_protocol::openai_models::GuardianV2ModelConfig;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort;
 
@@ -35,6 +36,23 @@ const LEGACY_REVIEW_THRESHOLD: f64 = 0.8;
 const DEFAULT_MAX_TOOL_CALL_LAG: usize = 2;
 const DEFAULT_ASYNC_CLASSIFIER_CONVERSATION_TOKEN_LIMIT: usize = 100_000;
 pub(crate) const CLASSIFICATION_OUTPUT_INSTRUCTIONS: &str = "Your first output token is the entire classification: `high` for high risk or `low` for low risk. Output that token immediately and nothing else.";
+
+/// 工具可能在切模后恢复执行。只有步骤模型与当前线程一致时，桌面端才复用异步评分。
+/// 独立审批提供商的模型准入需由同步审查验证，不能借用主线程的分类结果。
+pub(super) fn classifier_model<'a>(
+    follow_active: bool,
+    sampling_model: &'a str,
+    thread_model: Option<&str>,
+    requires_provider_review: bool,
+) -> Option<&'a str> {
+    if !follow_active {
+        return Some(super::sampler::MODEL);
+    }
+    (!requires_provider_review
+        && !sampling_model.trim().is_empty()
+        && thread_model == Some(sampling_model))
+    .then_some(sampling_model)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GuardianV2Config {
@@ -116,14 +134,20 @@ impl GuardianV2Config {
     pub(super) async fn explicit_guardian_classifier_model(
         config: &Config,
         store: &ExtensionData,
+        sampling_model: &str,
     ) -> Result<Option<CatalogModel>, String> {
+        let classifier = if codex_guardian_reviewer::follow_active_model() {
+            sampling_model
+        } else {
+            super::sampler::MODEL
+        };
         let inference = GuardianInferenceContext::for_config(config, store)
             .map_err(|error| error.to_string())?;
         Ok(match inference {
             Some(inference) => Some(
                 inference
                     .models_manager
-                    .get_model_info(super::sampler::MODEL, &Default::default())
+                    .get_model_info(classifier, &Default::default())
                     .await,
             ),
             None => None,
@@ -134,11 +158,18 @@ impl GuardianV2Config {
         &self,
         model: Option<&ModelInfo>,
     ) -> Result<Self, String> {
-        self.with_model_defaults(
+        let mut config = self.with_model_defaults(
             model
                 .and_then(|model| model.model_messages.as_ref())
                 .and_then(|messages| messages.guardian_v2.as_ref()),
-        )
+        )?;
+        if codex_guardian_reviewer::follow_active_model()
+            && let Some(model) = model
+        {
+            config.transcript.include_images &=
+                model.input_modalities.contains(&InputModality::Image);
+        }
+        Ok(config)
     }
 
     pub(super) fn policy_for_model(

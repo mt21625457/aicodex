@@ -7,6 +7,7 @@ use super::super::runtime::ReviewRuntime;
 use super::super::runtime::validate;
 use super::*;
 use crate::codex_thread::GuardianAuthorizationVersion;
+use crate::guardian::reviewer_config::can_reuse_model_scores;
 use crate::guardian_review::AttachedReviewer;
 use crate::guardian_review::ReviewPreparationError;
 use attached::AttachedApproval;
@@ -419,6 +420,11 @@ impl ReviewHost for ReviewRuntime {
         if self.history_reset.is_cancelled()
             || self.validate_action().is_err()
             || prepared.root_history != root.as_ref().map(root_history_key)
+            || (codex_guardian_reviewer::follow_active_model()
+                && !can_reuse_model_scores(
+                    &self.session.services.thread_extension_data,
+                    &prepared.context,
+                ))
         {
             return None;
         }

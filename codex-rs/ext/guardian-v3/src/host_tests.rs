@@ -37,6 +37,9 @@ use tokio::sync::Notify;
 #[path = "../tests/common/board_host.rs"]
 mod board_host;
 
+#[path = "housekeeper_entry_tests.rs"]
+mod housekeeper_entry;
+
 #[tokio::test]
 async fn skips_partial_deliveries_and_advances_past_their_ordinals() -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));

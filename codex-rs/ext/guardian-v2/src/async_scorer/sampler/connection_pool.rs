@@ -116,6 +116,7 @@ enum Connection {
 }
 
 pub(super) struct ConnectionLease {
+    use_responses_lite: bool,
     pub(super) thread_id: String,
     pub(super) request_kind: RequestMode,
     pub(super) auth_owner: Option<AuthOwner>,
@@ -224,7 +225,21 @@ impl ConnectionPool {
         }))
     }
 
+    #[cfg(test)]
     pub(super) async fn lease(self: &Arc<Self>) -> Result<ConnectionLease, LunaSamplerError> {
+        self.lease_for_model(super::MODEL, /*use_responses_lite*/ true)
+            .await
+    }
+
+    /// 每次调度都按本次审批模型选择传输，不能沿用切模前的预热连接。
+    pub(super) async fn lease_for_model(
+        self: &Arc<Self>,
+        model: &str,
+        use_responses_lite: bool,
+    ) -> Result<ConnectionLease, LunaSamplerError> {
+        // 现有池只预热 Lite 握手。普通 Responses 走 HTTP，避免复用协议不符的连接。
+        let use_websocket =
+            use_responses_lite && codex_core::responses_websocket_allowed_for_model(model);
         let started = Instant::now();
         let permit = Arc::clone(&self.classifications)
             .acquire_owned()
@@ -232,7 +247,11 @@ impl ConnectionPool {
             .map_err(|error| LunaSamplerError::Api(ApiError::Stream(error.to_string())))?;
         let admitted = Instant::now();
         let setup = self.client_setup().await?;
-        let fresh_connection = self.runtime_connection(&setup).await?;
+        let fresh_connection = if use_websocket {
+            self.runtime_connection(&setup).await?
+        } else {
+            None
+        };
         let ClientSetup {
             mut provider,
             auth,
@@ -245,7 +264,7 @@ impl ConnectionPool {
             auth_changes,
         } = setup;
         let setup_finished = Instant::now();
-        let connection = if runtime_id.is_some() {
+        let connection = if !use_websocket || runtime_id.is_some() {
             fresh_connection
         } else {
             loop {
@@ -289,7 +308,9 @@ impl ConnectionPool {
                 (Connection::Websocket(connection), thread_id, request_kind)
             }
             None => {
-                self.replenish();
+                if use_websocket {
+                    self.replenish();
+                }
                 // Sampling owns the retry budget across both transports.
                 provider.retry.max_attempts = 0;
                 let url = provider.url_for_path("/responses");
@@ -373,6 +394,7 @@ impl ConnectionPool {
             }
         }
         Ok(ConnectionLease {
+            use_responses_lite,
             auth_owner,
             thread_id,
             request_kind,
@@ -424,6 +446,7 @@ impl ConnectionPool {
         &self,
         thread_id: &str,
         request_kind: RequestMode,
+        use_responses_lite: bool,
     ) -> Result<HeaderMap, LunaSamplerError> {
         let mut headers = build_session_headers(
             Some(self.config.session_id.clone()),
@@ -441,10 +464,12 @@ impl ConnectionPool {
                 )))
             })?,
         );
-        headers.insert(
-            "x-openai-internal-codex-responses-lite",
-            HeaderValue::from_static("true"),
-        );
+        if use_responses_lite {
+            headers.insert(
+                "x-openai-internal-codex-responses-lite",
+                HeaderValue::from_static("true"),
+            );
+        }
         if let Some(originator) = self.config.originator.as_deref() {
             add_originator_header(&mut headers, originator);
         }
@@ -454,6 +479,11 @@ impl ConnectionPool {
         Ok(headers)
     }
     fn responses_request_kind(&self, auth: Option<&CodexAuth>) -> RequestMode {
+        // 专用分类器额度只属于固定的 Luna 链路。跟随模式的握手和每次请求均走
+        // 常规路由，继续保留 guardian 身份，但不附带专用计费头和父响应标识。
+        if codex_guardian_reviewer::follow_active_model() {
+            return RequestMode::Regular;
+        }
         let provider = self.config.provider.info();
         if auth.is_some_and(CodexAuth::uses_codex_backend)
             && provider.is_openai()
@@ -541,7 +571,8 @@ impl ConnectionPool {
             auth_changes,
         } = setup;
         let thread_id = ThreadId::new().to_string();
-        let mut headers = self.headers(&thread_id, request_kind)?;
+        let mut headers =
+            self.headers(&thread_id, request_kind, /*use_responses_lite*/ true)?;
         headers.insert(
             "openai-beta",
             HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA),
@@ -640,17 +671,36 @@ impl ConnectionLease {
                     .await
             }
             Connection::Http(client) => {
+                // 只清理发往兼容网关的副本，保留本地证据历史中的原始标识和顺序。
+                let mut request = request.clone();
+                if !self.use_responses_lite {
+                    for item in &mut request.input {
+                        item.clear_content_item_metadata();
+                    }
+                }
+                if !self.use_responses_lite
+                    || !codex_core::responses_websocket_allowed_for_model(&request.model)
+                {
+                    codex_core::prepare_unstored_response_items(&mut request.input, &request.model)
+                        .map_err(|error| ApiError::InvalidRequest {
+                            message: error.to_string(),
+                        })?;
+                }
                 // The SSE idle timeout starts after headers arrive. Bound that wait too.
                 tokio::time::timeout(
                     self.pool.config.provider.info().stream_idle_timeout(),
                     client.stream_request(
-                        request.clone(),
+                        request,
                         ResponsesOptions {
                             session_id: Some(self.pool.config.session_id.clone()),
                             thread_id: Some(self.thread_id.clone()),
                             extra_headers: self
                                 .pool
-                                .headers(&self.thread_id, self.request_kind)
+                                .headers(
+                                    &self.thread_id,
+                                    self.request_kind,
+                                    self.use_responses_lite,
+                                )
                                 .map_err(|error| ApiError::Stream(error.to_string()))?,
                             ..Default::default()
                         },

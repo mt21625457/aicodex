@@ -384,6 +384,41 @@ async fn spawned_guardian_reuse_key_matches_inherited_instructions() {
 }
 
 #[tokio::test]
+async fn spawned_guardian_preserves_issuing_model_metadata() {
+    let mut params = test_review_params().await;
+    let model = Arc::make_mut(&mut params.parent_context.model_info);
+    model.origin = codex_protocol::openai_models::ModelOrigin::Provider;
+    Arc::make_mut(&mut model.model).use_responses_lite = true;
+    let issuing_model = Arc::clone(&params.parent_context.model_info);
+    let model_config = params.spawn_config.to_models_manager_config();
+    let manager = params
+        .parent_session
+        .guardian_review_session()
+        .expect("Guardian pool installed");
+    let prepared = setup::prepare_review(params).await.expect("prepare review");
+    manager
+        .prewarm(prepared.setup(), prepared.context(None))
+        .await
+        .expect("spawn reviewer");
+    let review = manager.trunk().await.expect("prewarmed reviewer");
+    let actor_model = review.reuse_key.actor_model.as_ref();
+    if codex_guardian_reviewer::follow_active_model() {
+        assert_eq!(actor_model, Some(&issuing_model));
+        let reviewer_model = review
+            .session
+            .services
+            .models_manager
+            .get_model_info(&issuing_model.slug, &model_config)
+            .await;
+        assert_eq!(reviewer_model.origin, issuing_model.origin);
+        assert!(reviewer_model.use_responses_lite);
+    } else {
+        assert_eq!(actor_model, None);
+    }
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn guardian_review_session_config_change_invalidates_cached_session() {
     let parent_config = crate::config::test_config().await;
     let cached_spawn_config = build_guardian_review_session_config(

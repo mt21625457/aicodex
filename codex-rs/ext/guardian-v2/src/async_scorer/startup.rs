@@ -137,7 +137,8 @@ pub(super) async fn sampler_config(
                 None,
             )
         };
-    let luna_model = if guardian_catalog.is_none()
+    let luna_model = if !codex_guardian_reviewer::follow_active_model()
+        && guardian_catalog.is_none()
         && let Some(catalog) = input.thread_store.get::<SharedModelsManager>()
     {
         let mut model_config = input.config.to_models_manager_config();
@@ -163,6 +164,7 @@ pub(super) async fn sampler_config(
             &input.config.features,
         ),
         inherit_parent_cyber_access_program,
+        provider_id,
         workspace_routing: input
             .thread_store
             .get_or_init(|| input.config.workspace_routing_context())

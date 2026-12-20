@@ -39,7 +39,8 @@ pub(super) struct HousekeeperSampler {
     parent: Weak<CodexThread>,
     conversation: ThreadId,
     transport: Transport,
-    model: CatalogModel,
+    model: Arc<CatalogModel>,
+    follow_active_model: bool,
     openai_provider: bool,
     service_tier: Option<String>,
     instructions: ResponseItem,
@@ -68,17 +69,34 @@ impl HousekeeperSampler {
         parent: &Arc<CodexThread>,
         manager: &ThreadManager,
         routing_instructions: Option<&str>,
+        follow_active_model: bool,
     ) -> anyhow::Result<Self> {
-        let config = parent.config().await;
-        let snapshot = parent.config_snapshot().await;
-        let mut settings = config.to_models_manager_config();
-        // Actor window overrides apply only to the actor model.
-        settings.model_context_window = None;
-        settings.model_auto_compact_token_limit = None;
-        let model = manager
-            .models_manager_for_config(&config)
-            .get_model_info("gpt-5.6-luna", &settings)
-            .await;
+        let (config, model, service_tier, originator) = if follow_active_model {
+            let route = parent.current_model_config().await;
+            (
+                route.config,
+                route.model,
+                route.service_tier,
+                route.originator,
+            )
+        } else {
+            let config = parent.config().await;
+            let snapshot = parent.config_snapshot().await;
+            let mut settings = config.to_models_manager_config();
+            // Actor window overrides apply only to the actor model.
+            settings.model_context_window = None;
+            settings.model_auto_compact_token_limit = None;
+            let model = manager
+                .models_manager_for_config(&config)
+                .get_model_info("gpt-5.6-luna", &settings)
+                .await;
+            (
+                config,
+                Arc::new(model),
+                snapshot.service_tier,
+                snapshot.originator,
+            )
+        };
         let input_limit = effective_input_token_limit(&model, /*configured_window*/ None);
         let routing = routing_instructions
             .map(str::trim)
@@ -121,10 +139,11 @@ impl HousekeeperSampler {
         Ok(Self {
             parent: Arc::downgrade(parent),
             conversation: ThreadId::new(),
-            transport: Transport::new(parent, &config, snapshot.originator)?,
+            transport: Transport::new(parent, &config, originator)?,
             model,
+            follow_active_model,
             openai_provider: config.model_provider.is_openai(),
-            service_tier: snapshot.service_tier,
+            service_tier,
             instructions,
             schema: Some(schema),
             fixed_tokens,
@@ -132,6 +151,39 @@ impl HousekeeperSampler {
             batches: VecDeque::new(),
             retained_tokens: 0,
         })
+    }
+
+    /// 每批及其重试固定使用同一路由。切换时只失效取证模型的私有上下文和连接，
+    /// 原始会话、证据板和已交付游标由根线程持有，不随模型切换回退或重放。
+    pub(super) async fn refresh_model(&mut self) -> anyhow::Result<()> {
+        if !self.follow_active_model {
+            return Ok(());
+        }
+        let parent = self.parent.upgrade().context("Guardian root stopped")?;
+        let route = parent.current_model_config().await;
+        let config = route.config;
+        let model = route.model;
+        let provider_changed = !self.transport.uses_provider(&config);
+        if provider_changed
+            || self.model.slug != model.slug
+            || self.model.use_responses_lite != model.use_responses_lite
+        {
+            if provider_changed {
+                self.transport = self
+                    .transport
+                    .for_provider(&parent, &config, route.originator)?;
+            } else {
+                self.transport.reset_conversation();
+            }
+            self.conversation = ThreadId::new();
+            self.batches.clear();
+            self.retained_tokens = 0;
+        }
+        self.openai_provider = config.model_provider.is_openai();
+        self.service_tier = route.service_tier;
+        self.input_limit = effective_input_token_limit(&model, /*configured_window*/ None);
+        self.model = model;
+        Ok(())
     }
 
     pub(super) fn account_changed(&self) -> impl std::future::Future<Output = ()> + use<> {
@@ -251,6 +303,7 @@ impl HousekeeperSampler {
                         &attempt,
                         request,
                         self.model.use_responses_lite,
+                        self.follow_active_model,
                     )
                     .await?;
                 drop(parent);
@@ -308,7 +361,15 @@ impl HousekeeperSampler {
             tool_choice: "none".to_owned(),
             parallel_tool_calls: false,
             reasoning: Some(Reasoning {
-                effort: Some(ReasoningEffort::Low),
+                effort: if self.follow_active_model {
+                    codex_guardian_reviewer::preferred_reasoning_effort(
+                        &self.model,
+                        self.model.default_reasoning_level.clone(),
+                    )
+                    .map(|effort| self.model.resolve_reasoning_effort(effort))
+                } else {
+                    Some(ReasoningEffort::Low)
+                },
                 summary: None,
                 context: self
                     .model
@@ -393,3 +454,7 @@ impl HousekeeperSampler {
         self.batches.push_back(batch);
     }
 }
+
+#[cfg(test)]
+#[path = "housekeeper_sampler_tests.rs"]
+mod tests;

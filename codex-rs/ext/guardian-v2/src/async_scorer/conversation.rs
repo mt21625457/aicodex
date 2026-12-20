@@ -32,6 +32,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 use super::authorization::ScoreAuthorization;
+use super::authorization::is_current;
 use super::request::PreparedRequest;
 use super::sampler::ConversationSample;
 use super::sampler::LunaSampler;
@@ -249,7 +250,7 @@ impl Reservation {
         if !active() {
             return Err(LunaSamplerError::Superseded);
         }
-        let current = authorization.is_current(thread).await;
+        let current = is_current(authorization, thread).await;
         if !active() || pending.is_expired() {
             return Err(LunaSamplerError::Superseded);
         }
@@ -353,7 +354,7 @@ impl Reservation {
 }
 
 impl PreparedConversation {
-    /// Publishes the first score, then drains and commits only valid completed history.
+    /// Publishes a classifier score and commits history only after valid completion.
     pub(super) async fn run(mut self) {
         let mut active = self.reservation.active.subscribe();
         // A caller can retain prepared input while authorization or admission expires.
@@ -387,6 +388,7 @@ impl PreparedConversation {
         let cursor = self.request.cursor;
         let pending_truncations = std::mem::take(&mut self.request.truncations);
         self.sampling.usage = Some(Arc::new(super::sampler::ClassifierUsage {
+            model: self.sampling.model.clone(),
             thread: Arc::clone(&self.thread),
             parent_turn_id: self.sampling.parent_turn_id.clone(),
             _active: active.clone(),
@@ -403,7 +405,7 @@ impl PreparedConversation {
         };
         drop(active);
         if let Some(history) = history
-            && let Ok(true) = self.key.authorization.is_current(&self.thread).await
+            && let Ok(true) = is_current(&self.key.authorization, &self.thread).await
             && *self.reservation.active.borrow()
             && self.reservation.generation.strong_count() > 0
         {

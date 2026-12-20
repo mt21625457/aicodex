@@ -112,7 +112,7 @@ fn record_terminal_usage(
         let usage = usage.clone();
         let attribution = codex_protocol::protocol::GuardianResponseAttribution {
             parent_turn_id: classifier.parent_turn_id.clone(),
-            model: super::MODEL.to_owned(),
+            model: classifier.model.clone(),
             incomplete_error: event.is_err(),
         };
         tokio::spawn(async move {

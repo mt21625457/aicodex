@@ -82,6 +82,8 @@ use serde_json::json;
 
 use crate::async_scorer::authorization::ScoreAuthorization;
 
+#[path = "active_model_tests.rs"]
+mod active_model;
 #[path = "conversation_tests.rs"]
 mod conversation;
 #[path = "pending_score_tests.rs"]
@@ -371,6 +373,8 @@ async fn installed_extension_keeps_parent_program_out_of_websocket_and_http_revi
         registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                sampling_model_info: None,
+                sampling_service_tier: None,
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),
@@ -656,6 +660,8 @@ async fn sandboxed_shell_classification_respects_review_scope() -> Result<()> {
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                sampling_model_info: None,
+                sampling_service_tier: None,
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { panic!("unexpected permission resolution") }),
@@ -764,6 +770,8 @@ async fn computer_use_only_scores_cannot_approve_other_actions() -> Result<()> {
     fixture.registry.tool_lifecycle_contributors()[0]
         .on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { Some(Default::default()) }),
@@ -993,6 +1001,8 @@ async fn computer_use_only_scores_cannot_approve_other_actions() -> Result<()> {
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                sampling_model_info: None,
+                sampling_service_tier: None,
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),
@@ -1280,6 +1290,8 @@ async fn sample_configured_conversation_history_with_delivery(
     registry.tool_lifecycle_contributors()[0]
         .on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { Some(Default::default()) }),
@@ -1435,6 +1447,8 @@ impl GuardianFailureFixture {
         self.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                sampling_model_info: None,
+                sampling_service_tier: None,
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),
@@ -1662,6 +1676,8 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                sampling_model_info: None,
+                sampling_service_tier: None,
                 serving_assessment: None,
                 guardian_probe,
                 permissions: Box::pin(async { Some(Default::default()) }),
@@ -3005,6 +3021,8 @@ async fn contributor_skips_required_models_in_standard_scope() -> Result<()> {
     registry.tool_lifecycle_contributors()[0]
         .on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { panic!("unexpected permission resolution") }),
@@ -3368,6 +3386,8 @@ async fn contributor_counts_failed_thread_lookups_toward_score_lag() -> Result<(
     registry.tool_lifecycle_contributors()[0]
         .on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { Some(Default::default()) }),
@@ -3906,6 +3926,8 @@ async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Resu
     registry.tool_lifecycle_contributors()[0]
         .on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { Some(Default::default()) }),
@@ -4004,6 +4026,8 @@ async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Resu
         registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                sampling_model_info: None,
+                sampling_service_tier: None,
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),
@@ -4132,6 +4156,7 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
     let index = observe_unscored_call(&cache.progress, store);
     let authorization =
         ScoreAuthorization::current(&fixture.test.codex, &Default::default()).await?;
+    let model = store.get::<ModelInfo>().expect("thread model");
     let context = CachedApprovalContext {
         user_message_revision: authorization.local.user_message_revision,
         review_context_revision: authorization.review_context_revision,
@@ -4151,6 +4176,8 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
         score.scores.insert("action_risk".to_owned(), 1.0);
         set_cached_score(store, score);
         let input = codex_extension_api::ApprovalDecisionInput {
+            sampling_model: "gpt-5.5",
+            model: &model,
             serving_assessment: None,
             permissions: Some(&Default::default()),
             approval_id: "late-score-probe",
@@ -4264,6 +4291,8 @@ async fn cached_approval_respects_action_order_and_wrapper_lag() -> Result<()> {
         };
         progress.observe(&ToolStartInput {
             sampling_model: "gpt-5.5",
+            sampling_model_info: None,
+            sampling_service_tier: None,
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { Some(Default::default()) }),
@@ -4404,6 +4433,18 @@ async fn cached_approval(
     action: &str,
     metrics: Option<Arc<dyn ExtensionMetrics>>,
 ) -> Option<ReviewDecision> {
+    let model = thread_store.get::<ModelInfo>()?;
+    cached_approval_for_model(registry, thread_store, turn_store, &model, action, metrics).await
+}
+
+async fn cached_approval_for_model(
+    registry: &codex_extension_api::ExtensionRegistry<Config>,
+    thread_store: &ExtensionData,
+    turn_store: &ExtensionData,
+    model: &ModelInfo,
+    action: &str,
+    metrics: Option<Arc<dyn ExtensionMetrics>>,
+) -> Option<ReviewDecision> {
     let action = serde_json::from_str(action).unwrap_or(serde_json::Value::Null);
     let config = turn_store.get::<Config>()?;
     let category = match review_scope(&action) {
@@ -4429,6 +4470,8 @@ async fn cached_approval(
         }
     };
     let input = codex_extension_api::ApprovalDecisionInput {
+        sampling_model: &model.slug,
+        model,
         serving_assessment: None,
         permissions: Some(&Default::default()),
         approval_id: "cache-probe",
@@ -4488,6 +4531,8 @@ fn seed_cached_score(
 fn observe_unscored_call(progress: &GuardianV2ScoreProgress, store: &ExtensionData) -> usize {
     progress.observe(&ToolStartInput {
         sampling_model: "gpt-5.5",
+        sampling_model_info: None,
+        sampling_service_tier: None,
         serving_assessment: None,
         guardian_probe: None,
         permissions: Box::pin(async { Some(Default::default()) }),

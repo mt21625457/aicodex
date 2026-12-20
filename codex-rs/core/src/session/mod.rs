@@ -2772,6 +2772,58 @@ impl Session {
         config
     }
 
+    pub(crate) async fn current_model_config(&self) -> crate::CurrentModelConfig {
+        let active_route = {
+            let active = self.active_turn.lock().await;
+            active
+                .as_ref()
+                .and_then(|active| active.task.as_ref())
+                .filter(|task| !task.cancellation_token.is_cancelled())
+                .map(|task| {
+                    let turn = &task.turn_context;
+                    let settings = turn.next_step_settings.load();
+                    (
+                        Arc::clone(&turn.config),
+                        Arc::clone(&settings.model_info),
+                        settings.service_tier.clone(),
+                        turn.originator.clone(),
+                    )
+                })
+        };
+        let (config, model, service_tier, originator) = match active_route {
+            Some(route) => route,
+            None => {
+                let configuration = self.state.lock().await.session_configuration.clone();
+                let config = Arc::new(Self::build_effective_session_config(&configuration));
+                let model_info = Box::pin(configuration.step_settings.resolve_model_info(
+                    self.services.models_manager.as_ref(),
+                    &configuration.model_info_overrides,
+                ))
+                .await;
+                let service_tier = get_service_tier(
+                    configuration.step_settings.service_tier.clone(),
+                    &config.features,
+                    &model_info,
+                );
+                (
+                    config,
+                    Arc::new(model_info),
+                    service_tier,
+                    configuration.originator,
+                )
+            }
+        };
+        let service_tier = model.service_tier_for_request(service_tier).filter(|tier| {
+            crate::client_common::provider_allows_service_tier(&config.model_provider, &model, tier)
+        });
+        crate::CurrentModelConfig {
+            config,
+            model,
+            service_tier,
+            originator,
+        }
+    }
+
     pub(crate) async fn inherited_instructions(&self) -> SessionInstructions {
         self.services
             .agents_md_manager
@@ -4818,6 +4870,11 @@ impl Session {
             .initial_settings
             .spawn_service_tier_override()
             .is_some()
+            || self
+                .services
+                .thread_extension_data
+                .get::<crate::guardian::GuardianReviewerModel>()
+                .is_some()
         {
             return false;
         }

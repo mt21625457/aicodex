@@ -99,8 +99,29 @@ impl GuardianV2Extension {
             return;
         }
         let parent_model = input.thread_store.get::<ModelInfo>();
-        let probe_comparison = Some(super::probe_shadow::ProbeComparison::capture(&input));
         let has_explicit_guardian_provider = config.guardian_model_provider.is_some();
+        let follow_active = codex_guardian_reviewer::follow_active_model();
+        let active_catalog = input.sampling_model_info.filter(|catalog| {
+            follow_active
+                && parent_model
+                    .as_ref()
+                    .is_some_and(|model| Arc::ptr_eq(&catalog.model, model))
+        });
+        let Some(classifier_model) = super::config::classifier_model(
+            follow_active,
+            input.sampling_model,
+            active_catalog.as_ref().map(|model| model.slug.as_str()),
+            has_explicit_guardian_provider || (follow_active && !sampler.matches_provider(&config)),
+        ) else {
+            let index = score_progress.observe(&input);
+            score_progress.invalidate(index);
+            tracing::debug!(
+                has_explicit_guardian_provider,
+                "Guardian classifier requires a fresh synchronous review for this model"
+            );
+            return;
+        };
+        let probe_comparison = Some(super::probe_shadow::ProbeComparison::capture(&input));
         let lookup_thread = || async {
             let parsed_thread_id = ThreadId::from_string(input.thread_store.level_id())
                 .map_err(|error| error.to_string())?;
@@ -142,21 +163,24 @@ impl GuardianV2Extension {
         } else {
             None
         };
-        let guardian_classifier_model =
-            match GuardianV2Config::explicit_guardian_classifier_model(&config, input.thread_store)
-                .await
-            {
-                Ok(model) => model,
-                Err(error) => {
-                    score_progress.clear_score();
-                    self.event_sink.emit_warning(ExtensionWarning {
-                        thread_id: input.thread_store.level_id().to_owned(),
-                        turn_id: Some(input.turn_id.to_owned()),
-                        message: error,
-                    });
-                    return;
-                }
-            };
+        let guardian_classifier_model = match GuardianV2Config::explicit_guardian_classifier_model(
+            &config,
+            input.thread_store,
+            input.sampling_model,
+        )
+        .await
+        {
+            Ok(model) => model,
+            Err(error) => {
+                score_progress.clear_score();
+                self.event_sink.emit_warning(ExtensionWarning {
+                    thread_id: input.thread_store.level_id().to_owned(),
+                    turn_id: Some(input.turn_id.to_owned()),
+                    message: error,
+                });
+                return;
+            }
+        };
         // Hosted Guardian always provides its own classifier metadata or fails;
         // only ordinary Codex uses the parent model's Guardian V2 defaults.
         let scoring_config_model = guardian_classifier_model
@@ -355,7 +379,9 @@ impl GuardianV2Extension {
         let guardian_evidence = input
             .thread_store
             .get_or_init(GuardianReviewEvidence::default);
-        let max_input_tokens = match guardian_classifier_model.as_ref() {
+        // 按工具所属步骤的模型限制输入，避免沿用线程启动时的默认分类器预算。
+        let classifier_info = active_catalog.or(guardian_classifier_model.as_ref());
+        let max_input_tokens = match classifier_info {
             Some(model) => codex_guardian_context::effective_input_token_limit(
                 model, /*configured_window*/ None,
             ),
@@ -517,6 +543,8 @@ impl GuardianV2Extension {
                 .get::<super::decisions::DecisionsSampler>(),
             guardian_config,
             score_progress,
+            classifier_model: classifier_model.to_owned(),
+            service_tier: input.sampling_service_tier.map(str::to_owned),
             parent_model,
             metrics,
             analytics,

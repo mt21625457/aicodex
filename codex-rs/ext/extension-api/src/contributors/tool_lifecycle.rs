@@ -8,6 +8,7 @@ use codex_mcp::McpServerSource;
 use codex_mcp::PreparedMcpCall;
 use codex_mcp::ResolvedMcpServer;
 use codex_protocol::mcp::CallToolResult;
+use codex_protocol::openai_models::CatalogModel;
 use codex_tools::ToolCallSource;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
@@ -163,6 +164,10 @@ impl McpToolContext {
 pub struct ToolStartInput<'a> {
     /// Model that issued this call or its enclosing code cell, preserved across yields and waits.
     pub sampling_model: &'a str,
+    /// Exact catalog snapshot of the issuing step, if supplied by the host.
+    pub sampling_model_info: Option<&'a CatalogModel>,
+    /// Service tier supported by the issuing model and provider.
+    pub sampling_service_tier: Option<&'a str>,
     /// Final serving assessment for the unchanged action, including its code cell's value.
     /// When present, replaces asynchronous scoring; it does not grant execution permission.
     pub serving_assessment: Option<bool>,

@@ -25,6 +25,7 @@
 | [CORE-017](CORE-017-mcp-startup-and-status.md) | 同线程 MCP 状态查询重复握手及启动结果丢失 | 已修复，真实服务待验收 | MCP 状态查询与启动诊断 |
 | [CORE-018](CORE-018-optional-request-warning-privacy.md) | 额度详情与分析事件的失败日志暴露原始内容 | 已修复，真实服务待验收 | 分析事件与额度详情 |
 | [CORE-019](CORE-019-remote-plugin-bundle-retry.md) | 插件包下载在响应中断后缺少有限重读 | 已修复，真实下载待验收 | 远程插件包 |
+| [CORE-020](CORE-020-guardian-current-model.md) | 桌面自动审批使用与发起动作不同的模型 | 已修复，实机服务待验收 | Guardian 同步审批、异步评分、后台取证和回合内切换 |
 
 ## 记录和关闭要求
 

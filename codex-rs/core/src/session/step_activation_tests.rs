@@ -1490,6 +1490,38 @@ async fn parent_fallback_preserves_explicit_empty_and_bundled_defaults() {
     );
 }
 
+/// 同模型模式允许审批者随本步模型变化，仍逐项比较准入与当前的安全策略。
+#[tokio::test]
+async fn desktop_review_follows_step_without_masking_policy_changes() {
+    let (_, turn) = make_session_and_context().await;
+    let (mut admitted, mut destination) = safety_models();
+    for model in [&mut admitted, &mut destination] {
+        model.auto_review_model_override = Some(model.slug.clone());
+    }
+    assert_ne!(admitted.slug, destination.slug);
+    let check = |next: &CatalogModel, follow| {
+        check_reviewer_compatibility(
+            [&admitted, &admitted],
+            next,
+            [&turn.config, &turn.config],
+            follow,
+        )
+    };
+    assert!(check(&destination, false).is_err());
+    assert_eq!(check(&destination, true), Ok(()));
+    parent_review_messages(&mut destination).deny_threshold_basis_points = Some(7500);
+    assert_eq!(
+        check(&destination, true),
+        Err("the destination changes the admitted Guardian deny threshold".to_string())
+    );
+    parent_review_messages(&mut destination).deny_threshold_basis_points = None;
+    parent_review_messages(&mut destination).node_repl_policy = Some("changed".into());
+    assert_eq!(
+        check(&destination, true),
+        Err("the destination changes the Guardian parent-fallback node REPL policy".to_string())
+    );
+}
+
 #[tokio::test]
 async fn unchanged_explicit_reviewer_does_not_use_parent_policy() {
     let (_, turn) = make_session_and_context().await;

@@ -119,7 +119,9 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
             input
                 .thread_store
                 .remove::<super::decisions::DecisionsSampler>();
-            if !has_explicit_guardian_provider
+            // 对照实验固定使用另一模型，跟随用户模型时不向该服务发送证据。
+            if !codex_guardian_reviewer::follow_active_model()
+                && !has_explicit_guardian_provider
                 && input
                     .config
                     .features
@@ -144,7 +146,14 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
 
             // Keep the sampler available for later automatic review, but do not
             // prewarm while User approval mode or Full Access is selected.
-            if should_start_scoring {
+            // 共享网关也可能仅为 GPT 开通 WebSocket。跟随模式下按线程模型预热。
+            if should_start_scoring
+                && (!codex_guardian_reviewer::follow_active_model()
+                    || model.as_ref().is_some_and(|model| {
+                        model.use_responses_lite
+                            && codex_core::responses_websocket_allowed_for_model(&model.slug)
+                    }))
+            {
                 tokio::spawn(async move {
                     sampler.prewarm().await;
                 });

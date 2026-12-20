@@ -141,15 +141,6 @@ fn check_legacy_model_safety(
             "the destination changes the admitted node REPL availability restriction".to_string(),
         );
     }
-    // guardian::review::guardian_review_session_config and Guardian V2 still
-    // select the reviewer from the retained parent metadata.
-    if retained_models
-        .iter()
-        .any(|model| model.auto_review_model_override != destination.auto_review_model_override)
-    {
-        return Err("the destination changes the explicit Guardian reviewer model".to_string());
-    }
-
     if (admitted_config.features.enabled(Feature::GuardianV2) || destination.guardian.is_some())
         && admitted_config.features.enabled(Feature::GuardianApproval)
     {
@@ -186,44 +177,83 @@ fn check_legacy_model_safety(
         }
     }
 
-    // guardian_review_session_config and Guardian V2 can fall back to parent
-    // metadata if their preferred reviewer is unavailable, including after a
-    // catalog refresh. V1 uses the admitted config; V2 can use the live config.
-    // An unchanged explicit reviewer override prevents both fallback paths.
-    if destination.auto_review_model_override.is_none() {
-        let destination_model_messages = ResolvedModelMessages::from_model(destination);
-        let destination_auto_review = destination_model_messages.auto_review();
-        let retained_model_messages =
-            retained_models.map(|model| ResolvedModelMessages::from_model(model));
-        let retained_auto_review = retained_model_messages
-            .each_ref()
-            .map(ResolvedModelMessages::auto_review);
-        if retained_auto_review.iter().any(|auto_review| {
-            auto_review.node_repl_policy != destination_auto_review.node_repl_policy
-        }) {
-            return Err(
-                "the destination changes the Guardian parent-fallback node REPL policy".to_string(),
-            );
+    check_reviewer_compatibility(
+        retained_models,
+        destination,
+        [admitted_config, live_config],
+        codex_guardian_reviewer::follow_active_model(),
+    )
+}
+
+/// 桌面目录为旧内核逐项写入自身模型名。切换时名称会变化，实际的审批规则仍须完全一致。
+/// 普通 CLI 保留固定审批者的隔离要求；其显式覆盖不消费父模型的审批模板。
+fn check_reviewer_compatibility(
+    retained_models: [&CatalogModel; 2],
+    destination: &CatalogModel,
+    configs: [&Config; 2],
+    follow_active_model: bool,
+) -> Result<(), String> {
+    if !follow_active_model {
+        if retained_models
+            .iter()
+            .any(|model| model.auto_review_model_override != destination.auto_review_model_override)
+        {
+            return Err("the destination changes the explicit Guardian reviewer model".to_string());
         }
-        for config in [admitted_config, live_config] {
-            let destination_policy = config.resolve_guardian_policy(destination_model_messages);
-            if retained_model_messages.iter().any(|model_messages| {
-                config.resolve_guardian_policy(*model_messages) != destination_policy
-            }) {
+        if destination.auto_review_model_override.is_some() {
+            return Ok(());
+        }
+    }
+    let destination_model_messages = ResolvedModelMessages::from_model(destination);
+    let destination_auto_review = destination_model_messages.auto_review();
+    let retained_model_messages =
+        retained_models.map(|model| ResolvedModelMessages::from_model(model));
+    let retained_auto_review = retained_model_messages
+        .each_ref()
+        .map(ResolvedModelMessages::auto_review);
+    if retained_auto_review
+        .iter()
+        .any(|auto_review| auto_review.node_repl_policy != destination_auto_review.node_repl_policy)
+    {
+        return Err(
+            "the destination changes the Guardian parent-fallback node REPL policy".to_string(),
+        );
+    }
+    for config in configs {
+        let destination_policy = config.resolve_guardian_policy(destination_model_messages);
+        if retained_model_messages.iter().any(|model_messages| {
+            config.resolve_guardian_policy(*model_messages) != destination_policy
+        }) {
+            return Err("the destination changes the Guardian parent-fallback policy".to_string());
+        }
+        if follow_active_model && config.guardian_model_provider.is_none() {
+            let destination_threshold = destination_auto_review
+                .deny_threshold_basis_points
+                .filter(|_| config.allows_guardian_threshold(destination.origin));
+            if retained_models
+                .iter()
+                .zip(&retained_auto_review)
+                .any(|(model, review)| {
+                    review
+                        .deny_threshold_basis_points
+                        .filter(|_| config.allows_guardian_threshold(model.origin))
+                        != destination_threshold
+                })
+            {
                 return Err(
-                    "the destination changes the Guardian parent-fallback policy".to_string(),
+                    "the destination changes the admitted Guardian deny threshold".to_string(),
                 );
             }
         }
-        let destination_template = destination_auto_review.policy_template.trim_end();
-        if retained_auto_review
-            .iter()
-            .any(|auto_review| auto_review.policy_template.trim_end() != destination_template)
-        {
-            return Err(
-                "the destination changes the Guardian parent-fallback policy template".to_string(),
-            );
-        }
+    }
+    let destination_template = destination_auto_review.policy_template.trim_end();
+    if retained_auto_review
+        .iter()
+        .any(|auto_review| auto_review.policy_template.trim_end() != destination_template)
+    {
+        return Err(
+            "the destination changes the Guardian parent-fallback policy template".to_string(),
+        );
     }
     Ok(())
 }

@@ -152,6 +152,11 @@ pub(super) async fn guardian_review_session_config(
         inference.configure_reviewer(&mut reviewer_config);
         (Default::default(), None)
     } else {
+        if codex_guardian_reviewer::follow_active_model() {
+            reviewer_config
+                .service_tier
+                .clone_from(&context.service_tier);
+        }
         (context.reasoning_summary, context.personality)
     };
     let deny_threshold_basis_points = model_messages

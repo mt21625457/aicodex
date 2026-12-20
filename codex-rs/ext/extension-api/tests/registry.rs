@@ -202,9 +202,13 @@ impl TurnItemContributor for AllContributors {
 impl ApprovalReviewContributor for AllContributors {
     fn decide<'a>(
         &'a self,
-        _input: &'a codex_extension_api::ApprovalDecisionInput<'_>,
+        input: &'a codex_extension_api::ApprovalDecisionInput<'_>,
     ) -> ExtensionFuture<'a, Option<codex_extension_api::ApprovalDecision>> {
-        Box::pin(async { Some(codex_extension_api::ApprovalDecision::AskUser) })
+        Box::pin(async {
+            assert_eq!(input.sampling_model, "test-model");
+            assert_eq!(input.model.slug, "test-model");
+            Some(codex_extension_api::ApprovalDecision::AskUser)
+        })
     }
 }
 
@@ -248,7 +252,22 @@ async fn build_round_trips_every_contributor_category() {
     assert_eq!(registry.tool_lifecycle_contributors().len(), 1);
     assert_eq!(registry.turn_item_contributors().len(), 1);
     let thread_store = ExtensionData::new("thread");
+    let model = serde_json::from_value(serde_json::json!({
+        "slug": "test-model",
+        "display_name": "Test Model",
+        "supported_reasoning_levels": [],
+        "shell_type": "unified_exec",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": 1,
+        "support_verbosity": false,
+        "truncation_policy": {"mode": "bytes", "limit": 1000},
+        "experimental_supported_tools": [],
+    }))
+    .expect("fixture model metadata");
     let input = codex_extension_api::ApprovalDecisionInput {
+        sampling_model: "test-model",
+        model: &model,
         serving_assessment: None,
         permissions: Some(&Default::default()),
         approval_id: "approval-1",

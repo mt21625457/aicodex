@@ -50,6 +50,7 @@ pub struct LunaSamplerConfig {
     pub quote_guardian_replies: bool,
     /// Provider and credentials selected for the owning thread.
     pub provider: SharedModelProvider,
+    pub(super) provider_id: String,
     /// Provider and feature policy shared with ordinary model requests.
     pub api_key_cyber_access_programs: ApiKeyCyberAccessPrograms,
     /// False when the parent host confines its explicit program to that thread.
@@ -82,13 +83,18 @@ pub struct LunaSamplerConfig {
 
 /// Shutdown must wait for a cancelled stream and any detached usage write.
 pub(super) struct ClassifierUsage {
+    pub(super) model: String,
     pub(super) thread: Arc<codex_core::CodexThread>,
     pub(super) parent_turn_id: String,
     pub(super) _active: tokio::sync::watch::Receiver<bool>,
 }
 
-/// One tool-less Luna classification request.
+/// One tool-less classification request.
 pub struct LunaSamplingRequest {
+    /// 工具发起时捕获的分类模型，重试及异步用量记录都使用同一标识。
+    pub(super) model: String,
+    pub(super) use_responses_lite: bool,
+    pub(super) service_tier: Option<String>,
     /// Generator selected by the owning session for response items.
     pub context_ids: codex_thread_context_ids::ThreadContextIds,
     /// Cyber selection captured from the owning turn; Daybreak reviews use Blue.
@@ -103,7 +109,7 @@ pub struct LunaSamplingRequest {
     /// Opaque parent compaction to reuse only for compatible model configurations.
     pub parent_compaction: Option<ResponseItem>,
     /// Reasoning budget explicitly selected for this request.
-    pub reasoning_effort: ReasoningEffort,
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Owning turn that initiated this classification, not the classifier turn.
     pub parent_turn_id: String,
     /// Trusted causal root of the owning turn, absent when unknown or ambiguous.
@@ -168,12 +174,27 @@ pub struct LunaSampler {
 }
 
 impl LunaSampler {
+    /// 线程启动时创建的连接池不可跨提供商发送后续工具证据，即使模型名相同。
+    pub(super) fn matches_provider(&self, config: &codex_core::config::Config) -> bool {
+        self.config.provider_id == config.model_provider_id
+            && self.config.provider.info() == &config.model_provider
+    }
+
     /// A checkpoint is reusable only when both models declare the same nonempty hash.
-    pub(super) fn supports_parent_compaction(&self, parent_hash: Option<&str>) -> bool {
-        parent_hash
-            .zip(self.config.luna_compaction_hash.as_deref())
-            .is_some_and(|(parent_hash, luna_hash)| {
-                !parent_hash.is_empty() && parent_hash == luna_hash
+    pub(super) fn supports_parent_compaction(
+        &self,
+        checkpoint_hash: Option<&str>,
+        parent_model_hash: Option<&str>,
+    ) -> bool {
+        let classifier_hash = if codex_guardian_reviewer::follow_active_model() {
+            parent_model_hash
+        } else {
+            self.config.luna_compaction_hash.as_deref()
+        };
+        checkpoint_hash
+            .zip(classifier_hash)
+            .is_some_and(|(checkpoint, classifier)| {
+                !checkpoint.is_empty() && checkpoint == classifier
             })
     }
 
@@ -231,14 +252,17 @@ impl LunaSampler {
 
     /// Builds fresh classifier setup with stable IDs before evidence selection.
     pub(super) fn prepare_setup(request: &LunaSamplingRequest) -> Vec<ResponseItemEnvelope> {
-        let mut input = vec![
-            ResponseItemEnvelope::new(ResponseItem::AdditionalTools {
+        let mut input = Vec::new();
+        if request.use_responses_lite {
+            input.push(ResponseItemEnvelope::new(ResponseItem::AdditionalTools {
                 id: None,
                 role: "developer".to_owned(),
                 tools: Arc::from([]),
-            }),
-            ResponseItemEnvelope::new(ResponseItem::from(request.instructions.clone())),
-        ];
+            }));
+        }
+        input.push(ResponseItemEnvelope::new(ResponseItem::from(
+            request.instructions.clone(),
+        )));
         input.extend(
             request
                 .parent_compaction
@@ -283,15 +307,17 @@ impl LunaSampler {
     ) -> execution::SamplingExecution {
         let api_request = ResponsesApiRequest {
             request_country: Default::default(),
-            model: MODEL.to_owned(),
+            model: request.model.clone(),
             input,
             tools: None,
             tool_choice: "none".to_owned(),
             parallel_tool_calls: false,
             reasoning: Some(Reasoning {
-                effort: Some(request.reasoning_effort.clone()),
+                effort: request.reasoning_effort.clone(),
                 summary: None,
-                context: Some(ReasoningContext::AllTurns),
+                context: request
+                    .use_responses_lite
+                    .then_some(ReasoningContext::AllTurns),
             }),
             max_output_tokens: None,
             store: false,
@@ -299,13 +325,23 @@ impl LunaSampler {
             stream_options: None,
             include: Vec::new(),
             service_tier: None,
-            prompt_cache_key: Some(format!("guardian-v2:{}", self.config.thread_id)),
+            prompt_cache_key: Some(if request.model == MODEL {
+                format!("guardian-v2:{}", self.config.thread_id)
+            } else {
+                format!("guardian-v2:{}:{}", self.config.thread_id, request.model)
+            }),
             prompt_cache_options: None,
             text: None,
             client_metadata: None,
             access_programs: None,
         };
         execution::SamplingExecution {
+            use_responses_lite: request.use_responses_lite,
+            service_tier: if codex_guardian_reviewer::follow_active_model() {
+                request.service_tier.clone()
+            } else {
+                self.config.service_tier.clone()
+            },
             auth_owner,
             cyber_access_program: codex_guardian_reviewer::guardian_cyber_access_program(
                 request
@@ -323,7 +359,7 @@ impl LunaSampler {
         }
     }
 
-    /// Publishes the early score and returns only validated, completed history.
+    /// Publishes the score and returns only validated, completed history.
     pub(super) async fn sample_retained(
         &self,
         sample: ConversationSample,

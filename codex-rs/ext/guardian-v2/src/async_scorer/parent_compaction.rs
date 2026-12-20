@@ -27,19 +27,20 @@ pub(super) fn select_parent_compaction(
     config: &GuardianV2Config,
     history: &dyn ConversationHistorySnapshot,
     sampler: &LunaSampler,
-    legacy_model_hash: Option<&str>,
+    parent_model_hash: Option<&str>,
 ) -> Result<ParentCompaction, ParentCompactionError> {
     let checkpoint = history.latest_compaction();
     let model_hash = match mode {
         GuardianContextMode::Independent => {
             return Ok(ParentCompaction { item: None });
         }
-        GuardianContextMode::Legacy => legacy_model_hash,
+        GuardianContextMode::Legacy => parent_model_hash,
         GuardianContextMode::ThreadOwned => checkpoint.and_then(|checkpoint| checkpoint.model_hash),
     };
+    let compatible = sampler.supports_parent_compaction(model_hash, parent_model_hash);
     if mode == GuardianContextMode::ThreadOwned
         && checkpoint.is_some()
-        && (!config.reuse_parent_compaction || !sampler.supports_parent_compaction(model_hash))
+        && (!config.reuse_parent_compaction || !compatible)
     {
         return Err(ParentCompactionError::RequiresSync);
     }
@@ -54,9 +55,7 @@ pub(super) fn select_parent_compaction(
     };
     // Legacy has raw history, so it can omit an incompatible checkpoint. Validate its size
     // before omission, preserving the previous failure behavior for oversized items.
-    let item = item.filter(|_| {
-        mode == GuardianContextMode::ThreadOwned || sampler.supports_parent_compaction(model_hash)
-    });
+    let item = item.filter(|_| mode == GuardianContextMode::ThreadOwned || compatible);
     Ok(ParentCompaction { item })
 }
 

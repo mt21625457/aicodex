@@ -54,6 +54,7 @@ pub(super) struct BatchAttempt {
 }
 
 pub(super) struct Transport {
+    provider_id: String,
     provider: SharedModelProvider,
     auth: ProviderAuthScope,
     pub(super) owner: Option<AuthOwner>,
@@ -103,6 +104,7 @@ impl Transport {
             codex_model_provider::request_auth_owner(provider.as_ref())
         };
         Ok(Self {
+            provider_id: config.model_provider_id.clone(),
             provider,
             owner,
             auth: ProviderAuthScope {
@@ -121,6 +123,32 @@ impl Transport {
             socket: None,
             retry_websocket: None,
         })
+    }
+
+    pub(super) fn uses_provider(&self, config: &Config) -> bool {
+        self.provider_id == config.model_provider_id
+            && self.provider.info() == &config.model_provider
+    }
+
+    /// 仅在原账号仍有效时，允许根线程显式更换供应商。旧凭证和连接不可复用。
+    pub(super) fn for_provider(
+        &self,
+        parent: &CodexThread,
+        config: &Config,
+        originator: String,
+    ) -> anyhow::Result<Self> {
+        let next = Self::new(parent, config, originator)?;
+        ensure!(
+            self.owner.as_ref().is_none_or(AuthOwner::is_current),
+            "account changed during Guardian routing"
+        );
+        Ok(next)
+    }
+
+    /// WebSocket 握手绑定旧会话标识和 Responses Lite 请求头。
+    pub(super) fn reset_conversation(&mut self) {
+        self.socket = None;
+        self.retry_websocket = None;
     }
 
     pub(super) fn start_batch(&self) -> BatchAttempt {
@@ -198,7 +226,12 @@ impl Transport {
         attempt: &BatchAttempt,
         mut request: ResponsesApiRequest,
         responses_lite: bool,
+        follow_active_model: bool,
     ) -> anyhow::Result<PendingResponse> {
+        // 取证直接使用 Responses，按主模型复用与普通对话相同的非持久请求规则。
+        if follow_active_model {
+            codex_core::prepare_unstored_response_items(&mut request.input, &request.model)?;
+        }
         let mut setup = resolve_request(
             self.provider.as_ref(),
             Some(self.auth.clone()),
@@ -306,6 +339,8 @@ impl Transport {
             && attempt.transport_retries == 0
             && !cooling_down
             && self.provider.info().supports_websockets
+            && (!follow_active_model
+                || codex_core::responses_websocket_allowed_for_model(&request.model))
         {
             if self.connector.is_none() {
                 let factory = self.factory.clone();

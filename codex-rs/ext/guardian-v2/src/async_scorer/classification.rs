@@ -64,6 +64,8 @@ pub(super) struct Classification {
     pub(super) decisions_sampler: Option<Arc<super::decisions::DecisionsSampler>>,
     pub(super) guardian_config: GuardianV2Config,
     pub(super) score_progress: Arc<GuardianV2ScoreProgress>,
+    pub(super) classifier_model: String,
+    pub(super) service_tier: Option<String>,
     pub(super) parent_model: Option<Arc<ModelInfo>>,
     pub(super) metrics: Option<Arc<dyn ExtensionMetrics>>,
     pub(super) analytics: Option<Arc<AnalyticsEventsClient>>,
@@ -120,6 +122,8 @@ impl Classification {
             decisions_sampler,
             guardian_config,
             score_progress,
+            classifier_model,
+            service_tier,
             parent_model,
             metrics,
             analytics,
@@ -318,9 +322,10 @@ impl Classification {
         };
         drop(history);
         drop(node_repl_images);
-        let decisions_comparison_enabled = config
-            .features
-            .enabled(codex_features::Feature::GuardianV2DecisionsComparison);
+        let decisions_comparison_enabled = !codex_guardian_reviewer::follow_active_model()
+            && config
+                .features
+                .enabled(codex_features::Feature::GuardianV2DecisionsComparison);
         let mut decisions_task = None;
         let mut responses_duration = None;
         let mut failure_reason = "invalid_output";
@@ -345,7 +350,21 @@ impl Classification {
             let instructions = guardian_config.render_classifier_instructions(policy, extra_policy);
             // Retries keep the classification's inference turn identity.
             let request_turn_id = Uuid::now_v7();
+            // 专用分类器使用 Responses Lite。通用模型只接收目录声明支持的参数。
+            let active_model = parent_model.as_ref().filter(|_| codex_guardian_reviewer::follow_active_model());
+            let effort = &guardian_config.reasoning_effort;
+            let reasoning_effort = match active_model {
+                Some(model) => model.supported_reasoning_levels.iter()
+                    .find(|preset| &preset.effort == effort)
+                    .map(|preset| &preset.effort)
+                    .or(model.default_reasoning_level.as_ref())
+                    .map(|level| model.resolve_reasoning_effort(level.clone())),
+                None => Some(effort.clone()),
+            };
             let sampling = LunaSamplingRequest {
+                model: classifier_model,
+                use_responses_lite: active_model.is_none_or(|model| model.use_responses_lite),
+                service_tier,
                 context_ids: thread.context_ids().clone(),
                 cyber_access_program,
                 parent_response_id,
@@ -353,7 +372,7 @@ impl Classification {
                 #[cfg(test)]
                 input: Vec::new(),
                 parent_compaction,
-                reasoning_effort: guardian_config.reasoning_effort.clone(),
+                reasoning_effort,
                 parent_turn_id: turn_id.clone(),
                 usage: None,
                 root_turn_id,
@@ -376,7 +395,7 @@ impl Classification {
             let mut sampling_started = None;
             if let Some(prepared) = reservation.prepare(request).await {
                 classifier_turn_id = Some(request_turn_id.to_string());
-                if let Some(decisions_sampler) = decisions_sampler.as_ref() {
+                if !codex_guardian_reviewer::follow_active_model() && let Some(decisions_sampler) = decisions_sampler.as_ref() {
                     decisions_task = Some(
                         decisions_sampler.start_conversation_comparison(&prepared.request.input),
                     );
@@ -434,7 +453,7 @@ impl Classification {
                 ),
                 sampled_at: Some(sampled_at.into()),
             };
-            let current = score_authorization.is_current(&thread).await;
+            let current = super::authorization::is_current(&score_authorization, &thread).await;
             if !*active.borrow()
                 || generation.strong_count() == 0
                 || matches!(current, Ok(false))

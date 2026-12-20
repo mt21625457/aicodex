@@ -214,7 +214,8 @@ fn official_openai_responses_id_model(model: &str) -> bool {
             .eq_ignore_ascii_case("codex-auto-review")
 }
 
-fn responses_websocket_allowed_for_model(model: &str) -> bool {
+/// 共享网关可同时接入 GPT 和仅支持 HTTP 的模型，直连 Responses 的扩展也要按模型选传输。
+pub fn responses_websocket_allowed_for_model(model: &str) -> bool {
     official_openai_responses_id_model(model)
 }
 
@@ -227,6 +228,11 @@ fn omit_unstored_response_item_ids(model: &str) -> bool {
     // follow-up that still carries those ids 404s with
     // "Items are not persisted when store is set to false."
     !official_openai_responses_id_model(model)
+}
+
+/// 仅处理扩展发出的 store=false 请求副本，复用主会话的历史 ID 和推理项兼容规则。
+pub fn prepare_unstored_response_items(input: &mut Vec<ResponseItem>, model: &str) -> Result<()> {
+    prepare_response_items_for_request(input, /*store*/ false, model, |_| ())
 }
 
 fn prepare_response_items_for_request<T>(

@@ -28,6 +28,9 @@ pub struct GuardianInferenceContext {
 /// Inference dependencies supplied by Core to an internal Guardian reviewer.
 pub(crate) struct GuardianReviewerInference(pub Arc<GuardianInferenceContext>);
 
+/// Pins metadata from the step that issued an action for an inherited Guardian route.
+pub(crate) struct GuardianReviewerModel(pub Arc<codex_protocol::openai_models::CatalogModel>);
+
 impl GuardianInferenceContext {
     pub(crate) fn resolve(
         config: &Config,

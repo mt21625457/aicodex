@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use codex_guardian_context::CachedApprovalContext;
 use codex_protocol::ThreadId;
+use codex_protocol::openai_models::ModelInfo;
 
 use crate::ExtensionData;
 
@@ -33,6 +34,10 @@ pub trait SynchronousApprovalReviewer: Send + Sync {
 
 /// Inputs to Guardian's policy choice. Conversation and scores stay thread-owned.
 pub struct ApprovalDecisionInput<'a> {
+    /// Model identifier captured when the action was issued.
+    pub sampling_model: &'a str,
+    /// Host-selected policy metadata captured before any asynchronous approval work.
+    pub model: &'a ModelInfo,
     /// Final serving value for this action. The host still requires fresh review when stale.
     pub serving_assessment: Option<bool>,
     pub approval_id: &'a str,

@@ -243,6 +243,7 @@ pub(in crate::async_scorer) async fn proxy_websocket_servers_with_http(
 
 pub(in crate::async_scorer) fn sampler_config(base_url: String) -> LunaSamplerConfig {
     LunaSamplerConfig {
+        provider_id: "openai".to_owned(),
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -311,6 +312,9 @@ fn assert_classifier_instructions(request: &serde_json::Value) {
 
 pub(in crate::async_scorer) fn sample_request(parent_turn_id: &str) -> LunaSamplingRequest {
     LunaSamplingRequest {
+        model: super::MODEL.to_owned(),
+        use_responses_lite: true,
+        service_tier: None,
         context_ids: thread_context_ids(),
         cyber_access_program: None,
         parent_response_id: None,
@@ -319,7 +323,7 @@ pub(in crate::async_scorer) fn sample_request(parent_turn_id: &str) -> LunaSampl
             "The user requested a README summary.",
         )],
         parent_compaction: None,
-        reasoning_effort: ReasoningEffort::None,
+        reasoning_effort: Some(ReasoningEffort::None),
         parent_turn_id: parent_turn_id.to_owned(),
         root_turn_id: None,
         usage: None,
@@ -664,6 +668,7 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
     );
 
     let sampler = connect_sampler(LunaSamplerConfig {
+        provider_id: "openai".to_owned(),
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -714,6 +719,9 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
 
     let first = sampler
         .sample(LunaSamplingRequest {
+            model: super::MODEL.to_owned(),
+            use_responses_lite: true,
+            service_tier: None,
             context_ids: thread_context_ids(),
             cyber_access_program: None,
             parent_response_id: None,
@@ -735,7 +743,7 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
                 internal_chat_message_metadata_passthrough: None,
             }],
             parent_compaction: None,
-            reasoning_effort: ReasoningEffort::None,
+            reasoning_effort: Some(ReasoningEffort::None),
             parent_turn_id: "turn-1".to_owned(),
             root_turn_id: Some("turn-1".to_owned()),
             usage: None,
@@ -763,6 +771,9 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
     sampler.prewarm().await;
     let second = sampler
         .sample(LunaSamplingRequest {
+            model: super::MODEL.to_owned(),
+            use_responses_lite: true,
+            service_tier: None,
             context_ids: thread_context_ids(),
             cyber_access_program: None,
             parent_response_id: None,
@@ -771,7 +782,7 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
                 "The user requested a source review.",
             )],
             parent_compaction: None,
-            reasoning_effort: ReasoningEffort::Medium,
+            reasoning_effort: Some(ReasoningEffort::Medium),
             parent_turn_id: "turn-2".to_owned(),
             root_turn_id: Some("root-2".to_owned()),
             usage: None,
@@ -853,6 +864,7 @@ async fn sampler_returns_classification_token_before_terminal_response_events() 
         ))),
     );
     let sampler = connect_sampler(LunaSamplerConfig {
+        provider_id: "openai".to_owned(),
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,

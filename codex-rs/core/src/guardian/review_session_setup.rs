@@ -77,6 +77,9 @@ impl PreparedGuardianContext {
             &context.turn().config,
             &parent.services.thread_extension_data,
         )?;
+        if inference.is_none() && codex_guardian_reviewer::follow_active_model() {
+            key.actor_model = Some(Arc::clone(&context.model_info));
+        }
         Ok(Self {
             parent,
             context,
@@ -193,6 +196,10 @@ impl PreparedGuardianContext {
                 .insert(crate::guardian::GuardianReviewerInference(Arc::clone(
                     inference,
                 )));
+        } else if let Some(model) = &self.key.actor_model {
+            options
+                .thread_extension_init
+                .insert(crate::guardian::GuardianReviewerModel(Arc::clone(model)));
         }
         (options, state)
     }
