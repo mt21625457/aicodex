@@ -7,10 +7,13 @@ use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::update_turn_settings_for_test;
 use codex_analytics::CompactionPhase;
+use codex_http_client::HttpError;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::ConnectionFailedError;
 use codex_protocol::error::ProviderRejection;
+use codex_protocol::error::ResponseStreamFailed;
 use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
 use codex_protocol::error::UsageLimitReachedError;
@@ -351,6 +354,34 @@ async fn connection_retry_honors_server_advice_without_shortening_local_backoff(
         state.connection_retry_at(now, earlier),
         now + Duration::from_secs(5)
     );
+}
+
+#[test]
+fn desktop_wake_only_shortens_typed_network_backoff_without_server_advice() {
+    let connection_failure = || {
+        CodexErr::ConnectionFailed(ConnectionFailedError {
+            source: HttpError::Timeout,
+        })
+    };
+    let stream_failure = CodexErrorDetails::ResponseStreamFailed(ResponseStreamFailed {
+        source: HttpError::Timeout,
+        request_id: None,
+    })
+    .into();
+    assert!(super::eligible_for_desktop_wake(&connection_failure()));
+    assert!(super::eligible_for_desktop_wake(&stream_failure));
+
+    let advice = RetryAfter::from_delay(Duration::from_secs(30)).expect("retry deadline");
+    for err in [
+        connection_failure().with_retry_after(advice),
+        CodexErr::InternalServerError,
+        CodexErrorDetails::ContentFilter.into(),
+        CodexErr::Stream("provider stream error".to_string()),
+        CodexErr::ServerOverloaded.with_retry_after(advice),
+        CodexErrorDetails::RateLimitExceeded("rate limited".to_string()).into(),
+    ] {
+        assert!(!super::eligible_for_desktop_wake(&err), "{err}");
+    }
 }
 
 #[tokio::test]

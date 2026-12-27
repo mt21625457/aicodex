@@ -655,6 +655,8 @@ enum HttpFallback {
 
 #[derive(Debug, Default)]
 struct WebsocketSession {
+    // 睡前连接即使尚未收到 FIN，也不能带到下一次采样。
+    wake_generation: u64,
     connection: Option<ApiWebSocketConnection>,
     session_attribution_route_allowed: bool,
     // Outer None means no successful handshake yet. The inner revision is optional for
@@ -2696,7 +2698,11 @@ impl ModelClientSession {
             None
         };
         let connection_key = ResponsesConnectionKey::new(&api_provider, auth_revision);
+        let wake_generation = crate::desktop_wake::generation();
         let reset_reason = match self.websocket_session.connection.as_ref() {
+            Some(_) if self.websocket_session.wake_generation != wake_generation => {
+                Some("connection_closed")
+            }
             Some(_)
                 if self.websocket_session.responses_headers != *responses_headers
                     || self.websocket_session.connection_key.as_ref() != Some(&connection_key)
@@ -2739,6 +2745,7 @@ impl ModelClientSession {
             }
             headers.extend(responses_headers.clone());
             let provider_base_url = api_provider.base_url.clone();
+            let wake_generation = crate::desktop_wake::generation();
             let result = self
                 .client
                 .connect_websocket(
@@ -2774,6 +2781,7 @@ impl ModelClientSession {
             };
             self.websocket_session.session_attribution_route_allowed = new_conn.uses_url_host()
                 && allows_tls_websocket_session_attribution(&provider_base_url);
+            self.websocket_session.wake_generation = wake_generation;
             self.websocket_session.connection = Some(new_conn);
             self.websocket_session.last_connected_auth_revision = Some(auth_revision);
             self.websocket_session.parent_routing_affinity = parent_routing_affinity;
@@ -2950,6 +2958,10 @@ impl ResponsesHttpExecutor<'_> {
             // Another turn may have exhausted the budget during blocking work.
             if preparation == TransportPreparation::Blocking {
                 crate::model_request::check_budget(contributors, &thread_id, kind).await?;
+            }
+            // A wake during the budget check invalidates a pooled client before dispatch.
+            if !turn_state.http.is_wake_generation_current() {
+                continue;
             }
             // An account switch during transport preparation or the budget check requires fresh setup.
             if client_setup
@@ -3221,6 +3233,11 @@ impl ModelClientSession {
             // An upgrade or a reused connection can finish setup after startup was invalidated.
             if warmup && !self.is_websocket_generation_active() {
                 return Ok(WebsocketStreamOutcome::FallbackToHttp);
+            }
+            // A wake can arrive while checking or opening the socket, or while checking the
+            // budget. Restart setup here, before sending a response request.
+            if self.websocket_session.wake_generation != crate::desktop_wake::generation() {
+                continue;
             }
 
             // Pick up Git results published during connection setup without waiting.

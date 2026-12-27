@@ -35,6 +35,7 @@ use crate::with_chatgpt_cloudflare_cookie_store;
 /// bypass the factory and are restricted to documented exceptional or legacy compatibility paths.
 #[derive(Clone)]
 pub struct HttpClientBuilder {
+    probe_model_socket: bool,
     http2_prior_knowledge: bool,
     http2_keep_alive: Option<(Duration, Duration)>,
     disable_pool_idle_timeout: bool,
@@ -183,6 +184,12 @@ impl HttpClientBuilder {
     pub(crate) fn with_rustls_tls(mut self) -> Self {
         self.tls_backend = TlsBackend::Rustls;
         self
+    }
+
+    /// 等响应头和读 SSE 都可能跨休眠。用传输层应答探活，模型静默本身不授权重发。
+    pub fn probe_model_socket(mut self) -> Self {
+        self.probe_model_socket = true;
+        self.http2_keep_alive(Duration::from_secs(20), Duration::from_secs(10))
     }
 
     /// Sends HTTP/2 keepalive pings while a request stream is open.
@@ -428,6 +435,12 @@ impl HttpClientBuilder {
         if self.disable_pool_idle_timeout {
             builder = builder.pool_idle_timeout(None);
         }
+        if self.probe_model_socket {
+            builder = builder
+                .tcp_keepalive(Duration::from_secs(10))
+                .tcp_keepalive_interval(Duration::from_secs(5))
+                .tcp_keepalive_retries(3);
+        }
         if self.http2_prior_knowledge {
             builder = builder.http2_prior_knowledge();
         }
@@ -480,6 +493,7 @@ impl Default for HttpClientBuilder {
     fn default() -> Self {
         Self {
             http2_prior_knowledge: false,
+            probe_model_socket: false,
             http2_keep_alive: None,
             disable_pool_idle_timeout: false,
             default_headers: None,

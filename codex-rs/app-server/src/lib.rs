@@ -1282,7 +1282,20 @@ pub async fn run_main_with_transport_options(
                                         processor.process_response(connection_id, response).await;
                                     }
                                     JSONRPCMessage::Notification(notification) => {
-                                        processor.process_notification(notification).await;
+                                        // 宿主电源信号只能来自本机已初始化的 stdio 会话。
+                                        if notification.method == "system/wake" {
+                                            if session.origin == ConnectionOrigin::Stdio && session.initialized()
+                                                && let Some(at) = notification.params.as_ref()
+                                                    .and_then(|p| p.get("resumedAtMs"))
+                                                    .and_then(serde_json::Value::as_u64)
+                                            {
+                                                codex_core::desktop_system_wake(at);
+                                            } else {
+                                                tracing::warn!("rejected untrusted or invalid system/wake");
+                                            }
+                                        } else {
+                                            processor.process_notification(notification).await;
+                                        }
                                     }
                                     JSONRPCMessage::Error(err) => {
                                         processor.process_error(connection_id, err).await;

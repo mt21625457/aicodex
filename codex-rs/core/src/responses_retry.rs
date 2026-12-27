@@ -301,15 +301,27 @@ pub(crate) async fn handle_response_stream_error_with_watchdog(
             let wait = sess
                 .retry_waits
                 .register(&turn_context.sub_id, &mut recovery, retry_at);
+            let network = crate::desktop_wake::NetworkWait::capture();
             let message = format!("Reconnecting... {retry_count}/{max_retries}");
             sess.notify_stream_error(turn_context, message, &err, Some(recovery))
                 .await;
             codex_client::record_retry!(retry_count, retry_delay, operation);
-            wait.wait().await;
+            network
+                .wait(eligible_for_desktop_wake(&err), wait.wait())
+                .await;
             admit_retry_after_wait(sess, turn_context, err, retry_after, deadline)
         })
         .await
     }
+}
+
+/// 系统唤醒只能缩短明确的本地传输退避，展示原因也可能包含提供方错误。
+fn eligible_for_desktop_wake(err: &CodexErr) -> bool {
+    matches!(
+        err.details(),
+        CodexErrorDetails::ConnectionFailed(_) | CodexErrorDetails::ResponseStreamFailed(_)
+    ) && err.retry_after().is_none()
+        && err.http_status_code_value().is_none()
 }
 
 /// 优先保留容量这一业务原因，网关状态和连接失败独立展示。
@@ -429,6 +441,7 @@ async fn retry_connection(
         let wait = sess
             .retry_waits
             .register(&turn_context.sub_id, &mut recovery, retry_at);
+        let network = crate::desktop_wake::NetworkWait::capture();
         sess.notify_stream_error(
             turn_context,
             "Reconnecting... waiting for network",
@@ -438,7 +451,9 @@ async fn retry_connection(
         .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
-        wait.wait().await;
+        network
+            .wait(eligible_for_desktop_wake(&err), wait.wait())
+            .await;
         retry_state.connection_retry_delay = retry_state
             .connection_retry_delay
             .saturating_mul(2)

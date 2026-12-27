@@ -3,7 +3,11 @@ use std::sync::Arc;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::image_generation::GeneratedImageRef;
 use codex_extension_items::image_generation::ImageGenerationItem;
+use codex_history::RolloutItem;
 use codex_protocol::ThreadId;
+use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
+use codex_protocol::items::DynamicToolCallItem;
+use codex_protocol::items::DynamicToolCallStatus;
 use codex_protocol::items::McpToolCallItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
@@ -16,6 +20,8 @@ use serde_json::json;
 use super::EventPersistenceMode;
 use super::PERSISTED_MCP_ARGUMENTS_MAX_BYTES;
 use super::persisted_event_msg;
+use super::persisted_rollout_item;
+use super::persisted_rollout_item_with_mode;
 
 fn image_item(image: GeneratedImageRef) -> ImageGenerationItem {
     ImageGenerationItem {
@@ -264,4 +270,56 @@ fn paginated_mcp_bounds_errors_without_a_result() {
     assert!(message.starts_with("head"));
     assert!(message.contains("truncated for persistence"));
     assert!(message.ends_with("tail"));
+}
+
+#[test]
+fn limited_history_keeps_typed_dynamic_tool_results_in_both_formats() {
+    for success in [true, false] {
+        let item = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id: ThreadId::new(),
+            turn_id: "turn-1".to_string(),
+            item: TurnItem::DynamicToolCall(DynamicToolCallItem {
+                id: "call-1".to_string(),
+                namespace: Some("desktop".to_string()),
+                tool: "inspect".to_string(),
+                arguments: json!({"subject": "fixture"}),
+                status: if success {
+                    DynamicToolCallStatus::Completed
+                } else {
+                    DynamicToolCallStatus::Failed
+                },
+                content_items: Some(vec![
+                    DynamicToolCallOutputContentItem::InputText {
+                        text: "tool result".to_string(),
+                    },
+                    DynamicToolCallOutputContentItem::InputImage {
+                        image_url: Arc::from("data:image/png;base64,aW1hZ2U="),
+                    },
+                    DynamicToolCallOutputContentItem::InputAudio {
+                        audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
+                    },
+                ]),
+                success: Some(success),
+                error: (!success).then(|| "tool failed".to_string()),
+                duration: Some(std::time::Duration::from_millis(42)),
+            }),
+            started_at_ms: Some(100),
+            completed_at_ms: 142,
+        }));
+        let expected = serde_json::to_value(&item).expect("serialize original rollout item");
+        for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+            let persisted = persisted_rollout_item(&item, mode)
+                .expect("new turn must persist the dynamic tool completion");
+            let encoded = serde_json::to_vec(persisted.as_ref()).expect("serialize durable item");
+            let stored = serde_json::from_slice(&encoded).expect("deserialize durable item");
+            let recovered =
+                persisted_rollout_item_with_mode(&stored, mode, EventPersistenceMode::Extended)
+                    .expect("resume and fork must retain the stored item");
+            assert_eq!(
+                serde_json::to_value(recovered.as_ref()).expect("serialize recovered item"),
+                expected
+            );
+        }
+    }
 }

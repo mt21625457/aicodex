@@ -2,13 +2,12 @@
 
 use super::CurrentClientSetup;
 use codex_api::ReqwestTransport;
-use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::HttpClientReuseKey;
 use codex_login::AuthOwner;
 use codex_login::default_client::ClientRedirectPolicy;
-use codex_login::default_client::create_client_for_route_with_settings;
+use codex_login::default_client::create_responses_client_for_route;
 use codex_login::default_client::default_headers;
 use codex_model_provider::ResponsesConnectionKey;
 use codex_protocol::error::Result;
@@ -52,6 +51,7 @@ struct CachedTransport {
 
 #[derive(PartialEq, Eq)]
 struct TransportKey {
+    wake_generation: u64,
     connection: ResponsesConnectionKey,
     runtime_id: Option<String>,
     redirects: ClientRedirectPolicy,
@@ -59,6 +59,12 @@ struct TransportKey {
 }
 
 impl ResponsesTransportCache {
+    pub(super) fn is_wake_generation_current(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|cached| cached.key.wake_generation == crate::desktop_wake::generation())
+    }
+
     /// A failed open, early EOF or cancellation leaves the receiver unsignalled.
     pub(super) fn start_request(&mut self) -> Option<oneshot::Sender<()>> {
         let cached = self.0.as_mut()?;
@@ -71,14 +77,15 @@ impl ResponsesTransportCache {
         &mut self,
         setup: &CurrentClientSetup,
     ) -> Result<(ReqwestTransport, TransportPreparation)> {
+        let settings = setup.http_client_factory.reuse_key().await;
         let key = TransportKey {
+            wake_generation: crate::desktop_wake::generation(),
             connection: ResponsesConnectionKey::new(&setup.api_provider, setup.auth_revision),
             runtime_id: setup.runtime_id.clone(),
             redirects: setup.http_redirect_policy(),
             factory: setup.http_client_factory.clone(),
         };
         let mut previous = self.0.take();
-        let settings = key.factory.reuse_key().await;
         if let Some(cached) = &mut previous
             && settings.as_ref() == Some(cached.settings.as_ref())
             && cached.key == key
@@ -107,13 +114,7 @@ impl ResponsesTransportCache {
         let settings = settings.map(Arc::new);
         let build_settings = settings.clone();
         let client = tokio::task::spawn_blocking(move || {
-            create_client_for_route_with_settings(
-                &factory,
-                &url,
-                ClientRouteClass::Api,
-                key.redirects,
-                build_settings,
-            )
+            create_responses_client_for_route(&factory, &url, key.redirects, build_settings)
         })
         .await?
         .map_err(std::io::Error::from)?;

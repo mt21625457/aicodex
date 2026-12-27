@@ -27,6 +27,8 @@
 | [CORE-019](CORE-019-remote-plugin-bundle-retry.md) | 插件包下载在响应中断后缺少有限重读 | 已修复，真实下载待验收 | 远程插件包 |
 | [CORE-020](CORE-020-guardian-current-model.md) | 桌面自动审批使用与发起动作不同的模型 | 已修复，实机服务待验收 | Guardian 同步审批、异步评分、后台取证和回合内切换 |
 | [CORE-021](CORE-021-upstream-0180-merge-compatibility.md) | 0.180.0 合并中的协议、会话、工具及发布兼容 | 复审修复及本机回归通过，真实网关与安装待验收 | Core、App Server、MCP、Exec、SDK、TUI 与发布 |
+| [CORE-022](CORE-022-desktop-wake.md) | 桌面睡眠后复用失效连接 | 本机回归通过，实际休眠和安装验收待完成 | stdio、连接池、连接退避 |
+| [CORE-023](CORE-023-legacy-dynamic-tool-history.md) | 旧格式历史恢复和分支丢失动态工具完成项 | 源码与本机 CLI 验证通过，未发布 | Rollout、App Server、动态工具 |
 
 ## 记录和关闭要求
 

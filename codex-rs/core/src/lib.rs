@@ -14,6 +14,8 @@ mod apps;
 mod client;
 mod client_common;
 mod client_tool_schema_compat;
+mod desktop_wake;
+pub use desktop_wake::desktop_system_wake;
 mod model_request;
 mod realtime_context;
 mod realtime_conversation;

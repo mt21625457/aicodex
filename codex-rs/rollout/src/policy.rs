@@ -334,11 +334,12 @@ fn persisted_item_completed_event<'a>(
 ) -> Option<Cow<'a, EventMsg>> {
     match history_mode {
         ThreadHistoryMode::Legacy => {
-            // Legacy rollouts keep only items with no lossless raw ResponseItem or legacy
-            // equivalent.
+            // Keep items without a lossless raw response or legacy equivalent.
+            // The raw function call and output do not identify a dynamic tool completion.
             (matches!(
                 event.item,
                 TurnItem::FunctionCallOutput(_)
+                    | TurnItem::DynamicToolCall(_)
                     | TurnItem::Plan(_)
                     | TurnItem::Extension(ExtensionItem::Sleep(_))
             ) || matches!(

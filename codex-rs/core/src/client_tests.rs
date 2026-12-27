@@ -2597,6 +2597,77 @@ async fn websocket_late_preconnect_cannot_repopulate_cache_after_recovery() -> a
     Ok(())
 }
 
+#[tokio::test]
+async fn websocket_wake_during_handshake_reconnects_before_sending() -> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    // Keep the process-wide production wake generation isolated from other tests.
+    const CHILD: &str = "CODEX_TEST_WEBSOCKET_WAKE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("client::tests::websocket_wake_during_handshake_reconnects_before_sending")
+            .env(CHILD, "1")
+            .output()
+            .await?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let socket = responses::WebSocketConnectionConfig {
+        requests: vec![vec![responses::ev_completed("response-warmup")]],
+        response_headers: vec![],
+        accept_delay: None,
+        close_after_requests: false,
+    };
+    let server = responses::start_websocket_server_with_handshake_gate(
+        vec![socket; 2],
+        Some((/*connection_index*/ 0, gate)),
+    )
+    .await;
+    let (client, metadata) = websocket_prewarm_client(server.uri());
+    let mut session = client.new_session();
+    let prompt = Arc::new(Prompt::default());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let prewarm = session.prewarm_websocket(
+        &prompt,
+        &model,
+        &telemetry,
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &metadata,
+    );
+    let wake = async {
+        assert!(server.wait_for_handshakes(1, Duration::from_secs(5)).await);
+        let resumed_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)?
+            .as_millis() as u64;
+        crate::desktop_system_wake(resumed_at_ms);
+        release.send(()).expect("release handshake");
+        anyhow::Ok(())
+    };
+    let (prewarmed, woke) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(prewarm, wake)
+    })
+    .await?;
+    woke?;
+    prewarmed?;
+    let connections = server.connections();
+    assert_eq!(connections.len(), 2);
+    assert!(connections[0].is_empty(), "request sent over stale socket");
+    assert_eq!(connections[1].len(), 1);
+    assert_eq!(connections[1][0].body_json()["generate"], false);
+    server.shutdown().await;
+    Ok(())
+}
+
 #[test_case::test_case(false; "delayed_preconnect")]
 #[test_case::test_case(true; "delayed_tool_discovery")]
 #[tokio::test]
