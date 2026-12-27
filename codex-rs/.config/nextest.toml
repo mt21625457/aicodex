@@ -27,6 +27,12 @@ threads-required = "num-test-threads"
 filter = 'package(codex-cli) & binary(doctor_path_safety) & (test(=doctor_reports_failed_database_paths) | test(=doctor_reports_only_safe_config_error_metadata))'
 slow-timeout = { period = "30s", terminate-after = 6 }
 
+[[profile.default.overrides]]
+# These PTY tests must reach reverse search while the startup color reply is still pending.
+# Keep competing tests out of that window, as in tui/BUILD.bazel.
+filter = 'package(codex-tui) & binary(=all) & test(::startup_idle_escape::)'
+threads-required = "num-test-threads"
+
 [profile.default.junit]
 path = "junit.xml"
 
@@ -78,6 +84,12 @@ test-group = 'app_server_protocol_codegen'
 # These integration tests spawn a fresh app-server subprocess per case.
 # Keep the library unit tests parallel.
 filter = '(package(codex-app-server) | (package(=codex-plugin-archive-verification) & binary(=app_server))) & kind(test)'
+test-group = 'app_server_integration'
+
+[[profile.local.overrides]]
+# Account browser logins share the loopback callback port across nextest processes.
+# In-process serial attributes cannot protect that port between separate test binaries.
+filter = 'package(codex-app-server) & kind(test) & (test(suite::v2::account::) | test(suite::v2::account_system_proxy::))'
 test-group = 'app_server_integration'
 
 [[profile.local.overrides]]

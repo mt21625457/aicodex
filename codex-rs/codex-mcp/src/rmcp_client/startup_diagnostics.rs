@@ -132,6 +132,8 @@ mod tests {
         let failure = StartupOutcomeError::Failed {
             error: "https://docs.invalid/mcp?private=omitted".to_string(),
             http_status: Some(503),
+            retryable_since: None,
+            retry_after: None,
             is_authentication_required: false,
             is_ema_authentication_required: false,
             shutdown: None,
@@ -178,6 +180,8 @@ mod tests {
             futures::future::ready(Err(StartupOutcomeError::Failed {
                 error: detail.to_string(),
                 http_status: Some(503),
+                retryable_since: None,
+                retry_after: None,
                 is_authentication_required: false,
                 is_ema_authentication_required: false,
                 shutdown: None,

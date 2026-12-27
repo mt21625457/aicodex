@@ -135,6 +135,7 @@ impl SamplingExecution {
                 | TransportError::Connection(_)
                 | TransportError::Network(_),
             )) => true,
+            LunaSamplerError::Api(api_error) if api_error.http_retry_forbidden() => false,
             LunaSamplerError::Api(ApiError::Transport(TransportError::Http { status, .. }))
             | LunaSamplerError::Api(ApiError::Api { status, .. }) => {
                 if *status == StatusCode::UNAUTHORIZED {
@@ -167,6 +168,7 @@ impl SamplingExecution {
                 | ApiError::ContextWindowExceeded
                 | ApiError::ResponseIncomplete(_)
                 | ApiError::SpendLimitExceeded(_)
+                | ApiError::GatewaySpendLimitExceeded { .. }
                 | ApiError::QuotaExceeded
                 | ApiError::UsageNotIncluded
                 | ApiError::SessionBudgetExceeded
@@ -179,6 +181,7 @@ impl SamplingExecution {
                 | ApiError::InvalidPrompt { .. }
                 | ApiError::InferenceHookDenied { .. }
                 | ApiError::AccessProgramNotEnabled { .. }
+                | ApiError::StrongSessionRequired { .. }
                 | ApiError::ContentPolicyViolation { .. }
                 | ApiError::MisalignmentPolicyViolation { .. }
                 | ApiError::CyberPolicy { .. }

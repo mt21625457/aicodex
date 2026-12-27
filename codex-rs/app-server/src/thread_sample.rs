@@ -484,7 +484,8 @@ async fn collect_response(
                 delta = content
                     .into_iter()
                     .filter_map(|item| match item {
-                        ContentItem::OutputText { text, .. } => Some(text),
+                        ContentItem::OutputText { text, .. }
+                        | ContentItem::OutputTextWithCitations { text, .. } => Some(text),
                         _ => None,
                     })
                     .collect();
@@ -530,12 +531,14 @@ async fn collect_response(
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
+                interrupted,
                 ..
             } => {
                 return Ok(ThreadSampleResponse {
                     source_turn_id: String::new(),
                     response_id,
-                    text: (text_only && !text.trim().is_empty()).then_some(text),
+                    // A provider interruption carries usage but no usable final sample.
+                    text: (!interrupted && text_only && !text.trim().is_empty()).then_some(text),
                     input_tokens: token_usage.as_ref().map(|usage| usage.input_tokens),
                     cached_input_tokens: token_usage
                         .as_ref()

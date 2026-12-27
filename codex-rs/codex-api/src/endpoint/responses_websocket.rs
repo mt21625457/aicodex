@@ -12,6 +12,7 @@ use crate::endpoint::responses_websocket_probe::ResponsesWebsocketClose;
 use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbe;
 use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbeError;
 use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbeFailureStage;
+use crate::engine_timing::ResponseEngineTimingTracker;
 use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::rate_limits::parse_rate_limit_event;
@@ -474,6 +475,7 @@ pub struct ResponsesWebsocketConnection {
     request_budget: crate::request_budget::RequestBudget,
     server_reasoning_included: bool,
     server_model: Option<String>,
+    uses_url_host: bool,
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
 }
 
@@ -495,6 +497,7 @@ impl ResponsesWebsocketConnection {
         idle_timeout: Duration,
         server_reasoning_included: bool,
         server_model: Option<String>,
+        uses_url_host: bool,
         telemetry: Option<Arc<dyn WebsocketTelemetry>>,
         request_budget: crate::request_budget::RequestBudget,
     ) -> Self {
@@ -505,9 +508,15 @@ impl ResponsesWebsocketConnection {
             idle_timeout,
             server_reasoning_included,
             server_model,
+            uses_url_host,
             telemetry,
             routing_affinity,
         }
+    }
+
+    /// Whether the upgrade used the URL-derived Host without an explicit override.
+    pub fn uses_url_host(&self) -> bool {
+        self.uses_url_host
     }
 
     pub async fn is_closed(&self) -> bool {
@@ -550,6 +559,7 @@ impl ResponsesWebsocketConnection {
         let server_reasoning_included = self.server_reasoning_included;
         let server_model = self.server_model.clone();
         let telemetry = self.telemetry.clone();
+        let request_text = serialize_websocket_request(&request, self.request_budget).await?;
         let ResponsesWsRequest::ResponseCreate(ws_request) = &request;
         let client_metadata = ws_request.client_metadata.as_ref();
         let timing_log_context = ResponsesWebsocketTimingLogContext {
@@ -575,7 +585,6 @@ impl ResponsesWebsocketConnection {
             warmup: ws_request.generate == Some(false),
             connection_reused,
         };
-        let request_text = serialize_websocket_request(&request, self.request_budget).await?;
         on_encoded(request_text.as_ref());
         let trace_summary = websocket_request_trace_summary(&request, request_text.len());
         trace!(
@@ -1154,6 +1163,7 @@ async fn run_websocket_response_stream(
     let mut interrupt_request = interrupt.clone().fuse();
     let mut interruption = None;
     let mut response_id = None;
+    let mut engine_timing_tracker = ResponseEngineTimingTracker::default();
     let mut received_text = false;
     let mut awaiting_interrupt_ack = false;
     loop {
@@ -1290,12 +1300,25 @@ async fn run_websocket_response_stream(
                     }
                     continue;
                 }
+                if let Some(timing) = event.engine_timing() {
+                    engine_timing_tracker.record_timing(timing);
+                }
                 let model = event.response_model();
                 // Preserve terminal usage before any accompanying notification can block.
                 let event = match process_responses_event(event) {
-                    Ok(Some(event @ ResponseEvent::Completed { .. })) => {
-                        *completion = Some(event);
-                        Ok(None)
+                    Ok(Some(mut event)) => {
+                        if let ResponseEvent::Completed {
+                            response_id,
+                            engine_timing,
+                            ..
+                        } = &mut event
+                        {
+                            *engine_timing = engine_timing_tracker.take_for_response(response_id);
+                            *completion = Some(event);
+                            Ok(None)
+                        } else {
+                            Ok(Some(event))
+                        }
                     }
                     event => event,
                 };
@@ -1314,6 +1337,7 @@ async fn run_websocket_response_stream(
                     Ok(Some(event)) => {
                         if let ResponseEvent::Created { response_id: id } = &event {
                             response_id.clone_from(id);
+                            engine_timing_tracker.record_response();
                         }
                         let _ = tx_event.send(Ok(event)).await;
                     }
@@ -1894,6 +1918,37 @@ mod tests {
             .expect("expected websocket error payload to be parsed");
         let api_error = map_wrapped_websocket_error_event(wrapped_error, payload);
         assert!(api_error.is_none());
+    }
+
+    #[test]
+    fn websocket_gateway_spend_limit_is_terminal_with_or_without_http_status() {
+        for (kind, status) in [
+            ("error", Some(429)),
+            ("error", Some(200)),
+            ("error", None),
+            ("response.error", None),
+        ] {
+            let payload = json!({
+                "type": kind,
+                "status": status,
+                "headers": {"retry-after": "300"},
+                "error": {
+                    "type": "usage_limit_reached",
+                    "code": "spend_limit_reached",
+                    "message": "Request a higher budget."
+                }
+            });
+            let error = crate::api_bridge::map_api_error(
+                map_websocket_provider_error(Some(kind), &payload.to_string())
+                    .expect("spend limit"),
+            );
+            assert_eq!(
+                error.to_codex_protocol_error(),
+                codex_protocol::protocol::CodexErrorInfo::GatewaySpendLimitExceeded
+            );
+            assert_eq!(error.to_string(), "Request a higher budget.");
+            assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+        }
     }
 
     #[test]

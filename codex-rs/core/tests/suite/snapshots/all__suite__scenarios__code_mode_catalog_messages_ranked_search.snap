@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
-assertion_line: 3233
+assertion_line: 3706
 expression: "context_snapshot::format_request_history_snapshot(scenario, &requests,\n&ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: Ranked search prints a deferred tool declaration before a later code cell invokes it, yields, and completes through wait.
@@ -16,8 +16,8 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (7; hash=b0e9acdf2f391555):
-    - custom/exec: Catalog exec instructions. Default yield: 1234 ms. `image(imageUrlOrItem: string | { image_url: s...; hash=07d1415c20e8b506
+  tools (7; hash=155855979517dc41):
+    - custom/exec: Catalog exec instructions. Default yield: 1234 ms. `image(imageUrlOrItem: string | { image_url: s...; hash=a4d38be842f90476
     - function/wait: Catalog wait instructions: resume the yielded cell.; args=[cell_id, max_tokens, terminate, yield_time_ms]; hash=67bc0f04da3505b3
     - function/request_user_input_async: Ask the user one or more questions during ongoing work. Use this tool only to request missing inf...; args=[questions]; hash=d6d74f33db330162
     - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
@@ -93,13 +93,12 @@ Settings:
     </environment_context>
 05:message/user:
     Find calendar timezone option 99, call it with UTC, then yield and wait for completion.
-06:configuration_update:reasoning={"effort":"low"}
 -- request 2 (turn) --
-07:custom_tool_call/exec:const result = await tools.tool_search({query: "calendar_timezone_option_99", limit: 1});
+06:custom_tool_call/exec:const result = await tools.tool_search({query: "calendar_timezone_option_99", limit: 1});
     store("calendarToolName", result.tools[0].name);
     text(result.tools[0].name);
     text(result.tools[0].description);
-08:custom_tool_call_output:Script completed
+07:custom_tool_call_output:Script completed
     Wall time <DURATION> seconds
     Output:
      | mcp__codex_apps__calendar_timezone_option_99 | Read timezone option 99.
@@ -111,16 +110,16 @@ Settings:
     declare const tools: { mcp__codex_apps__calendar_timezone_option_99(args: { filter?: null | ({ [key: str... | { name: string; }; }): Promise<CallToolResult>; }; [hash=dda77255e49c6392]
     ```
 -- request 3 (turn) --
-09:custom_tool_call/exec:const name = load("calendarToolName");
+08:custom_tool_call/exec:const name = load("calendarToolName");
     text((await tools[name]({ timezone: "UTC", filter: null, objectFilter: {} })).content[0].text);
     text('started'); yield_control(); text('finished');
-10:custom_tool_call_output:Script running with cell ID 2
+09:custom_tool_call_output:Script running with cell ID 2
     Wall time <DURATION> seconds
     Output:
      | called calendar_timezone_option_99 for  at  with | started
 -- request 4 (turn) --
-11:function_call/functions.wait:{"cell_id":"2"}
-12:function_call_output:Script completed
+10:function_call/functions.wait:{"cell_id":"2"}
+11:function_call_output:Script completed
     Wall time <DURATION> seconds
     Output:
      | finished

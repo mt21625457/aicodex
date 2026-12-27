@@ -221,7 +221,7 @@ async fn tool_search_protocol_websocket_continuation(alias: bool) -> Result<()> 
     let test = test_codex()
         .with_config(configure_search_capable_model)
         .with_dynamic_tools(vec![deferred_window_inventory()])
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     test.submit_text_turn("Find the synthetic window tool.")
         .await?;

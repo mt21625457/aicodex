@@ -53,6 +53,7 @@ pub fn build_guardian_review_session_config(
     model_messages: ResolvedModelMessages<'_>,
     deny_threshold_basis_points: Option<u16>,
     retrieval: ReviewRetrieval,
+    managed_reviewer: Option<&ModelInfo>,
 ) -> anyhow::Result<Config> {
     guardian_config.model = Some(active_model.to_owned());
     guardian_config.model_reasoning_effort = reasoning_effort;
@@ -61,6 +62,13 @@ pub fn build_guardian_review_session_config(
     // Managed rules need a template with policy slots unless the host supplies its own.
     let policy_template = match guardian_config.guardian_policy_template.as_deref() {
         Some(template) => template,
+        None if let Some(template) = managed_reviewer
+            .map(ResolvedModelMessages::from_model)
+            .map(|messages| messages.auto_review().policy_template)
+            .filter(|template| template.contains("{{ tenant_policy_config }}")) =>
+        {
+            template
+        }
         None if guardian_config.requires_trusted_guardian_template() => {
             ResolvedModelMessages::bundled()
                 .auto_review()
@@ -85,14 +93,24 @@ pub fn build_guardian_review_session_config(
             .map(Cow::Owned)
         }
         ReviewRetrieval::ConversationHistory => None,
-        ReviewRetrieval::Extension(prompt) => Some(Cow::Borrowed(prompt.as_ref())),
+        ReviewRetrieval::Extension(prompt) | ReviewRetrieval::PersistentShadow(prompt) => {
+            Some(Cow::Borrowed(prompt.as_ref()))
+        }
+    };
+    let output_contract = match &retrieval {
+        ReviewRetrieval::PersistentShadow(_) => {
+            codex_guardian_reviewer::tool_assessment_prompt(deny_threshold_basis_points)
+        }
+        ReviewRetrieval::ConversationHistory | ReviewRetrieval::Extension(_) => {
+            codex_guardian_reviewer::guardian_output_contract_prompt(deny_threshold_basis_points)
+        }
     };
     let instructions = reviewer_instructions(
         guardian_config.guardian_transcript_mode,
         guardian_config.resolve_guardian_policy(model_messages),
         guardian_config.guardian_extra_policy.as_deref(),
         policy_template,
-        deny_threshold_basis_points,
+        &output_contract,
         retrieval_guidance.as_deref(),
     );
     guardian_config.base_instructions = Some(instructions);
@@ -122,9 +140,7 @@ pub(super) fn can_reuse_model_scores(
 ) -> bool {
     context.turn().config.guardian_model_provider.is_none()
         && !context.model_info.slug.trim().is_empty()
-        && store
-            .get::<ModelInfo>()
-            .is_some_and(|model| Arc::ptr_eq(&model, &context.model_info.model))
+        && store.is_current(&context.model_info)
 }
 
 /// 两条审批路径都从触发动作的模型快照取值。受管专用路由必须保留，发生冲突时阻断审查。
@@ -191,6 +207,69 @@ async fn active_review_model(
     };
     (review_model, Arc::clone(active))
 }
+
+/// Only a live first-party assignment can supply a managed reviewer's metadata.
+/// The header follows the assignment even when the host or bundled template wins.
+pub(super) fn managed_reviewer(
+    context: &super::GuardianReviewContext,
+    manager: &dyn ModelsManager,
+    selected: &CatalogModel,
+) -> Option<ModelInfo> {
+    use codex_config::RequirementSource;
+    use codex_model_provider::provider_uses_first_party_auth_path;
+    use codex_model_provider_info::OPENAI_PROVIDER_ID;
+    use codex_protocol::openai_models::ModelOrigin;
+
+    let turn = context.turn();
+    let config = &turn.config;
+    let parent = &context.model_info;
+    let provider = turn.provider.info();
+    if config.guardian_model_provider.is_some()
+        || !matches!(
+            config
+                .config_layer_stack
+                .requirements()
+                .guardian_policy_config_source,
+            Some(RequirementSource::EnterpriseManaged { .. })
+        )
+        || config.managed_guardian_policy()? != config.guardian_policy_config.as_deref()?
+        || config.model_provider_id != OPENAI_PROVIDER_ID
+        || !provider.is_openai()
+        || !provider_uses_first_party_auth_path(provider)
+        || provider.base_url.is_some()
+        || provider.model_catalog_url.is_some()
+        || config.model_catalog.is_some()
+        || parent.origin != ModelOrigin::Provider
+        || selected.origin != ModelOrigin::Provider
+        || !manager
+            .auth_manager()
+            .is_some_and(AuthManager::current_auth_uses_codex_backend)
+    {
+        return None;
+    }
+    // Provider metadata can come from disk. Verify the assignment and read the
+    // exact reviewer's template from one response for the current credentials.
+    let catalog = manager.refreshed_model_catalog()?;
+    let live_parent = catalog.iter().find(|entry| entry.slug == parent.slug)?;
+    let assigned = live_parent
+        .auto_review_model_override
+        .as_deref()
+        .unwrap_or_else(|| turn.provider.approval_review_preferred_model());
+    if live_parent.auto_review_model_override != parent.auto_review_model_override
+        || assigned != selected.slug
+    {
+        return None;
+    }
+    catalog
+        .iter()
+        .filter(|entry| entry.slug == selected.slug)
+        .min_by_key(|entry| entry.priority)
+        .cloned()
+}
+
+#[cfg(test)]
+#[path = "reviewer_config_tests.rs"]
+mod tests;
 
 /// Resolves the reviewer from its inference provider's catalog.
 /// Inherited routing retries a missing default once before falling back to the parent;
@@ -420,91 +499,4 @@ async fn eligible_review_models(
                 ))
     });
     catalog
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guardian::GuardianReviewContext;
-    use crate::session::tests::make_session_and_context_with_rx;
-    use codex_models_manager::manager::StaticModelsManager;
-    use codex_protocol::openai_models::ModelOrigin;
-    use codex_protocol::openai_models::ModelsResponse;
-    use pretty_assertions::assert_eq;
-
-    #[tokio::test]
-    async fn active_review_keeps_issuing_step_even_when_preferred_model_is_available() {
-        let (mut session, turn, _rx) = make_session_and_context_with_rx().await;
-        let mut preferred = turn.model_info().model.as_ref().clone();
-        preferred.slug = turn.provider.approval_review_preferred_model().to_owned();
-        preferred.supported_in_api = true;
-        Arc::get_mut(&mut session)
-            .expect("unique session")
-            .services
-            .models_manager = Arc::new(StaticModelsManager::new(
-            None,
-            ModelsResponse {
-                models: vec![preferred],
-            },
-            ModelOrigin::ExplicitConfig,
-        ));
-        let mut context = GuardianReviewContext::from(&turn);
-        for (slug, origin) in [
-            ("deepseek-v4-pro", ModelOrigin::Provider),
-            ("gpt-5.5", ModelOrigin::Bundled),
-            ("local-alias", ModelOrigin::Synthetic),
-            ("custom", ModelOrigin::ExplicitConfig),
-        ] {
-            let active = Arc::make_mut(&mut context.model_info);
-            active.slug = slug.to_owned();
-            active.origin = origin;
-            active.supported_reasoning_levels.clear();
-            active.auto_review_model_override = Some("other-reviewer".to_owned());
-            context.reasoning_effort = Some(ReasoningEffort::High);
-            let (reviewer, model) = active_review_model(&session, &context).await;
-            assert_eq!(reviewer.model, slug);
-            assert_eq!(reviewer.reasoning_effort, Some(ReasoningEffort::High));
-            assert!(reviewer.catalog_contains_auto_review);
-            assert_eq!(reviewer.model_override.as_deref(), Some(slug));
-            assert!(Arc::ptr_eq(&model, &context.model_info));
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_review_model_respects_host_mode_and_never_reuses_other_model_scores()
-    -> anyhow::Result<()> {
-        let (session, turn, _rx) = make_session_and_context_with_rx().await;
-        let mut context = GuardianReviewContext::from(&turn);
-        assert!(Arc::ptr_eq(turn.model_info(), &context.model_info));
-        let store = ExtensionData::new("test-thread");
-        assert!(!can_reuse_model_scores(&store, &context));
-        // 另一轮或另一提供方可以发布同名、同参数的模型，不能凭结构相等复用审批。
-        store.insert(context.model_info.model.as_ref().clone());
-        assert!(!can_reuse_model_scores(&store, &context));
-        store.insert_arc(Arc::clone(&context.model_info.model));
-        assert!(can_reuse_model_scores(&store, &context));
-        let active = Arc::make_mut(&mut context.model_info);
-        active.slug = "deepseek-v4-flash".to_owned();
-        active.auto_review_model_override = Some("codex-auto-review".to_owned());
-        assert!(!can_reuse_model_scores(&store, &context));
-        let (reviewer, model) = resolve_review_model(&session, &context).await?;
-        // 由独立测试进程分别验证桌面和默认模式，避免在并行单测中修改环境。
-        if std::env::var_os("AICODEX_GUARDIAN_FOLLOW_MODEL").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
-            assert_eq!(reviewer.model, "deepseek-v4-flash");
-            assert!(Arc::ptr_eq(&model, &context.model_info));
-        } else {
-            assert_eq!(reviewer.model, "codex-auto-review");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn active_model_rejects_empty_or_conflicting_managed_routes() {
-        assert!(validate_active_model(" ", None).is_err());
-        assert!(validate_active_model("deepseek", Some("codex-auto-review")).is_err());
-        assert!(validate_active_model("deepseek", Some("deepseek")).is_ok());
-        assert!(validate_active_model("deepseek", None).is_ok());
-    }
 }

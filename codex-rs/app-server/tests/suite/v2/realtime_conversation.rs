@@ -1877,6 +1877,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
         let request = mcp
             .send_thread_items_list_request(ThreadItemsListParams {
                 thread_id: started.thread_id.clone(),
+                defer_images: false,
                 turn_id: None,
                 cursor: None,
                 limit: None,
@@ -1943,6 +1944,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
         let request = mcp
             .send_thread_turns_list_request(ThreadTurnsListParams {
                 thread_id: started.thread_id.clone(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,

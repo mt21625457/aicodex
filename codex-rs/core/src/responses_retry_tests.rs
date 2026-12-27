@@ -9,8 +9,11 @@ use crate::session::tests::update_turn_settings_for_test;
 use codex_analytics::CompactionPhase;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::ProviderRejection;
 use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
+use codex_protocol::error::UsageLimitReachedError;
 use http::StatusCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +32,37 @@ fn invalid_provider_requests_cannot_be_replayed_by_steering_or_compaction() {
     assert!(!super::is_terminal_sampling_outcome(&CodexErr::Stream(
         "synthetic disconnect".into()
     )));
+}
+
+#[test]
+fn quota_and_explicit_retry_rejections_block_steering_and_model_fallback() {
+    for error in [
+        CodexErr::QuotaExceeded,
+        CodexErr::UsageNotIncluded,
+        CodexErr::UsageLimitReached(UsageLimitReachedError {
+            plan_type: None,
+            resets_at: None,
+            limit_window_minutes: Some(300),
+            rate_limits: None,
+            promo_message: None,
+            rate_limit_reached_type: None,
+        }),
+        CodexErrorDetails::StrongSessionRequired(ProviderRejection::Stream("Sign in again".into()))
+            .into(),
+        CodexErr::ServerOverloaded.without_retry(),
+        CodexErr::Stream("synthetic disconnect".into()).without_retry(),
+    ] {
+        assert!(super::is_terminal_sampling_outcome(&error));
+    }
+    for error in [
+        CodexErr::ServerOverloaded,
+        CodexErr::RetryLimit(RetryLimitReachedError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            request_id: None,
+        }),
+    ] {
+        assert!(!super::is_terminal_sampling_outcome(&error));
+    }
 }
 
 #[test_case::test_case(ResponsesStreamRequest::Sampling; "sampling")]
@@ -157,6 +191,38 @@ async fn retry_logs_context_without_provider_details(request: ResponsesStreamReq
     assert!(logs.contains("http_status_code=502"));
     assert!(!logs.contains("private-key"));
     assert!(!logs.contains("private response body"));
+}
+
+#[tokio::test]
+async fn websocket_recovery_waits_for_server_deadline_and_next_request() {
+    let (session, turn) = make_session_and_context().await;
+    let client = &session.services.model_client;
+    let mut stream = client.new_session();
+    tokio::time::pause();
+    let advice = RetryAfter::from_delay(Duration::from_mins(10)).expect("retry deadline");
+    let error = CodexErr::ServerOverloaded.with_retry_after(advice);
+    assert!(stream.try_switch_fallback_transport(&turn.session_telemetry, &error));
+
+    tokio::time::advance(Duration::from_mins(5)).await;
+    client.retry_websocket_at_request_start();
+    assert!(!client.responses_websocket_enabled());
+
+    tokio::time::advance(Duration::from_mins(5)).await;
+    // A 426 on the HTTP POST is not a WebSocket handshake rejection.
+    let http_error = CodexErr::UnexpectedStatus(UnexpectedResponseError {
+        status: StatusCode::UPGRADE_REQUIRED,
+        body: String::new(),
+        user_message: None,
+        url: None,
+        cf_ray: None,
+        request_id: None,
+        identity_authorization_error: None,
+        identity_error_code: None,
+    });
+    assert!(!stream.try_switch_fallback_transport(&turn.session_telemetry, &http_error));
+    assert!(!client.responses_websocket_enabled());
+    client.retry_websocket_at_request_start();
+    assert!(client.responses_websocket_enabled());
 }
 
 /// Time spent reporting a retry must count toward the server's original deadline.

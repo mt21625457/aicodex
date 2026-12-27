@@ -63,7 +63,9 @@ use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::plugin_config_reload::PluginStartupConfig;
+pub use crate::startup_error::LocalStateDbStartupError;
 use crate::transport::CHANNEL_CAPACITY;
+use crate::transport::MCP_INPUT_SLOTS;
 use crate::transport::OutboundConnectionState;
 use crate::transport::route_outgoing_envelope;
 pub use bootstrap::EmbeddedNetworkPolicy;
@@ -84,6 +86,7 @@ use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
 use codex_config::ThreadConfigLoader;
+use codex_core::CodexThread;
 use codex_core::ThreadManager;
 use codex_core::check_execpolicy_for_warnings;
 use codex_core::config::Config;
@@ -92,10 +95,14 @@ use codex_exec_server::EnvironmentManager;
 use codex_feedback::CodexFeedback;
 use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::TokenUsage;
 pub use codex_rollout::StateDbHandle;
 pub use codex_state::log_db::LogDbLayer;
 use codex_utils_path_uri::PathUri;
+pub use storage::EmbeddedStorage;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -104,6 +111,8 @@ use tracing::warn;
 
 #[path = "in_process_bootstrap.rs"]
 mod bootstrap;
+#[path = "in_process_storage.rs"]
+mod storage;
 
 const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -114,17 +123,74 @@ pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
+// Only the embedded exec runtime can install this on its own loaded thread.
+// Unlike experimentalRawEvents, it does not include private reviewer events.
+struct ExecToolEvents;
+
+fn is_exec_tool_item(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::FunctionCall { .. }
+            | ResponseItem::FunctionCallOutput {
+                call_id: Some(_),
+                ..
+            }
+            | ResponseItem::CustomToolCall { .. }
+            | ResponseItem::CustomToolCallOutput { .. }
+            | ResponseItem::ToolSearchCall { .. }
+            | ResponseItem::ToolSearchOutput {
+                call_id: Some(_),
+                ..
+            }
+            | ResponseItem::ImageGenerationCall { .. }
+            | ResponseItem::LocalShellCall { .. }
+    )
+}
+
+pub(crate) fn exec_tool_recipient(
+    data: &codex_extension_api::ExtensionData,
+    event: &EventMsg,
+) -> Option<ConnectionId> {
+    let EventMsg::RawResponseItem(raw) = event else {
+        return None;
+    };
+    (is_exec_tool_item(&raw.item) && data.get::<ExecToolEvents>().is_some())
+        .then_some(IN_PROCESS_CONNECTION_ID)
+}
+
 fn server_notification_requires_delivery(
     client_name: &str,
     notification: &ServerNotification,
 ) -> bool {
-    // Exec drains events in the background and needs both signals to distinguish
-    // setup failures from errors in a running review. Other embedders may wait for
-    // an RPC reply before draining events, so preserve their backpressure policy.
+    // Both built-in clients drain events in the background. Turn summaries omit
+    // tool results, so keep the MCP item boundaries even if progress is dropped.
+    if matches!(client_name, "codex_exec" | "codex-tui") {
+        let item = match notification {
+            ServerNotification::ItemStarted(event) => Some(&event.item),
+            ServerNotification::ItemCompleted(event) => Some(&event.item),
+            _ => None,
+        };
+        if item.is_some_and(|item| matches!(item.payload, ThreadItemPayload::McpToolCall { .. })) {
+            return true;
+        }
+    }
+    // Other embedders may wait for an RPC reply before draining events.
+    if client_name == "codex_exec"
+        && let ServerNotification::RawResponseItemCompleted(raw) = notification
+        && is_exec_tool_item(&raw.item)
+    {
+        return true;
+    }
     if client_name == "codex_exec"
         && matches!(
             notification,
-            ServerNotification::Error(ErrorNotification {
+            // Exec needs every turn boundary and usage total to account for goal turns.
+            ServerNotification::ThreadGoalUpdated(_)
+            | ServerNotification::ThreadGoalCleared(_)
+            | ServerNotification::TurnStarted(_)
+            | ServerNotification::ThreadTokenUsageUpdated(_)
+            // Distinguish setup failures from errors in a running review.
+            | ServerNotification::Error(ErrorNotification {
                 will_retry: false,
                 ..
             }) | ServerNotification::ItemCompleted(ItemCompletedNotification {
@@ -248,14 +314,15 @@ pub struct ThreadPermissions {
     pub workspace_roots: Vec<PathUri>,
 }
 
-/// Read access to effective permissions in a single embedded app-server runtime.
+/// Access to loaded thread state in a single embedded app-server runtime.
 #[derive(Clone, Default)]
 pub struct ThreadPermissionsReader {
     thread_manager: Arc<OnceLock<Weak<ThreadManager>>>,
+    is_exec: bool,
 }
 
 impl ThreadPermissionsReader {
-    pub async fn read(&self, thread_id: ThreadId) -> IoResult<ThreadPermissions> {
+    async fn loaded_thread(&self, thread_id: ThreadId) -> IoResult<Arc<CodexThread>> {
         let thread_manager = self
             .thread_manager
             .get()
@@ -266,10 +333,30 @@ impl ThreadPermissionsReader {
                     "in-process app-server runtime is closed",
                 )
             })?;
-        let thread = thread_manager
+        thread_manager
             .get_thread(thread_id)
             .await
-            .map_err(|err| IoError::new(ErrorKind::NotFound, err))?;
+            .map_err(|err| IoError::new(ErrorKind::NotFound, err))
+    }
+
+    /// Prepare local exec's JSON output before issuing turn/start on a restored thread.
+    pub async fn prepare_exec_json(&self, thread_id: ThreadId) -> IoResult<Option<TokenUsage>> {
+        if !self.is_exec {
+            return Err(IoError::new(
+                ErrorKind::PermissionDenied,
+                "expected an embedded exec client",
+            ));
+        }
+        let thread = self.loaded_thread(thread_id).await?;
+        thread.thread_extension_data().insert(ExecToolEvents);
+        Ok(thread
+            .token_usage_info()
+            .await
+            .map(|info| info.total_token_usage))
+    }
+
+    pub async fn read(&self, thread_id: ThreadId) -> IoResult<ThreadPermissions> {
+        let thread = self.loaded_thread(thread_id).await?;
         let snapshot = thread.config_snapshot().await;
         let mut seen = HashSet::new();
         let workspace_roots = snapshot
@@ -534,7 +621,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     let config_manager = ConfigManager::new(
         args.config.codex_home.to_path_buf(),
         args.cli_overrides,
-        args.loader_overrides,
+        LoaderOverrides {
+            feature_policy: args.config.features.feature_policy(),
+            ..args.loader_overrides
+        },
         args.strict_config,
         args.cloud_config_bundle,
         args.arg0_paths.clone(),
@@ -574,7 +664,16 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
         .await;
     let (client_tx, mut client_rx) = mpsc::channel::<InProcessClientMessage>(channel_capacity);
     let (event_tx, event_rx) = mpsc::channel::<InProcessServerEvent>(channel_capacity);
-    let thread_permissions_reader = ThreadPermissionsReader::default();
+    let thread_permissions_reader = ThreadPermissionsReader {
+        is_exec: matches!(args.session_source, SessionSource::Exec)
+            && args.initialize.client_info.name == "codex_exec"
+            && args
+                .initialize
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.experimental_api),
+        ..Default::default()
+    };
     let thread_manager = Arc::clone(&thread_permissions_reader.thread_manager);
 
     let runtime_handle = tokio::spawn(async move {
@@ -879,6 +978,11 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                         }
                         OutgoingMessage::AppServerNotification(envelope) => {
                             let notification = envelope.notification;
+                            if matches!(notification, ServerNotification::McpToolCallProgress(_))
+                                && event_tx.capacity() <= MCP_INPUT_SLOTS
+                            {
+                                continue;
+                            }
                             if server_notification_requires_delivery(
                                 &args.initialize.client_info.name,
                                 &notification,
@@ -974,6 +1078,7 @@ mod tests {
     use codex_app_server_protocol::ThreadSetNameParams;
     use codex_app_server_protocol::ThreadStartParams;
     use codex_app_server_protocol::ThreadStartResponse;
+    use codex_app_server_protocol::ThreadTokenUsageUpdatedNotification;
     use codex_app_server_protocol::Turn;
     use codex_app_server_protocol::TurnCompletedNotification;
     use codex_app_server_protocol::TurnError;
@@ -1256,6 +1361,103 @@ mod tests {
     }
 
     #[test]
+    fn built_in_clients_keep_mcp_item_boundaries_when_the_queue_fills() {
+        use codex_app_server_protocol::ItemStartedNotification;
+
+        let item = |status: &str| {
+            serde_json::from_value(serde_json::json!({
+                "type": "mcpToolCall", "id": "call", "server": "warehouse", "tool": "query",
+                "status": status, "arguments": {}
+            }))
+            .expect("MCP item")
+        };
+        let start = ServerNotification::ItemStarted(ItemStartedNotification::new(
+            "thread".into(),
+            "turn".into(),
+            item("inProgress"),
+            /*started_at_ms*/ 0,
+        ));
+        let end = ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            "thread".into(),
+            "turn".into(),
+            item("completed"),
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 1,
+        ));
+        for notification in [start, end] {
+            assert!(server_notification_requires_delivery(
+                "codex-tui",
+                &notification
+            ));
+            assert!(server_notification_requires_delivery(
+                "codex_exec",
+                &notification
+            ));
+            assert!(!server_notification_requires_delivery(
+                "embedder",
+                &notification
+            ));
+        }
+    }
+
+    #[test]
+    fn exec_tool_events_are_thread_scoped_and_exclude_private_events() {
+        use codex_protocol::protocol::PrivateSessionEvent;
+        use codex_protocol::protocol::PrivateSessionEventPayload;
+        use codex_protocol::protocol::RawResponseItemEvent;
+
+        let data = codex_extension_api::ExtensionData::new("exec");
+        let call = RawResponseItemEvent {
+            item: serde_json::from_value(serde_json::json!({
+                "type": "function_call", "name": "unknown_tool", "call_id": "call", "arguments": "{}"
+            })).expect("valid tool call"),
+        };
+        let event = EventMsg::RawResponseItem(call.clone());
+        assert_eq!(exec_tool_recipient(&data, &event), None);
+        data.insert(ExecToolEvents);
+        assert_eq!(
+            exec_tool_recipient(&data, &event),
+            Some(IN_PROCESS_CONNECTION_ID)
+        );
+        let other = codex_extension_api::ExtensionData::new("other");
+        assert_eq!(exec_tool_recipient(&other, &event), None);
+        let private = EventMsg::PrivateSessionEvent(PrivateSessionEvent {
+            thread_id: ThreadId::new(),
+            event: PrivateSessionEventPayload::RecordedItem(call.clone()),
+        });
+        assert_eq!(exec_tool_recipient(&data, &private), None);
+        let non_tool = EventMsg::RawResponseItem(RawResponseItemEvent {
+            item: ResponseItem::Other,
+        });
+        assert_eq!(exec_tool_recipient(&data, &non_tool), None);
+        let notification = ServerNotification::RawResponseItemCompleted(
+            codex_app_server_protocol::RawResponseItemCompletedNotification {
+                thread_id: "exec".to_string(),
+                turn_id: "turn".to_string(),
+                item: call.item,
+            },
+        );
+        assert!(server_notification_requires_delivery(
+            "codex_exec",
+            &notification
+        ));
+        assert!(!server_notification_requires_delivery(
+            "codex-tui",
+            &notification
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_embedders_cannot_subscribe_to_exec_tool_events() {
+        let reader = ThreadPermissionsReader::default();
+        let err = reader
+            .prepare_exec_json(ThreadId::new())
+            .await
+            .expect_err("non-exec client");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
     fn guaranteed_delivery_helpers_cover_required_server_notifications() {
         let error = ServerNotification::Error(ErrorNotification {
             recovery: None,
@@ -1279,7 +1481,16 @@ mod tests {
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
         ));
-        for notification in [error, entered] {
+        let usage =
+            ServerNotification::ThreadTokenUsageUpdated(ThreadTokenUsageUpdatedNotification {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                token_usage: codex_protocol::protocol::TokenUsageInfo::full_context_window(
+                    /*context_window*/ 10,
+                )
+                .into(),
+            });
+        for notification in [error, entered, usage] {
             assert!(server_notification_requires_delivery(
                 "codex_exec",
                 &notification
@@ -1338,6 +1549,7 @@ mod tests {
                 "thread-1".to_string(),
                 "turn-1".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "item-1".to_string(),
                     text: "Still working".to_string(),

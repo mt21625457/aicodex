@@ -117,7 +117,7 @@ fn prompt_with_image_outputs(detail: Option<ImageDetail>) -> Prompt {
                     },
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "https://example.com/image.png".to_string(),
+                            image_url: Arc::from("https://example.com/image.png"),
                         },
                         detail,
                     },
@@ -133,7 +133,7 @@ fn prompt_with_image_outputs(detail: Option<ImageDetail>) -> Prompt {
                 output: FunctionCallOutputPayload::from_content_items(vec![
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,function".to_string(),
+                            image_url: Arc::from("data:image/png;base64,function"),
                         },
                         detail,
                     },
@@ -147,7 +147,7 @@ fn prompt_with_image_outputs(detail: Option<ImageDetail>) -> Prompt {
                 output: FunctionCallOutputPayload::from_content_items(vec![
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,custom".to_string(),
+                            image_url: Arc::from("data:image/png;base64,custom"),
                         },
                         detail,
                     },

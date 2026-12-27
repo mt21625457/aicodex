@@ -15,7 +15,7 @@ struct WorkspaceTokenResponse {
 /// Allows the caller to restore credentials if target workspace validation fails.
 /// Restoration is conditional so it cannot overwrite a newer login or logout.
 pub struct WorkspaceSwitch {
-    storage: Arc<dyn AuthStorageBackend>,
+    storage: Arc<CommittedStorage>,
     previous: AuthDotJson,
     selected: AuthDotJson,
 }
@@ -29,7 +29,7 @@ impl std::fmt::Debug for WorkspaceSwitch {
 /// Binds a browser callback to the managed login that requested the workspace.
 #[derive(Clone)]
 pub struct WorkspaceLogin {
-    storage: Arc<dyn AuthStorageBackend>,
+    storage: Arc<CommittedStorage>,
     original: AuthDotJson,
     pub(crate) workspace_id: String,
     pub(crate) email: Option<String>,
@@ -85,7 +85,7 @@ impl CodexAuth {
         let original = auth
             .current_auth_json()
             .ok_or_else(|| io::Error::other("Missing managed login"))?;
-        if original.tokens.as_ref().and_then(managed_session_id) != Some(session_id) {
+        if self.managed_account_session_id().as_deref() != Some(session_id) {
             return Err(io::Error::other("The active login changed"));
         }
         Ok(WorkspaceLogin {
@@ -103,7 +103,7 @@ impl CodexAuth {
             return None;
         }
         let tokens = self.get_current_token_data()?;
-        managed_session_id(&tokens).map(str::to_owned)
+        tokens.managed_session_id().map(str::to_owned)
     }
 }
 
@@ -182,7 +182,7 @@ impl AuthManager {
             .ok_or_else(|| io::Error::other("Authentication is missing a user identity"))?;
         // reload() may replace cached auth without the refresh lock. Bind the
         // request to the exact snapshot used by both the exchange and conditional save.
-        if managed_session_id(tokens) != Some(session_id) {
+        if tokens.managed_session_id() != Some(session_id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Only the active managed account session can be switched",
@@ -320,24 +320,8 @@ impl AuthManager {
     }
 }
 
-// Older credentials predate login_owner_id. Keep them usable without migrating the store.
-fn managed_session_id(tokens: &TokenData) -> Option<&str> {
-    let user_id = tokens
-        .id_token
-        .chatgpt_user_id
-        .as_deref()
-        .filter(|id| !id.is_empty())?;
-    Some(
-        tokens
-            .login_owner_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .unwrap_or(user_id),
-    )
-}
-
 fn replace_if_current(
-    storage: &dyn AuthStorageBackend,
+    storage: &CommittedStorage,
     expected: &AuthDotJson,
     updated: &AuthDotJson,
 ) -> io::Result<()> {
@@ -348,7 +332,7 @@ fn replace_if_current(
             "Account credentials changed",
         ));
     }
-    storage.save(updated)
+    storage.compare_and_save(expected, updated)
 }
 
 /// The retained ID token can still describe the previous workspace until refresh.

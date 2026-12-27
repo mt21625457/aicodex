@@ -297,3 +297,16 @@ def test_legacy_answer_display_remains_readable(legacy_display, expected_contact
             "trustedContacts": expected_contacts,
             "annotation": {"kind": "wellbeingHelpline", "subject": "answer"},
         }
+
+
+def test_compact_feature_rows_preserve_stage_and_wire_shape():
+    from openai_codex.generated.v2_all import ExperimentalFeatureListResponse
+
+    feature = {"name": "x", "stage": "stable", "enabled": True, "defaultEnabled": False}
+    full = ExperimentalFeatureListResponse.model_validate({"data": [feature]})
+    payload = {"data": [], "states": [["x", "stable", True, False], feature]}
+    compact = ExperimentalFeatureListResponse.model_validate(payload)
+    assert compact.states is not None
+    row, record = compact.states
+    assert row.root.root[1] is record.root.stage is full.data[0].stage
+    assert compact.model_dump(mode="json", by_alias=True, exclude_unset=True) == payload

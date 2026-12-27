@@ -56,6 +56,7 @@ async fn automatic_attestation_stays_disabled_for_responses_websocket_handshake(
         close_after_requests: true,
     }])
     .await;
+    websocket_server.allow_skipping_warmup(/*connection_index*/ 0);
 
     let codex_home = TempDir::new()?;
     create_chatgpt_websocket_config(

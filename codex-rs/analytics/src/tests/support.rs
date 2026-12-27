@@ -152,6 +152,7 @@ pub(super) fn sample_thread_start_response(
     model: &str,
 ) -> ClientResponsePayload {
     ClientResponsePayload::ThreadStart(ThreadStartResponse {
+        isolated_dynamic_tools: false,
         disabled_plugin_ids: Vec::new(),
         thread: sample_thread_with_metadata(
             thread_id,
@@ -242,6 +243,7 @@ pub(super) fn sample_thread_resume_response_with_source(
         initial_turns_page: None,
         turns_backwards_cursor: None,
         items_backwards_cursor: None,
+        items_revision: None,
     })
 }
 
@@ -258,7 +260,7 @@ pub(super) fn sample_turn_start_request(thread_id: &str, request_id: i64) -> Cli
                 },
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        url: "https://example.com/a.png".to_string(),
+                        url: Arc::from("https://example.com/a.png"),
                     },
                     detail: None,
                 },
@@ -375,6 +377,7 @@ pub(super) fn sample_turn_resolved_config(
         guardian_v2_enabled: false,
         multi_agent_version: codex_protocol::protocol::MultiAgentVersion::Disabled,
         sandbox_network_access: true,
+        windows_mxc_opt_out: false,
         collaboration_mode: ModeKind::Plan,
         personality: None,
         workspace_kind: None,
@@ -667,6 +670,7 @@ pub(super) fn sample_command_execution_item_with_id(
         transcript_metadata: None,
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: id.to_string(),
         plugin_id: None,
         script_path: None,

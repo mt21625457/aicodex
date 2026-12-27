@@ -6,6 +6,25 @@ fn long_message() -> String {
 }
 
 #[test]
+fn switching_models_resets_the_streak_and_only_minimax_repetitions_end_the_turn() {
+    let mut detector = RepeatedFollowUpDetector::new();
+    let message = long_message();
+    let text = Some(message.as_str());
+    for model in [
+        "MiniMax-M3",
+        "gpt-5.4",
+        "gpt-5.4",
+        "MiniMax-M3",
+        "MiniMax-M2.5",
+    ] {
+        detector.check_step(model, text).unwrap();
+    }
+    let error = detector.check_step("MiniMax-M2.5", text).unwrap_err();
+    assert!(error.to_codex_protocol_error().affects_turn_status());
+    assert!(error.retry_delay(1).is_none());
+}
+
+#[test]
 fn short_follow_ups_do_not_trip_the_breaker() {
     let mut detector = RepeatedFollowUpDetector::new();
     assert!(!detector.trip_on_repeat(Some("继续构建：")));

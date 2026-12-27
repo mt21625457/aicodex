@@ -49,7 +49,7 @@ impl UpdateAction {
     /// Returns the list of command-line arguments for invoking the update.
     pub fn command_args(self) -> (&'static str, &'static [&'static str]) {
         match self {
-            UpdateAction::Daemon(source) => ("codex", source.command_args()),
+            UpdateAction::Daemon(source) => ("aicodex", source.command_args()),
             UpdateAction::NpmGlobalLatest => ("npm", &["install", "-g", NPM_PACKAGE_NAME]),
             UpdateAction::BunGlobalLatest => ("bun", &["install", "-g", NPM_PACKAGE_NAME]),
             UpdateAction::VitePlusGlobalLatest => ("vp", &["install", "-g", NPM_PACKAGE_NAME]),
@@ -155,6 +155,18 @@ mod tests {
                 package_layout: None,
             }),
             Some(UpdateAction::StandaloneWindows)
+        );
+    }
+
+    #[test]
+    fn daemon_update_commands_use_the_aicodex_cli() {
+        assert_eq!(
+            UpdateAction::Daemon(DaemonUpdateSource::PublicStable).command_str(),
+            "aicodex app-server daemon update"
+        );
+        assert_eq!(
+            UpdateAction::Daemon(DaemonUpdateSource::ThisCli).command_str(),
+            "aicodex app-server daemon update --from-cli --yes"
         );
     }
 

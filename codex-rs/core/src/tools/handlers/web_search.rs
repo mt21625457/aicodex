@@ -1,4 +1,5 @@
 use crate::function_tool::FunctionCallError;
+use crate::session::step_context::StepContext;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
@@ -99,9 +100,10 @@ impl WebSearchHandler {
     async fn run_openai_web_search(
         &self,
         session: &crate::session::session::Session,
-        turn: &crate::session::turn_context::TurnContext,
+        step: &StepContext,
         commands: SearchCommands,
     ) -> Result<SearchResponse, FunctionCallError> {
+        let turn = &step.turn;
         let provider_info = self.search_provider_info(turn);
         let provider = create_model_provider(provider_info, turn.auth_manager.clone());
         let api_provider = provider.api_provider().await.map_err(|err| {
@@ -134,12 +136,12 @@ impl WebSearchHandler {
         let history = session.clone_history().await;
         let request = SearchRequest {
             id: session.session_id().to_string(),
-            model: self.search_model(turn),
+            model: self.search_model(step),
             reasoning: None,
             input: recent_input(&history.raw_items().cloned().collect::<Vec<_>>()),
             commands: Some(commands),
             settings: Some(self.settings.clone()),
-            max_output_tokens: Some(search_output_token_budget(turn)),
+            max_output_tokens: Some(search_output_token_budget(step)),
         };
         client
             .search(&request, http::HeaderMap::new())
@@ -149,10 +151,11 @@ impl WebSearchHandler {
 
     async fn run_moonshot_web_search(
         &self,
-        turn: &crate::session::turn_context::TurnContext,
+        step: &StepContext,
         arguments: &str,
         call_id: &str,
     ) -> Result<MoonshotSearchExecution, FunctionCallError> {
+        let turn = &step.turn;
         let commands = normalize_moonshot_commands(arguments)
             .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
         let api_provider = turn.provider.api_provider().await.map_err(|error| {
@@ -193,17 +196,18 @@ impl WebSearchHandler {
             &client,
             &commands,
             Some(call_id),
-            usize::try_from(search_output_token_budget(turn)).unwrap_or(usize::MAX),
+            usize::try_from(search_output_token_budget(step)).unwrap_or(usize::MAX),
         )
         .await
         .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))
     }
 
-    fn backend(&self, turn: &crate::session::turn_context::TurnContext) -> WebSearchBackendKind {
+    fn backend(&self, step: &StepContext) -> WebSearchBackendKind {
+        let turn = &step.turn;
         select_web_search_backend(
             turn.config.features.enabled(Feature::KimiMoonshotWebSearch),
             turn.config.moonshot_search.enabled,
-            &turn.model_info().slug,
+            &step.settings.model_info.slug,
         )
     }
 
@@ -223,14 +227,14 @@ impl WebSearchHandler {
             .unwrap_or_else(|| ModelProviderInfo::create_openai_provider(/*base_url*/ None))
     }
 
-    fn search_model(&self, turn: &crate::session::turn_context::TurnContext) -> String {
+    fn search_model(&self, step: &StepContext) -> String {
         #[cfg(test)]
         if let Some(model) = &self.search_model_override {
             return model.clone();
         }
 
-        if turn.provider.info().is_openai() {
-            turn.model_info().slug.clone()
+        if step.turn.provider.info().is_openai() {
+            step.settings.model_info.slug.clone()
         } else {
             OPENAI_SEARCH_FALLBACK_MODEL.to_string()
         }
@@ -266,11 +270,12 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
         Box::pin(async move {
             let ToolInvocation {
                 session,
-                turn,
+                step_context,
                 payload,
                 call_id,
                 ..
             } = invocation;
+            let turn = &step_context.turn;
             let arguments = match payload {
                 ToolPayload::Function { arguments } => arguments,
                 _ => {
@@ -280,7 +285,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
                 }
             };
 
-            if self.backend(turn.as_ref()) == WebSearchBackendKind::MoonshotSimpleSearch {
+            if self.backend(&step_context) == WebSearchBackendKind::MoonshotSimpleSearch {
                 let parsed = normalize_moonshot_commands(&arguments);
                 let action = parsed
                     .as_ref()
@@ -298,7 +303,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
                     .await;
                 let result = match parsed {
                     Ok(_) => {
-                        self.run_moonshot_web_search(turn.as_ref(), &arguments, &call_id)
+                        self.run_moonshot_web_search(&step_context, &arguments, &call_id)
                             .await
                     }
                     Err(error) => Err(FunctionCallError::RespondToModel(error.to_string())),
@@ -338,7 +343,7 @@ impl ToolExecutor<ToolInvocation> for WebSearchHandler {
             });
             session.emit_turn_item_started(turn.as_ref(), &item).await;
             let result = self
-                .run_openai_web_search(session.as_ref(), turn.as_ref(), commands)
+                .run_openai_web_search(session.as_ref(), &step_context, commands)
                 .await;
             session.emit_turn_item_completed(turn.as_ref(), item).await;
 
@@ -405,9 +410,9 @@ fn external_web_access_for_spec(
     external_web_access.map(ExternalWebAccess::Boolean)
 }
 
-fn search_output_token_budget(turn: &crate::session::turn_context::TurnContext) -> u64 {
+fn search_output_token_budget(step: &StepContext) -> u64 {
     let truncation_policy: codex_utils_output_truncation::TruncationPolicy =
-        turn.model_info().truncation_policy.into();
+        step.settings.model_info.truncation_policy.into();
     u64::try_from(truncation_policy.token_budget()).unwrap_or(u64::MAX)
 }
 

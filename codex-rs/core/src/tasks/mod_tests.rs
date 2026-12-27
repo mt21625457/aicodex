@@ -200,7 +200,7 @@ impl SessionTask for PendingTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         _session: Arc<Session>,
         _turn_context: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -208,6 +208,49 @@ impl SessionTask for PendingTask {
     ) -> SessionTaskResult {
         std::future::pending().await
     }
+}
+
+#[tokio::test]
+async fn reserved_start_cannot_steer_an_already_registered_task() {
+    use codex_protocol::turn_input::NotSubmittedReason;
+    use codex_protocol::turn_input::TurnInputSubmission;
+
+    let (session, turn, _rx) = make_session_and_context_with_rx().await;
+    session
+        .spawn_task(Arc::clone(&turn), Vec::new(), PendingTask)
+        .await;
+    let reservation = {
+        let active = session.active_turn.lock().await;
+        Arc::clone(&active.as_ref().expect("registered task").turn_state)
+    };
+    let input = TurnInput::UserInput {
+        content: vec![codex_user_input::ResolvedUserInput::text(
+            "queued turn".into(),
+        )],
+        client_id: None,
+        metadata: Default::default(),
+    };
+    let result = session
+        .register_task(
+            session.new_default_turn().await,
+            vec![input],
+            PendingTask,
+            Some(&reservation),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::Superseded
+        }
+    ));
+    assert!(
+        !session
+            .input_queue
+            .has_pending_input(&session.active_turn)
+            .await
+    );
+    session.on_task_finished(turn, Ok(None)).await;
 }
 
 #[tokio::test]
@@ -758,7 +801,7 @@ impl SessionTask for UncooperativeTimedTask {
         "session_task.uncooperative_timing"
     }
     async fn run(
-        self: Arc<Self>,
+        self,
         _session: Arc<Session>,
         context: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -856,6 +899,8 @@ async fn turn_critical_path_metrics_count_each_capture_once() {
         duration_ms: 60,
         inference_ms: 31,
         sampling_ms: 31,
+        sampling_engine_ttft_ms: None,
+        sampling_engine_generation_ms: None,
         compaction_ms: 0,
         auto_review_ms: 2,
         auto_review_overhead_ms: None,

@@ -25,6 +25,26 @@ use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn shared_review_requires_the_same_workspace_even_when_the_reuse_key_matches() {
+    let (mut reviewer, _, _) = test_review_session().await;
+    for changed_cwd in [false, true] {
+        let mut params = test_review_params().await;
+        reviewer.session = Arc::clone(&params.parent_session);
+        if changed_cwd {
+            let crate::environment_selection::TurnEnvironmentState::Ready(env) =
+                &mut params.parent_context.environments.environments[0]
+            else {
+                panic!("expected a ready local environment");
+            };
+            env.selection.cwd = env.selection.cwd.join("other").unwrap();
+        }
+        let setup = setup::prepare_review(params).await.unwrap().setup();
+        reviewer.reuse_key = setup.reuse_key(/*previous*/ None);
+        assert_eq!(setup.can_share_session(&reviewer).await, !changed_cwd);
+    }
+}
+
+#[tokio::test]
 async fn run_review_preserves_evidence_during_parent_compaction() {
     const EVIDENCE: &str = "The inspected repository is public.";
     let (parent, turn, _events) =
@@ -48,6 +68,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .unwrap();
     params.parent_session = Arc::clone(&parent);
@@ -279,6 +300,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -288,6 +310,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         parent_session: Arc::new(session),
         parent_context: GuardianReviewContext::from(Arc::new(turn)),
         spawn_config,
+        reviewer_header_model: None,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(ResolvedModelMessages::bundled()),
         category: GuardianScope::Shell,
         request: GuardianApprovalRequest::ExecCommand {
@@ -316,6 +339,84 @@ async fn test_review_params() -> GuardianReviewSessionParams {
             tokio::time::Instant::now() + Duration::from_secs(30),
         ),
     }
+}
+
+#[tokio::test]
+async fn model_reselection_invalidates_only_the_score_while_a_reset_invalidates_the_action() {
+    use crate::guardian::GuardianReviewOptions;
+    use crate::guardian::runtime::ReviewRuntime;
+    use codex_analytics::GuardianApprovalRequestSource;
+    use codex_guardian_reviewer::ReviewHost;
+    use codex_protocol::approvals::GuardianReviewReason;
+
+    let params = test_review_params().await;
+    let runtime = ReviewRuntime {
+        attached_reviewer: None,
+        session: params.parent_session,
+        history_reset: CancellationToken::new(),
+        context: params.parent_context,
+        request: Arc::new(params.request.into()),
+        reasons: params.reasons,
+        options: GuardianReviewOptions {
+            require_guardian: true,
+            require_synchronous_review: false,
+            plugin_attribution_override: None,
+            approval_request_source: GuardianApprovalRequestSource::MainTurn,
+            external_cancel: None,
+        },
+    };
+    let store = &runtime.session.services.thread_extension_data;
+    store.insert_arc(Arc::clone(&runtime.context.model_info));
+    let (prepared, _) = runtime
+        .prepare(
+            "review",
+            GuardianReviewReason::Policy,
+            params.deadline,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("prepare review");
+    let before = runtime
+        .cached_approval_context(&prepared)
+        .await
+        .expect("current action");
+    store.insert(runtime.context.model_info.as_ref().clone());
+    assert!(!store.is_current(&runtime.context.model_info));
+    assert_eq!(
+        runtime.cached_approval_context(&prepared).await,
+        Some(before)
+    );
+    runtime.history_reset.cancel();
+    assert_eq!(runtime.cached_approval_context(&prepared).await, None);
+}
+
+#[tokio::test]
+async fn guardian_inherits_temporary_websocket_fallback() {
+    let params = test_review_params().await;
+    let parent = &params.parent_session.services.model_client;
+    assert!(parent.new_session().try_switch_fallback_transport(
+        &params.parent_context.turn().session_telemetry,
+        &codex_protocol::error::CodexErr::Timeout,
+    ));
+    let manager = params
+        .parent_session
+        .guardian_review_session()
+        .expect("Guardian pool installed");
+    let prepared = setup::prepare_review(params).await.expect("prepare review");
+    manager
+        .prewarm(prepared.setup(), prepared.context(/*previous*/ None))
+        .await
+        .expect("spawn reviewer during fallback");
+    let review = manager.trunk().await.expect("prewarmed reviewer");
+    let client = &review.session.services.model_client;
+    client.retry_websocket_at_request_start();
+    assert!(!client.responses_websocket_enabled());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(5)).await;
+    tokio::time::resume();
+    client.retry_websocket_at_request_start();
+    assert!(client.responses_websocket_enabled());
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -431,6 +532,7 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("cached guardian config");
     let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -454,6 +556,7 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("next guardian config");
     let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -609,6 +712,7 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("cached guardian config");
     let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -632,6 +736,7 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("next guardian config");
     let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -715,6 +820,7 @@ async fn guardian_review_session_config_resolves_policy_and_template(
         ResolvedModelMessages::from_model(&model),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 

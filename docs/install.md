@@ -56,7 +56,9 @@ and pruning, see [Local build storage](build-storage.md).
 
 Codex is written in Rust, so it honors the `RUST_LOG` environment variable to configure its logging behavior.
 
-The TUI records diagnostics in bounded local stores by default. Set `log_dir` explicitly to enable a plaintext TUI log for a run:
+By default, each TUI launch writes its own plaintext diagnostics under `log/tui/` in the AICodex home directory. The CLI checks `AICODEX_HOME`, then `CODEX_HOME`, and defaults to `~/.aicodex`. Each run keeps its two most recent files, up to 1 MiB each. At startup the TUI removes runs that have been inactive for 72 hours. These files exclude embedded app-server events and spans and use a fixed filter, so `RUST_LOG=off` does not disable them.
+
+Setting `log_dir` moves these files to `<log_dir>/tui/` and enables an additional `codex-tui.log` that honors `RUST_LOG`.
 
 ```bash
 aicodex -c log_dir=./.codex-log

@@ -369,19 +369,84 @@ fn logout_clears_only_the_selected_bedrock_provider() -> Result<()> {
 }
 
 #[tokio::test]
+async fn logout_attempts_enterprise_cleanup_for_personal_tokens_and_agent_identities() -> Result<()>
+{
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/user-auth-credential/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chatgpt_user_id": "user",
+            "chatgpt_account_id": "workspace",
+            "chatgpt_plan_type": "enterprise",
+            "chatgpt_account_is_fedramp": false,
+        })))
+        .mount(&server)
+        .await;
+    let manager = codex_login::test_support::auth_manager_with_agent_identity().await?;
+    let Some(codex_login::CodexAuth::AgentIdentity(agent)) = manager.auth_cached() else {
+        anyhow::bail!("expected Agent Identity fixture");
+    };
+    let home = TempDir::new()?;
+    let base_url = format!("{}/backend-api", server.uri());
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"cli_auth_credentials_store = "file"
+chatgpt_base_url = "{base_url}"
+[mcp_enterprise_managed_auth.idp]
+issuer = "https://idp.example"
+client_id = "enterprise-client""#
+        ),
+    )?;
+    // Force a lock error so the warning proves cleanup ran without using the real keyring.
+    std::fs::write(home.path().join("mcp-oauth-locks"), "not a directory")?;
+    let auth_path = home.path().join("auth.json");
+    for auth in [
+        json!({"personal_access_token": "at-synthetic-logout"}),
+        json!({
+            "auth_mode": codex_protocol::auth::AuthMode::AgentIdentity,
+            "agent_identity": agent.record(),
+        }),
+    ] {
+        std::fs::write(&auth_path, serde_json::to_vec(&auth)?)?;
+        codex_command(home.path())?
+            .current_dir(home.path())
+            .env("CODEX_AUTHAPI_BASE_URL", server.uri())
+            .env("CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL", server.uri())
+            .env("CODEX_AGENT_IDENTITY_JWKS_BASE_URL", &base_url)
+            .env_remove("CODEX_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+            .arg("logout")
+            .assert()
+            .success()
+            .stderr(contains("continuing account logout"));
+        assert!(!auth_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Result<()> {
     let server = MockServer::start().await;
     Mock::given(path("/backend-api/wham/config/bundle"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "config_toml": {"enterprise_managed": []},
-            "requirements_toml": {"enterprise_managed": []},
-        })))
+        .and(header("chatgpt-account-id", "inactive"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                codex_config::test_support::CloudConfigBundleFixture::enterprise_config(
+                    r#"[mcp_enterprise_managed_auth.idp]
+issuer = "https://inactive-idp.example"
+client_id = "inactive-client""#,
+                )
+                .into_bundle(),
+            ),
+        )
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/oauth/revoke"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     let home = TempDir::new()?;
@@ -392,13 +457,7 @@ async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Resul
             server.uri()
         ),
     )?;
-    write_chatgpt_auth(
-        home.path(),
-        ChatGptAuthFixture::new("account-access")
-            .account_id("workspace")
-            .chatgpt_user_id("user"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_saved_logins(home.path(), "enterprise")?;
     // Fail before touching the real keyring; the subprocess owns this isolated home.
     std::fs::write(home.path().join("mcp-oauth-locks"), "not a directory")?;
     for enabled in [false, true] {
@@ -421,7 +480,78 @@ async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Resul
             .stderr(contains("failed to delete enterprise authorization"));
         assert!(home.path().join("auth.json").exists());
     }
-    codex_command(home.path())?
+    assert_saved_login_logout(&home, &server, /*expect_warning*/ true)
+}
+
+#[tokio::test]
+async fn logout_reports_unreadable_saved_policy_but_accepts_personal_accounts() -> Result<()> {
+    for (plan, expect_warning) in [("enterprise", true), ("plus", false)] {
+        let server = MockServer::start().await;
+        Mock::given(path("/backend-api/wham/config/bundle"))
+            .and(header("chatgpt-account-id", "inactive"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    codex_config::test_support::CloudConfigBundleFixture::enterprise_config(
+                        "invalid = [",
+                    )
+                    .into_bundle(),
+                ),
+            )
+            .expect(u64::from(expect_warning))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/revoke"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let home = TempDir::new()?;
+        write_saved_logins(home.path(), plan)?;
+        assert_saved_login_logout(&home, &server, expect_warning)?;
+        assert!(!home.path().join("mcp-oauth-locks").exists());
+    }
+    Ok(())
+}
+
+fn write_saved_logins(home: &Path, inactive_plan: &str) -> Result<()> {
+    write_chatgpt_auth(
+        home,
+        ChatGptAuthFixture::new("inactive-access")
+            .refresh_token("inactive-refresh")
+            .account_id("inactive")
+            .chatgpt_user_id("inactive-user")
+            .plan_type(inactive_plan),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let inactive = read_auth_json(home)?;
+    write_chatgpt_auth(
+        home,
+        ChatGptAuthFixture::new("account-access")
+            .account_id("workspace")
+            .chatgpt_user_id("user"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    // CLI logout must discover the inactive account's policy even without a desktop gate.
+    let mut active = read_auth_json(home)?;
+    active["other_sessions"] = json!([inactive]);
+    std::fs::write(home.join("auth.json"), serde_json::to_vec(&active)?)?;
+    Ok(())
+}
+
+fn assert_saved_login_logout(
+    home: &TempDir,
+    server: &MockServer,
+    expect_warning: bool,
+) -> Result<()> {
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"\n[features]\nuse_xaa = false\n",
+            server.uri()
+        ),
+    )?;
+    let result = codex_command(home.path())?
         .current_dir(home.path())
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
@@ -435,8 +565,14 @@ async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Resul
         .args(["logout"])
         .assert()
         .success()
-        .stderr(contains("continuing account logout"))
         .stderr(contains("Successfully logged out"));
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert_eq!(
+        stderr.contains(
+            "Warning: failed to remove enterprise authorization; continuing account logout"
+        ),
+        expect_warning
+    );
     assert!(!home.path().join("auth.json").exists());
     Ok(())
 }

@@ -21,6 +21,45 @@ impl TurnLifecycleContributor for ErrorRecorder {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_context_overflow_notifies_terminal_lifecycle_once() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let overflow = sse_failed("overflow", "context_length_exceeded", "Context is full");
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            overflow.clone(),
+            sse(vec![
+                ev_assistant_message("summary", "Continue the task."),
+                ev_completed_with_tokens("compact", /*total_tokens*/ 100),
+            ]),
+            overflow,
+        ],
+    )
+    .await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.turn_lifecycle_contributor(Arc::new(ErrorRecorder(Arc::clone(&errors))));
+    let provider = non_openai_model_provider(&server);
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(move |config| {
+            config.model_provider = provider;
+            set_test_compact_prompt(config);
+            config.features.disable(Feature::TokenBudget).unwrap();
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("Finish the task.").await?;
+    assert_eq!(requests.requests().len(), 3);
+    assert_eq!(
+        *errors.lock().expect("error recorder lock"),
+        vec![CodexErrorInfo::ContextWindowExceeded]
+    );
+    Ok(())
+}
+
 #[test]
 fn admission_compaction_forbidden_notifies_terminal_lifecycle() -> Result<()> {
     // 与既有 admission fixture 一致，完整 turn future 需要较大的测试线程栈。

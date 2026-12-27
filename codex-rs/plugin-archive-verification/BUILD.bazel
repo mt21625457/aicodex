@@ -2,7 +2,10 @@ load("//:defs.bzl", "codex_rust_crate")
 
 exports_files(
     ["testdata/plugin_archive_signing_v1.json"],
-    visibility = ["//codex-rs/core-plugins:__pkg__"],
+    visibility = [
+        "//codex-rs/core-plugins:__pkg__",
+        "//codex-rs/plugin-materialization:__pkg__",
+    ],
 )
 
 codex_rust_crate(

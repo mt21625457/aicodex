@@ -50,7 +50,11 @@ async fn status_page_joins_in_flight_initialize_and_reads_its_tools() {
     started.await.expect("thread initiated the handshake");
 
     // 状态页按此判定筛出仍需另建临时连接的服务。命中时必须等到同一份目录发布。
-    assert!(manager.has_reusable_status_catalog(&key).await);
+    assert!(
+        manager
+            .has_reusable_status_catalog(&key, OAuthCredentialsStoreMode::default())
+            .await
+    );
     let snapshot = crate::mcp::collect_mcp_server_status_snapshot_from_manager(
         &manager,
         HashMap::new(),
@@ -72,24 +76,40 @@ async fn status_page_excludes_dynamic_dormant_cancelled_and_failed_connections()
     let (pending, mut started, _release) =
         create_gated_async_managed_client(create_test_managed_client(Vec::new()).await);
     let dynamic = test_status_manager(pending.clone(), /*dynamic*/ true);
-    assert!(!dynamic.has_reusable_status_catalog(&key).await);
+    assert!(
+        !dynamic
+            .has_reusable_status_catalog(&key, OAuthCredentialsStoreMode::default())
+            .await
+    );
 
     let mut manager = test_status_manager(pending, /*dynamic*/ false);
     let trigger = tokio::sync::watch::channel(false).0;
     test_status_connection(&mut manager).startup_trigger = Some(trigger.clone());
-    assert!(!manager.has_reusable_status_catalog(&key).await);
+    assert!(
+        !manager
+            .has_reusable_status_catalog(&key, OAuthCredentialsStoreMode::default())
+            .await
+    );
     assert!(!*trigger.borrow());
     assert!(matches!(
         started.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
     trigger.send_replace(true);
-    assert!(manager.has_reusable_status_catalog(&key).await);
+    assert!(
+        manager
+            .has_reusable_status_catalog(&key, OAuthCredentialsStoreMode::default())
+            .await
+    );
     test_status_connection(&mut manager)
         .client
         .cancel_token
         .cancel();
-    assert!(!manager.has_reusable_status_catalog(&key).await);
+    assert!(
+        !manager
+            .has_reusable_status_catalog(&key, OAuthCredentialsStoreMode::default())
+            .await
+    );
 
     let client = &mut test_status_connection(&mut manager).client;
     client.cancel_token = CancellationToken::new();
@@ -97,5 +117,9 @@ async fn status_page_excludes_dynamic_dormant_cancelled_and_failed_connections()
         .boxed()
         .shared();
     assert!(client.client().await.is_err());
-    assert!(!manager.has_reusable_status_catalog(&key).await);
+    assert!(
+        !manager
+            .has_reusable_status_catalog(&key, OAuthCredentialsStoreMode::default())
+            .await
+    );
 }

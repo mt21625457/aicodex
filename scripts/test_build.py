@@ -35,6 +35,30 @@ class RuntimeBuildTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_release_checkout_embeds_only_the_matching_product_version(self):
+        build.RUST_ROOT.mkdir()
+        manifest = build.RUST_ROOT / "Cargo.toml"
+        original = (
+            '[workspace.package]\nversion = "0.2.11"\n[dependencies]\nfoo = "0.2.11"\n'
+        )
+        manifest.write_text(original)
+        version_file = self.root / "AICODEX_VERSION"
+        version_file.write_text("1.2.3-beta.4\n")
+        with (
+            patch.object(build, "AICODEX_VERSION_FILE", version_file),
+            patch.dict(
+                os.environ, GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="rust-v1.2.3"
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Release tag"):
+                build.prepare_release_workspace()
+            self.assertEqual(manifest.read_text(), original)
+            os.environ["GITHUB_REF_NAME"] = "rust-v1.2.3-beta.4"
+            build.prepare_release_workspace()
+            self.assertEqual(
+                manifest.read_text(), original.replace("0.2.11", "1.2.3-beta.4", 1)
+            )
+
     def make_artifacts(self, target, *, host=True):
         directory = self.root / "cargo" / target / "release"
         directory.mkdir(parents=True, exist_ok=True)

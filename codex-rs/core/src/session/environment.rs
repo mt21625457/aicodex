@@ -7,6 +7,7 @@ use codex_exec_server::MAX_SELECTED_CAPABILITY_ROOTS;
 use codex_exec_server::SelectedCapabilityRootsStatus;
 use codex_execpolicy::Policy;
 use codex_features::Feature;
+use codex_model_provider::ProviderAuthContext;
 use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -28,6 +29,10 @@ use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::session::Session;
 use crate::session::session::SessionConfiguration;
 use crate::session::session::SessionSettingsUpdate;
+
+#[cfg(test)]
+#[path = "gateway_provider_switch_tests.rs"]
+mod gateway_provider_switch_tests;
 
 /// Defaults for environments that inherit their configuration from the running turn.
 #[derive(Clone)]
@@ -218,8 +223,23 @@ impl Session {
             ensure_configs_stay_owner_provided(current_environments, &environments.environments)?;
         }
 
+        let apply = |updates: &SessionSettingsUpdate| {
+            let mut next = current.apply(updates, current_environments)?;
+            // Gateway OAuth needs the same thread-owned credential store and runtime as startup.
+            // Other provider switches retain their isolated authentication.
+            if next.provider_id != current.provider_id
+                && next.provider.info().gateway_oauth.is_some()
+                && let Some(auth) = self
+                    .services
+                    .thread_extension_data
+                    .get::<ProviderAuthContext>()
+            {
+                next.provider = auth.model_provider(next.provider.info().clone());
+            }
+            Ok(next)
+        };
         if updates.permission_profile.is_none() && updates.sandbox_policy.is_none() {
-            return current.apply(updates, current_environments);
+            return apply(updates);
         }
 
         // Normalize a copy so preview leaves compatibility input available for admission.
@@ -269,7 +289,7 @@ impl Session {
             updates.active_permission_profile = None;
             updates.profile_workspace_roots = Some(Vec::new());
         }
-        current.apply(&updates, current_environments)
+        apply(&updates)
     }
 
     /// Activates the environments accepted for a new task. Configuration may have arrived for
@@ -329,21 +349,9 @@ impl Session {
     }
 
     /// Installs the original owner's first result through this session's usual configuration checks.
-    pub(super) fn follow_inherited_environment_configurations(
-        self: &Arc<Self>,
-        inherited: &TurnEnvironmentSnapshot,
-        selected: &[TurnEnvironmentSelection],
-    ) {
-        for starting in inherited.starting().filter(|starting| {
-            selected.iter().any(|selection| {
-                selection.has_same_workspace(&starting.selection)
-                    && matches!(selection.config, EnvironmentConfigState::Pending)
-            })
-        }) {
-            let Some(configuration) = starting.owner_configuration() else {
-                continue;
-            };
-            let selection = starting.selection.clone();
+    pub(super) fn follow_inherited_environment_configurations(self: &Arc<Self>) {
+        for (selection, configuration) in self.services.turn_environments.inherited_configurations()
+        {
             let session = Arc::downgrade(self);
             let mut status = self.agent_status.subscribe();
             drop(tokio::spawn(async move {
@@ -387,13 +395,20 @@ impl Session {
             environment.has_same_workspace(selection)
                 && (!inherited || matches!(environment.config, EnvironmentConfigState::Pending))
         };
+        let (active, configured) = self
+            .services
+            .turn_environments
+            .configuration_targets(selection, inherited);
         let environments = (
-            current.iter_mut().find(|environment| matches(environment)),
-            future.iter_mut().find(|environment| matches(environment)),
+            current.iter_mut().find(|env| active && matches(env)),
+            future.iter_mut().find(|env| configured && matches(env)),
         );
         // Ignore the parent's result if neither the running turn nor future turns are still
         // waiting for this environment's configuration.
         if inherited && matches!(environments, (None, None)) {
+            self.services
+                .turn_environments
+                .finish_inherited_configuration(selection);
             return Ok(());
         }
         if let Ok(config) = &result {
@@ -458,6 +473,11 @@ impl Session {
             // Invalidate MCP before installed configuration can wake a waiting turn.
             self.mark_mcp_runtime_dirty(McpRefreshReason::CurrentEnvironmentsChanged);
             self.services.turn_environments.update_selections(&current);
+        }
+        if inherited {
+            self.services
+                .turn_environments
+                .finish_inherited_configuration(selection);
         }
         Ok(())
     }

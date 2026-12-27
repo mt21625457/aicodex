@@ -15,7 +15,6 @@
 
 use super::TurnInput;
 use super::UserInputMetadata;
-use super::inject::validate_injected_response_item;
 use super::input_queue::InputQueueEntry;
 use super::input_queue::SubmittedAdditionalContext;
 use super::session::Session;
@@ -25,8 +24,8 @@ use super::thread_settings;
 use super::turn_context::NewTurnContextOptions;
 use super::turn_context::TurnContext;
 use crate::WithTurnExtensionData;
-use crate::agent::helper_daybreak::goal::GoalDaybreakAdmission;
-use crate::agent::helper_daybreak::turn::HelperTurnAdmission;
+use crate::agent::helper_daybreak::turn::DaybreakTurnAdmission;
+use crate::agent::helper_daybreak::turn::SavedProgramResolution;
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianSenderMessages;
 use crate::context::world_state::AdditionalContextState;
@@ -112,7 +111,7 @@ impl TurnStartKind {
 struct PreparedTurnInputSettings {
     thread_settings_update: Option<SessionSettingsUpdate>,
     start_options: TurnStartOptions,
-    goal_daybreak: Option<Arc<GoalDaybreakAdmission>>,
+    idle_admission: Option<DaybreakTurnAdmission>,
 }
 
 impl PreparedTurnInputSettings {
@@ -143,7 +142,7 @@ impl PreparedTurnInputSettings {
         Ok(Self {
             thread_settings_update,
             start_options,
-            goal_daybreak: None,
+            idle_admission: None,
         })
     }
 
@@ -174,12 +173,14 @@ impl PreparedTurnInputSettings {
             cyber_access_program,
             inherited_client_metadata,
         } = self.start_options;
-        let helper_admission =
-            if kind == TurnStartKind::User && turn_trigger.as_deref() != Some("queue") {
-                HelperTurnAdmission::capture(session)
-            } else {
-                None
-            };
+        // Children inherit the queue trigger for attribution. Only the original
+        // queued message carries a one-shot admission, including an unset choice.
+        let queued_input = matches!(self.idle_admission, Some(DaybreakTurnAdmission::Queue(_)));
+        let daybreak_admission = if kind == TurnStartKind::User && !queued_input {
+            DaybreakTurnAdmission::for_helper(session)
+        } else {
+            self.idle_admission
+        };
         let emit_thread_settings_applied = self.thread_settings_update.is_some();
         let _settings_guard = if emit_thread_settings_applied {
             Some(thread_settings::acquire_persistence_lock(session).await)
@@ -195,8 +196,7 @@ impl PreparedTurnInputSettings {
             final_output_json_schema,
             prompt_cache_ttl,
             cyber_access_program,
-            helper_admission,
-            goal_daybreak: self.goal_daybreak.map(|admission| admission.0.clone()),
+            daybreak_admission,
         };
         let turn_context = match kind {
             TurnStartKind::User | TurnStartKind::Recovery | TurnStartKind::ManualContinuation => {
@@ -220,6 +220,13 @@ impl PreparedTurnInputSettings {
         let Some((turn_context, settings_snapshot)) = turn_context else {
             return Ok(None);
         };
+        // Both queue dispatchers remove the item on Started. Reject it before
+        // recording any input so the user can retry it with a compatible model.
+        if queued_input
+            && let Some(saved) = turn_context.extension_data.get::<SavedProgramResolution>()
+        {
+            saved.validate()?;
+        }
         if matches!(
             kind,
             TurnStartKind::Recovery | TurnStartKind::ManualContinuation
@@ -310,21 +317,12 @@ pub(super) struct RealtimeAdmission<'a> {
 pub(super) async fn admit(
     session: &Arc<Session>,
     dispatch_span: &tracing::Span,
-    mut request: WithTurnExtensionData<TurnInputRequest>,
+    request: WithTurnExtensionData<TurnInputRequest>,
     mode: TurnInputMode,
     submission_id: String,
     realtime_admission: Option<RealtimeAdmission<'_>>,
 ) -> CodexResult<TurnInputSubmission> {
     session.conversation.check_history_recovery()?;
-    let goal_daybreak = request
-        .turn_extension_init
-        .as_mut()
-        .and_then(codex_extension_api::ExtensionDataInit::remove::<GoalDaybreakAdmission>);
-    if goal_daybreak.is_some() {
-        // Only Core's goal-specific idle entry point can supply this attachment.
-        // It supplies no other data, so consuming it must not clear host defaults.
-        request.turn_extension_init = None;
-    }
     if request.request.start.service_tier.is_some()
         && let Some(reason) = crate::agent::host::service_tier_override_rejection(session)
     {
@@ -334,7 +332,7 @@ pub(super) async fn admit(
     | SubmittedTurnInput::AnnotatedResponseItem(AnnotatedResponseItem { item, .. }) =
         &request.request.input
     {
-        validate_injected_response_item(item)?;
+        session.validate_injected_response_item(item)?;
     }
     // Native agent follow-ups do not use the request's additional context.
     if !(matches!(mode, TurnInputMode::StartOrSteer)
@@ -380,7 +378,6 @@ pub(super) async fn admit(
                 kind,
                 /*expected_previous_turn_id*/ None,
                 realtime_admission,
-                goal_daybreak.filter(|_| kind == TurnStartKind::Automatic),
             )
             .await
         }
@@ -434,7 +431,6 @@ pub(super) async fn admit(
                 },
                 Some(expected_previous_turn_id),
                 realtime_admission,
-                /*goal_daybreak*/ None,
             )
             .await
         }
@@ -490,7 +486,6 @@ pub(super) async fn handle_recovery(
         TurnStartKind::Recovery,
         /*expected_previous_turn_id*/ None,
         /*realtime_admission*/ None,
-        /*goal_daybreak*/ None,
     )
     .await;
     if let Ok(TurnInputSubmission::Started { turn_id, .. }) = &result {
@@ -634,6 +629,10 @@ async fn start_or_steer(
             else {
                 unreachable!("explicit user input can enter Plan mode");
             };
+            if is_delegated_input {
+                // V1 delegates via user input, without a source response ID.
+                turn_context.turn_metadata_state.sampling.mark_unknown();
+            }
             turn_context
                 .turn_metadata_state
                 .apply_start_responsesapi_client_metadata(responsesapi_client_metadata);
@@ -677,12 +676,19 @@ async fn start_if_idle(
     kind: TurnStartKind,
     expected_previous_turn_id: Option<String>,
     realtime_admission: Option<RealtimeAdmission<'_>>,
-    goal_daybreak: Option<Arc<GoalDaybreakAdmission>>,
 ) -> CodexResult<TurnInputSubmission> {
     let WithTurnExtensionData {
         mut request,
-        turn_extension_init,
+        mut turn_extension_init,
     } = request;
+    // Goals and queued messages supply a private one-shot attachment. Consume it
+    // without replacing the host's persistent turn defaults.
+    let idle_admission = turn_extension_init
+        .as_ref()
+        .and_then(codex_extension_api::ExtensionDataInit::get::<DaybreakTurnAdmission>);
+    if idle_admission.is_some() {
+        turn_extension_init = None;
+    }
     let input_metadata = user_input_metadata(&mut request, realtime_admission);
     let TurnInputRequest {
         mut input,
@@ -692,6 +698,7 @@ async fn start_if_idle(
         responsesapi_client_metadata,
         ..
     } = request;
+    let recovering = kind == TurnStartKind::Recovery && expected_previous_turn_id.is_none();
     if expected_previous_turn_id.is_none()
         && session.input_queue.has_trigger_turn_mailbox_items().await
     {
@@ -787,7 +794,15 @@ async fn start_if_idle(
             return Err(error);
         }
     };
-    settings.goal_daybreak = goal_daybreak;
+    settings.idle_admission = idle_admission
+        .map(Arc::unwrap_or_clone)
+        .filter(|admission| {
+            matches!(
+                (kind, admission),
+                (TurnStartKind::Automatic, DaybreakTurnAdmission::Goal(_))
+                    | (TurnStartKind::User, DaybreakTurnAdmission::Queue(_))
+            )
+        });
     let turn_context = match settings
         .apply_started(session, submission_id.clone(), kind)
         .await
@@ -804,6 +819,10 @@ async fn start_if_idle(
             return Err(error);
         }
     };
+    // Only recovery reuses a turn ID. ContinueIfIdle starts a fresh chain.
+    if recovering {
+        turn_context.turn_metadata_state.sampling.mark_unknown();
+    }
     turn_context
         .turn_metadata_state
         .apply_start_responsesapi_client_metadata(responsesapi_client_metadata);
@@ -857,7 +876,12 @@ async fn start_if_idle(
         turn_context.extension_data.insert(context);
     }
     Ok(session
-        .start_task(turn_context, task_input, RegularTask::new())
+        .register_task(
+            turn_context,
+            task_input,
+            RegularTask::new(),
+            Some(&turn_state),
+        )
         .await)
 }
 
@@ -955,7 +979,7 @@ impl Session {
         // Tool-produced context belongs after tool results and before the next prompt.
         task.turn_context
             .extension_data
-            .get_or_init(super::turn::PendingToolContext::default)
+            .get_or_init(super::turn_recording::PendingToolContext::default)
             .lock()
             .await
             .push(section);
@@ -985,7 +1009,8 @@ impl Session {
         if active_turn.is_some() || self.turn_starts_closed() {
             return None;
         }
-        if !self.input_queue.has_pending_mailbox_items().await {
+        let from_recorded_mail = !self.input_queue.has_pending_mailbox_items().await;
+        if from_recorded_mail {
             let mut state = self.state.lock().await;
             // An intervening turn may already have sampled the durable injection.
             if state.pending_recorded_mail_sequence == 0
@@ -1021,7 +1046,10 @@ impl Session {
         } else {
             Some(self.services.extensions.admit_turn_start()?)
         };
-        let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
+        let active_turn = active_turn.insert(ActiveTurn {
+            from_recorded_mail,
+            ..Default::default()
+        });
         let previous_options = if has_trigger_turn {
             Default::default()
         } else {
@@ -1201,7 +1229,7 @@ impl Session {
             .turn_metadata_state
             .update_responsesapi_client_metadata(responsesapi_client_metadata);
 
-        let input = match input {
+        let mut input = match input {
             SubmittedTurnInput::UserInput { content, client_id } => TurnInput::UserInput {
                 content: std::mem::take(content),
                 client_id: client_id.clone(),
@@ -1221,17 +1249,34 @@ impl Session {
                 .await
             }
         };
+        // The first visible item can be a steer when a turn starts with context alone.
+        // Keep the sender's output kind but never promote this delivery to the opener.
+        if let TurnInput::FunctionCallOutput { is_steer, .. } = &mut input {
+            *is_steer = true;
+        }
         self.bind_realtime_handoffs_to_turn(std::slice::from_ref(&input), active_turn_id)
             .await;
-        self.input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                active_turn.turn_state.as_ref(),
+        let user_steer =
+            matches!(&input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user());
+        {
+            // Keep the steer and its delivery hold in the same batch, even if
+            // verification opens after the message arrives.
+            let mut state = active_turn.turn_state.lock().await;
+            self.input_queue.enqueue_and_notify(
+                &mut state,
                 vec![InputQueueEntry {
                     input,
                     additional_context: additional_context.take().map(SubmittedAdditionalContext),
                 }],
-            )
-            .await;
+            );
+            if user_steer {
+                state.pending_input.queued_steer = Some(
+                    self.services
+                        .elicitations
+                        .on_user_steer(&active_task.turn_context.retained_prompts),
+                );
+            }
+        }
         if let Some(link) = active_task.span_link.clone() {
             link.add_to(dispatch_span);
         }
@@ -1269,9 +1314,11 @@ async fn pending_turn_input(
     turn_id: &str,
     input_metadata: UserInputMetadata,
 ) -> TurnInput {
-    let retain = match &input {
-        SubmittedTurnInput::AnnotatedResponseItem(input) => input.annotations.retain,
-        _ => false,
+    let (retain, kind) = match &input {
+        SubmittedTurnInput::AnnotatedResponseItem(input) => {
+            (input.annotations.retain, input.annotations.kind)
+        }
+        _ => (false, None),
     };
     match input {
         SubmittedTurnInput::UserInput { content, client_id } => TurnInput::UserInput {
@@ -1322,7 +1369,11 @@ async fn pending_turn_input(
             {
                 metadata.get_or_insert_default().retain_across_windows = Some(true);
             }
-            TurnInput::FunctionCallOutput(ResponseItemEnvelope { item, metadata })
+            TurnInput::FunctionCallOutput {
+                item: ResponseItemEnvelope { item, metadata },
+                kind,
+                is_steer: false,
+            }
         }
         SubmittedTurnInput::ResponseItem(item)
         | SubmittedTurnInput::AnnotatedResponseItem(AnnotatedResponseItem { item, .. }) => {

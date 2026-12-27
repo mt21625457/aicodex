@@ -3,10 +3,12 @@ use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::thread_status::ThreadWatchActiveGuard;
+use codex_app_server_protocol::CompletedAgentMessageRetention;
+use codex_app_server_protocol::LiveThreadProjection;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadGoal;
 use codex_app_server_protocol::ThreadHistoryBuilder;
-use codex_app_server_protocol::ThreadHistoryTurnMetadata;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemEntry;
 #[cfg(test)]
@@ -46,6 +48,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::error;
 
 type PendingInterruptQueue = Vec<(String, ConnectionRequestId)>;
@@ -116,20 +119,21 @@ pub(crate) struct PendingNetworkApproval {
 /// Metadata accumulated for one turn until its terminal notification.
 #[derive(Default, Clone)]
 pub(crate) struct TurnSummary {
+    pub(crate) awaiting_review_delegate: bool,
     pub(crate) started_at: Option<i64>,
     pub(crate) last_error: Option<TurnError>,
     pub(crate) last_agent_message: Option<ThreadItem>,
 }
 
-#[derive(Default)]
 pub(crate) struct ThreadState {
     goal_resume_lock: Arc<Mutex<()>>,
     pub(crate) pending_interrupts: PendingInterruptQueue,
     pub(crate) network_approvals: HashMap<String, PendingNetworkApproval>,
     pub(crate) declined_command_executions: HashSet<(String, String)>,
+    // Turn termination cancels client requests before their callbacks have sent
+    // serverRequest/resolved through the listener.
+    pub(crate) response_tasks: tokio_util::task::TaskTracker,
     pub(crate) turn_summaries: HashMap<String, TurnSummary>,
-    // A background command can emit events even after its originating turn finishes.
-    pub(crate) command_start_times: HashMap<String, HashMap<String, i64>>,
     /// A terminal event can arrive after the listener has already started the next turn.
     pub(crate) last_started_turn_id: Option<String>,
     // A delegate may announce a different ID from the one on its terminal event.
@@ -147,12 +151,46 @@ pub(crate) struct ThreadState {
     pub(crate) listener_shutdown: bool,
     last_thread_settings: Option<ThreadSettings>,
     listener_command_tx: Option<mpsc::UnboundedSender<ThreadListenerCommand>>,
+    // Rollout ordering includes legacy events without a client notification. Use this
+    // builder only to derive transcript metadata. Live replay is notification-driven.
     current_turn_history: ThreadHistoryBuilder,
     transcript_metadata_by_item: HashMap<(String, String), TranscriptMetadata>,
     history_mode: ThreadHistoryMode,
     evict_superseded_agent_text: bool,
+    live_thread_projection: LiveThreadProjection,
     listener_thread: Option<Weak<CodexThread>>,
     watch_registration: WatchRegistration,
+}
+
+impl Default for ThreadState {
+    fn default() -> Self {
+        Self {
+            goal_resume_lock: Default::default(),
+            pending_interrupts: Default::default(),
+            network_approvals: HashMap::new(),
+            response_tasks: Default::default(),
+            declined_command_executions: HashSet::new(),
+            recovery: None,
+            current_turn_history: ThreadHistoryBuilder::for_live_transcript_metadata(),
+            transcript_metadata_by_item: HashMap::new(),
+            history_mode: ThreadHistoryMode::Legacy,
+            evict_superseded_agent_text: false,
+            turn_summaries: HashMap::new(),
+            last_started_turn_id: None,
+            forwarded_turn_id: None,
+            last_terminal_turn_id: None,
+            shutdown_drain: None,
+            cancel_tx: None,
+            experimental_raw_events: false,
+            listener_generation: 0,
+            listener_shutdown: false,
+            last_thread_settings: None,
+            listener_command_tx: None,
+            live_thread_projection: LiveThreadProjection::all_items(),
+            listener_thread: None,
+            watch_registration: Default::default(),
+        }
+    }
 }
 
 impl ThreadState {
@@ -191,7 +229,6 @@ impl ThreadState {
         }
         self.forwarded_turn_id = None;
         self.turn_summaries.clear();
-        self.command_start_times.clear();
         self.shutdown_drain = Some(shutdown_drain);
         self.listener_generation = self.listener_generation.wrapping_add(1);
         self.listener_shutdown = false;
@@ -199,6 +236,12 @@ impl ThreadState {
         self.history_mode = history_mode;
         self.evict_superseded_agent_text =
             history_mode == ThreadHistoryMode::Paginated && conversation.rollout_path().is_some();
+        self.live_thread_projection
+            .set_completed_agent_message_retention(if self.evict_superseded_agent_text {
+                CompletedAgentMessageRetention::KeepLatestText
+            } else {
+                CompletedAgentMessageRetention::KeepAll
+            });
         let (listener_command_tx, listener_command_rx) = mpsc::unbounded_channel();
         self.listener_command_tx = Some(listener_command_tx);
         self.listener_thread = Some(Arc::downgrade(conversation));
@@ -206,7 +249,7 @@ impl ThreadState {
         (listener_command_rx, self.listener_generation)
     }
 
-    pub(crate) fn clear_listener(&mut self) {
+    pub(crate) fn clear_listener(&mut self) -> WatchRegistration {
         if let Some(cancel_tx) = self.cancel_tx.take() {
             let _ = cancel_tx.send(());
         }
@@ -216,12 +259,12 @@ impl ThreadState {
         self.recovery = None;
         self.transcript_metadata_by_item.clear();
         self.declined_command_executions.clear();
+        self.live_thread_projection.reset();
         self.last_started_turn_id = None;
         self.forwarded_turn_id = None;
         self.turn_summaries.clear();
-        self.command_start_times.clear();
         self.listener_thread = None;
-        self.watch_registration = WatchRegistration::default();
+        std::mem::take(&mut self.watch_registration)
     }
 
     pub(crate) fn set_experimental_raw_events(&mut self, enabled: bool) {
@@ -235,7 +278,8 @@ impl ThreadState {
     }
 
     pub(crate) fn active_turn_snapshot(&self) -> Option<Turn> {
-        self.current_turn_history.active_turn_snapshot()
+        self.live_thread_projection
+            .current_turn_snapshot(TurnItemsView::Full)
     }
 
     /// 唤醒已消费当前计划。与事件处理共用监听器锁，避免查询重新发布旧按钮，
@@ -252,12 +296,13 @@ impl ThreadState {
     }
 
     pub(crate) fn runtime_lifecycle_snapshot(&self) -> ThreadRuntimeLifecycle {
-        // 生命周期只需要元数据；该快照与完整快照具有相同的“最后完成 turn”回退语义，
-        // 但不会复制长回答、图片及工具输出等正文。
-        let active_turn = self.active_turn_metadata_snapshot();
+        // Follow the same notification stream as replay without cloning the turn's items.
+        let active_turn = self
+            .live_thread_projection
+            .current_turn_snapshot(TurnItemsView::NotLoaded);
         ThreadRuntimeLifecycle {
             recovery: active_turn.as_ref().and(self.recovery.clone()),
-            active_turn_id: active_turn.as_ref().map(|turn| turn.turn_id.clone()),
+            active_turn_id: active_turn.as_ref().map(|turn| turn.id.clone()),
             active_turn_started_at: active_turn.and_then(|turn| turn.started_at),
             last_terminal_turn_id: self.last_terminal_turn_id.clone(),
         }
@@ -281,54 +326,31 @@ impl ThreadState {
 
     pub(crate) fn release_saved_mcp_results(&mut self, entries: &[ThreadItemEntry]) {
         self.current_turn_history.release_saved_mcp_results(entries);
+        self.live_thread_projection
+            .release_saved_mcp_results(entries);
     }
 
     /// Returns the same turn ID as `active_turn_snapshot` without cloning its items.
     pub(crate) fn active_turn_id(&self) -> Option<&str> {
-        self.current_turn_history.active_turn_id()
+        self.live_thread_projection.current_turn_id()
     }
 
-    pub(crate) fn active_turn_snapshot_with_items_view(
-        &self,
-        items_view: TurnItemsView,
-    ) -> Option<Turn> {
-        self.current_turn_history
-            .active_turn_snapshot_with_items_view(items_view)
+    pub(crate) fn live_thread_projection(&self) -> &LiveThreadProjection {
+        &self.live_thread_projection
     }
 
-    pub(crate) fn active_turn_metadata_snapshot(&self) -> Option<ThreadHistoryTurnMetadata> {
-        self.current_turn_history.active_turn_metadata_snapshot()
-    }
-
-    pub(crate) fn record_command_start(
-        &mut self,
-        turn_id: &str,
-        item_id: String,
-        started_at_ms: i64,
-    ) -> bool {
-        let starts = self
-            .command_start_times
-            .entry(turn_id.to_owned())
-            .or_default();
-        if let Entry::Vacant(entry) = starts.entry(item_id) {
-            entry.insert(started_at_ms);
-            true
+    pub(crate) fn observe_server_notification(&mut self, notification: &ServerNotification) {
+        if let ServerNotification::TurnStarted(start) = notification
+            && self.forwarded_turn_id.as_deref() == Some(start.turn.id.as_str())
+            && let Some(parent_id) = &self.last_started_turn_id
+        {
+            self.live_thread_projection.start_turn(start, parent_id);
         } else {
-            false
+            self.live_thread_projection.observe(notification);
         }
-    }
-
-    pub(crate) fn take_command_start(&mut self, turn_id: &str, item_id: &str) -> Option<i64> {
-        let starts = self.command_start_times.get_mut(turn_id)?;
-        let started_at = starts.remove(item_id);
-        if starts.is_empty() {
-            self.command_start_times.remove(turn_id);
-        }
-        started_at
     }
 
     pub(crate) fn take_turn_summary(&mut self, turn_id: &str) -> TurnSummary {
-        self.command_start_times.remove(turn_id);
         self.turn_summaries.remove(turn_id).unwrap_or_default()
     }
 
@@ -352,10 +374,12 @@ impl ThreadState {
         } else if let EventMsg::ItemStarted(payload) = event
             && matches!(payload.item, CoreTurnItem::EnteredReviewMode(_))
         {
-            // Inline reviews can finish before their delegate emits TurnStarted.
+            // Review entry is interruptible before the delegate starts. TurnStarted replaces
+            // this summary and a terminal event removes it, even if startup was cancelled.
             self.turn_summaries
                 .entry(event_turn_id.to_owned())
-                .or_default();
+                .or_default()
+                .awaiting_review_delegate = true;
         }
         if let EventMsg::ItemCompleted(payload) = event
             && let CoreTurnItem::AgentMessage(item) = &payload.item
@@ -393,6 +417,14 @@ impl ThreadState {
         }
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)) {
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
+            // The listener can await durable receipts and interrupt replies before
+            // sending turn/completed. Retire the matching projection under this
+            // same lock so a concurrent read cannot report a terminal turn as active.
+            // A forwarded review ends under the parent's event ID.
+            if self.last_started_turn_id.as_deref() == Some(event_turn_id) {
+                self.live_thread_projection.reset();
+                self.recovery = None;
+            }
             if !self.current_turn_history.has_active_turn() {
                 self.current_turn_history.reset();
             }
@@ -528,6 +560,8 @@ mod tests {
     use codex_app_server_protocol::CommandExecutionSource;
     use codex_app_server_protocol::CommandExecutionStatus;
     use codex_app_server_protocol::SandboxPolicy;
+    use codex_file_watcher::FileWatcher;
+    use codex_file_watcher::WatchPath;
     use codex_protocol::config_types::CollaborationMode;
     use codex_protocol::config_types::ModeKind;
     use codex_protocol::config_types::Settings;
@@ -547,6 +581,28 @@ mod tests {
         pub(crate) async fn block_connection_registration(&self) -> impl Drop + '_ {
             self.state.lock().await
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_listeners_before_releasing_watches() {
+        let manager = ThreadStateManager::new();
+        let state = manager.thread_state(ThreadId::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let watcher = Arc::new(FileWatcher::new().unwrap());
+        let (subscriber, _events) = watcher.add_subscriber();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        {
+            let mut state = state.lock().await;
+            state.cancel_tx = Some(cancel_tx);
+            state.watch_registration = subscriber.register_paths(vec![WatchPath {
+                path: dir.path().to_path_buf(),
+                recursive: true,
+            }]);
+        }
+
+        let registrations = manager.clear_all_listeners().await;
+        assert_eq!(cancel_rx.try_recv(), Ok(()));
+        assert!(registrations[0].registration_succeeded());
     }
 
     #[tokio::test]
@@ -663,7 +719,6 @@ mod tests {
 
         let mut state = ThreadState::default();
         let assert_matches_full_snapshot = |state: &ThreadState| {
-            // 参照优化前的完整快照结果，同时覆盖最后完成 turn 的回退行为。
             let full = state.active_turn_snapshot();
             assert_eq!(
                 state.runtime_lifecycle_snapshot(),
@@ -688,6 +743,7 @@ mod tests {
                 collaboration_mode_kind: Default::default(),
             }),
             EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "large answer 汉字\n".repeat(8192),
                 questions: None,
@@ -728,13 +784,37 @@ mod tests {
             }),
         ];
         for event in events {
-            // 直接驱动 builder，以验证其保留最后完成 turn 时两种快照仍等价；
-            // track_current_turn_event 的终止清理由既有 late-command 测试覆盖。
-            state.current_turn_history.handle_event(&event);
+            let id = match &event {
+                EventMsg::TurnStarted(start) => start.turn_id.clone(),
+                _ => state.active_turn_id().expect("live turn").to_string(),
+            };
+            state.track_listener_event(&id, &event);
+            if let EventMsg::AgentMessage(message) = event {
+                state.observe_server_notification(&ServerNotification::ItemCompleted(
+                    codex_app_server_protocol::ItemCompletedNotification::new(
+                        "thread".into(),
+                        id,
+                        ThreadItemPayload::AgentMessage {
+                            id: "answer".into(),
+                            text: message.message,
+                            moderation: None,
+                            delivery: None,
+                            phase: None,
+                            memory_citation: None,
+                            questions: None,
+                            file_environment: None,
+                            transcript_metadata: None,
+                        },
+                        Some(42_000),
+                        /*completed_at_ms*/ 43_000,
+                    ),
+                ));
+                assert_eq!(state.active_turn_snapshot().unwrap().items.len(), 1);
+            }
             assert_matches_full_snapshot(&state);
         }
-        state.last_terminal_turn_id = Some("turn-aborted".to_string());
-        state.current_turn_history.reset();
+        assert_eq!(state.last_terminal_turn_id.as_deref(), Some("turn-aborted"));
+        state.clear_listener();
         assert_matches_full_snapshot(&state);
     }
 
@@ -743,7 +823,7 @@ mod tests {
         let mut state = ThreadState::default();
         let thread_id = ThreadId::new();
 
-        state.track_current_turn_event(
+        state.track_listener_event(
             "turn-1",
             &EventMsg::TurnStarted(TurnStartedEvent {
                 client_turn_id: None,
@@ -765,9 +845,10 @@ mod tests {
                 last_terminal_turn_id: None,
             }
         );
-        state.track_current_turn_event(
+        state.track_listener_event(
             "turn-1",
             &EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "I'll run that.".to_string(),
                 questions: None,
@@ -776,7 +857,7 @@ mod tests {
                 delivery: None,
             }),
         );
-        state.track_current_turn_event(
+        state.track_listener_event(
             "turn-1",
             &EventMsg::ItemStarted(ItemStartedEvent {
                 thread_id,
@@ -788,7 +869,7 @@ mod tests {
                 started_at_ms: 43,
             }),
         );
-        state.track_current_turn_event(
+        state.track_listener_event(
             "turn-1",
             &EventMsg::TurnComplete(TurnCompleteEvent {
                 client_turn_id: None,
@@ -817,6 +898,7 @@ mod tests {
         let mut item = ThreadItem::untimed(ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "cmd-1".to_string(),
             plugin_id: None,
             script_path: None,
@@ -875,6 +957,7 @@ mod tests {
         // 多个带较大正文的 item、重复更新和终止后的晚到完成覆盖缓存与顺序。
         for index in 0..40 {
             events.push(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: format!("{index}:{}", "正文".repeat(1000)),
                 questions: None,
@@ -948,6 +1031,7 @@ mod tests {
         CommandExecutionItem {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: id.to_string(),
             plugin_id: None,
             script_path: None,
@@ -1007,10 +1091,31 @@ async fn stop_replay(stop: Option<watch::Sender<()>>) {
     }
 }
 
+#[derive(Default)]
+struct ThreadSubscription {
+    // Explicit opens own themselves. A progress subscription inherits only the
+    // ancestor subscriptions this connection held at creation.
+    owners: Vec<ThreadId>,
+    replay: Option<watch::Sender<()>>,
+}
+
+pub(crate) enum SubscriptionRetention<'a> {
+    Retain,
+    InheritFromAncestors(&'a [ThreadId]),
+}
+
+/// Record transitions at the source so a slow listener still sees the full grace period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubscriptionState {
+    Owned,
+    Observed,
+    Unsubscribed,
+}
+
 struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
-    subscriptions: HashMap<ConnectionId, Option<watch::Sender<()>>>,
-    has_connections_watcher: watch::Sender<bool>,
+    subscriptions: HashMap<ConnectionId, ThreadSubscription>,
+    subscribers: watch::Sender<(SubscriptionState, Instant)>,
 }
 
 impl Default for ThreadEntry {
@@ -1024,15 +1129,28 @@ impl ThreadEntry {
         Self {
             state,
             subscriptions: HashMap::new(),
-            has_connections_watcher: watch::channel(false).0,
+            subscribers: watch::channel((SubscriptionState::Unsubscribed, Instant::now())).0,
         }
     }
 
-    fn update_has_connections(&self) {
-        let _ = self.has_connections_watcher.send_if_modified(|current| {
-            let prev = *current;
-            *current = !self.subscriptions.is_empty();
-            prev != *current
+    fn update_subscription_state(&self) {
+        let next = if self.subscriptions.is_empty() {
+            SubscriptionState::Unsubscribed
+        } else if self
+            .subscriptions
+            .values()
+            .any(|sub| !sub.owners.is_empty())
+        {
+            SubscriptionState::Owned
+        } else {
+            SubscriptionState::Observed
+        };
+        self.subscribers.send_if_modified(|current| {
+            if current.0 == next {
+                return false;
+            }
+            *current = (next, Instant::now());
+            true
         });
     }
 }
@@ -1042,6 +1160,36 @@ struct ThreadStateManagerInner {
     live_connections: HashMap<ConnectionId, ConnectionCapabilities>,
     threads: HashMap<ThreadId, ThreadEntry>,
     thread_ids_by_connection: HashMap<ConnectionId, HashSet<ThreadId>>,
+}
+
+impl ThreadStateManagerInner {
+    fn release_inherited_subscriptions(&mut self, owner: ThreadId, connection: ConnectionId) {
+        if let Some(ids) = self.thread_ids_by_connection.get(&connection) {
+            for id in ids {
+                if let Some(entry) = self.threads.get_mut(id)
+                    && let Some(subscription) = entry.subscriptions.get_mut(&connection)
+                    && subscription.owners.contains(&owner)
+                {
+                    subscription.owners.retain(|id| *id != owner);
+                    entry.update_subscription_state();
+                }
+            }
+        }
+    }
+
+    fn remove_thread(&mut self, thread_id: ThreadId) -> Option<ThreadEntry> {
+        let entry = self.threads.remove(&thread_id)?;
+        for (&connection, subscription) in &entry.subscriptions {
+            if subscription.owners.contains(&thread_id) {
+                self.release_inherited_subscriptions(thread_id, connection);
+            }
+        }
+        self.thread_ids_by_connection.retain(|_, thread_ids| {
+            thread_ids.remove(&thread_id);
+            !thread_ids.is_empty()
+        });
+        Some(entry)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1151,20 +1299,18 @@ impl ThreadStateManager {
     }
 
     pub(crate) async fn wait_for_thread_subscriber(&self, thread_id: ThreadId) {
-        let mut has_connections = {
+        let mut subscribers = {
             let mut state = self.state.lock().await;
             state
                 .threads
                 .entry(thread_id)
                 .or_default()
-                .has_connections_watcher
+                .subscribers
                 .subscribe()
         };
-        while !*has_connections.borrow_and_update() {
-            if has_connections.changed().await.is_err() {
-                break;
-            }
-        }
+        let _ = subscribers
+            .wait_for(|state| state.0 != SubscriptionState::Unsubscribed)
+            .await;
     }
 
     pub(crate) async fn subscribed_connection_ids(&self, thread_id: ThreadId) -> Vec<ConnectionId> {
@@ -1244,15 +1390,7 @@ impl ThreadStateManager {
         let thread_state = {
             let mut state = self.state.lock().await;
             self.unregister_listener_command_tx(thread_id);
-            let thread_state = state
-                .threads
-                .remove(&thread_id)
-                .map(|thread_entry| thread_entry.state);
-            state.thread_ids_by_connection.retain(|_, thread_ids| {
-                thread_ids.remove(&thread_id);
-                !thread_ids.is_empty()
-            });
-            thread_state
+            state.remove_thread(thread_id).map(|entry| entry.state)
         };
 
         if let Some(thread_state) = thread_state {
@@ -1268,12 +1406,12 @@ impl ThreadStateManager {
         }
     }
 
-    /// Removes an unsubscribed listener's entry without clearing a replacement's state.
+    /// Removes a listener with no remaining owners without clearing a replacement's state.
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "the listener generation must stay fixed while removing its map entry"
     )]
-    pub(crate) async fn remove_unsubscribed_listener(
+    pub(crate) async fn remove_unowned_listener(
         &self,
         thread_id: ThreadId,
         expected: &Arc<Mutex<ThreadState>>,
@@ -1283,18 +1421,20 @@ impl ThreadStateManager {
         let mut state = self.state.lock().await;
         if thread_state.listener_generation != generation
             || !state.threads.get(&thread_id).is_some_and(|entry| {
-                Arc::ptr_eq(&entry.state, expected) && entry.subscriptions.is_empty()
+                Arc::ptr_eq(&entry.state, expected)
+                    && entry.subscribers.borrow().0 != SubscriptionState::Owned
+                    && (!thread_state.listener_shutdown || entry.subscriptions.is_empty())
             })
         {
             return false;
         }
-        state.threads.remove(&thread_id);
+        state.remove_thread(thread_id);
         self.unregister_listener_command_tx(thread_id);
         thread_state.clear_listener();
         true
     }
 
-    pub(crate) async fn clear_all_listeners(&self) {
+    pub(crate) async fn clear_all_listeners(&self) -> Vec<WatchRegistration> {
         let thread_states = {
             let state = self.state.lock().await;
             state
@@ -1304,6 +1444,7 @@ impl ThreadStateManager {
                 .collect::<Vec<_>>()
         };
 
+        let mut registrations = Vec::with_capacity(thread_states.len());
         for (thread_id, thread_state) in thread_states {
             self.unregister_listener_command_tx(thread_id);
             let mut thread_state = thread_state.lock().await;
@@ -1314,8 +1455,9 @@ impl ThreadStateManager {
                 had_active_turn = thread_state.active_turn_id().is_some(),
                 "clearing thread listener during app-server shutdown"
             );
-            thread_state.clear_listener();
+            registrations.push(thread_state.clear_listener());
         }
+        registrations
     }
 
     pub(crate) async fn begin_resume_replay(
@@ -1327,7 +1469,11 @@ impl ThreadStateManager {
         let previous = {
             let mut state = self.state.lock().await;
             let entry = state.threads.get_mut(&thread_id)?;
-            entry.subscriptions.get_mut(&connection_id)?.replace(stop)
+            entry
+                .subscriptions
+                .get_mut(&connection_id)?
+                .replay
+                .replace(stop)
         };
         stop_replay(previous).await;
         Some(stopped)
@@ -1354,11 +1500,18 @@ impl ThreadStateManager {
                     state.thread_ids_by_connection.remove(&connection_id);
                 }
             }
-            state.threads.get_mut(&thread_id).and_then(|thread_entry| {
-                let stop = thread_entry.subscriptions.remove(&connection_id);
-                thread_entry.update_has_connections();
-                stop.flatten()
-            })
+            let removed = state.threads.get_mut(&thread_id).and_then(|entry| {
+                let subscription = entry.subscriptions.remove(&connection_id);
+                entry.update_subscription_state();
+                subscription
+            });
+            if removed
+                .as_ref()
+                .is_some_and(|sub| sub.owners.contains(&thread_id))
+            {
+                state.release_inherited_subscriptions(thread_id, connection_id);
+            }
+            removed.and_then(|subscription| subscription.replay)
         };
         stop_replay(stop).await;
         true
@@ -1380,40 +1533,60 @@ impl ThreadStateManager {
         thread_id: ThreadId,
         candidate: &ListenerStateCandidate,
         connection_ids: &[ConnectionId],
+        retention: SubscriptionRetention<'_>,
         install: impl FnOnce(bool) -> Result<T, E>,
-    ) -> Result<Option<(T, watch::Receiver<bool>, bool)>, E> {
+    ) -> Result<Option<(T, watch::Receiver<(SubscriptionState, Instant)>, bool)>, E> {
         let mut state = self.state.lock().await;
         let ThreadStateManagerInner {
             live_connections,
             threads,
             thread_ids_by_connection,
         } = &mut *state;
+        // A parent listener can attach after its children. Resolve all explicitly
+        // opened ancestors directly, under the same lock as subscription changes.
+        let subscriptions: Vec<_> = connection_ids
+            .iter()
+            .copied()
+            .filter(|id| live_connections.contains_key(id))
+            .map(|id| {
+                let owners = match retention {
+                    SubscriptionRetention::Retain => vec![thread_id],
+                    SubscriptionRetention::InheritFromAncestors(ancestors) => ancestors
+                        .iter()
+                        .copied()
+                        .filter(|ancestor| {
+                            threads
+                                .get(ancestor)
+                                .and_then(|entry| entry.subscriptions.get(&id))
+                                .is_some_and(|sub| sub.owners.contains(ancestor))
+                        })
+                        .collect(),
+                };
+                (id, owners)
+            })
+            .collect();
         let slot = threads.entry(thread_id);
         match (&slot, candidate) {
             (Entry::Occupied(entry), _) if Arc::ptr_eq(&entry.get().state, candidate.state()) => {}
             (Entry::Vacant(_), ListenerStateCandidate::Unpublished(_)) => {}
             _ => return Ok(None),
         }
-        let attached = connection_ids
-            .iter()
-            .any(|connection_id| live_connections.contains_key(connection_id));
+        let attached = !subscriptions.is_empty();
         let installed = install(attached)?;
         let entry = slot.or_insert_with(|| ThreadEntry::new(Arc::clone(candidate.state())));
-        for &connection_id in connection_ids {
-            if live_connections.contains_key(&connection_id) {
-                thread_ids_by_connection
-                    .entry(connection_id)
-                    .or_default()
-                    .insert(thread_id);
-                entry.subscriptions.entry(connection_id).or_default();
+        for (connection_id, owners) in subscriptions {
+            thread_ids_by_connection
+                .entry(connection_id)
+                .or_default()
+                .insert(thread_id);
+            // A late creation callback must never downgrade an explicit resume.
+            let subscription = entry.subscriptions.entry(connection_id).or_default();
+            if !subscription.owners.contains(&thread_id) {
+                subscription.owners = owners;
             }
         }
-        entry.update_has_connections();
-        Ok(Some((
-            installed,
-            entry.has_connections_watcher.subscribe(),
-            attached,
-        )))
+        entry.update_subscription_state();
+        Ok(Some((installed, entry.subscribers.subscribe(), attached)))
     }
 
     pub(crate) async fn try_add_connection_to_thread(
@@ -1431,8 +1604,12 @@ impl ThreadStateManager {
             .or_default()
             .insert(thread_id);
         let thread_entry = state.threads.entry(thread_id).or_default();
-        thread_entry.subscriptions.entry(connection_id).or_default();
-        thread_entry.update_has_connections();
+        thread_entry
+            .subscriptions
+            .entry(connection_id)
+            .or_default()
+            .owners = vec![thread_id];
+        thread_entry.update_subscription_state();
         true
     }
 
@@ -1447,7 +1624,7 @@ impl ThreadStateManager {
             for thread_id in &thread_ids {
                 if let Some(thread_entry) = state.threads.get_mut(thread_id) {
                     thread_entry.subscriptions.remove(&connection_id);
-                    thread_entry.update_has_connections();
+                    thread_entry.update_subscription_state();
                 }
             }
             thread_ids
@@ -1460,18 +1637,6 @@ impl ThreadStateManager {
                 })
                 .collect::<Vec<_>>()
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn subscribe_to_has_connections(
-        &self,
-        thread_id: ThreadId,
-    ) -> Option<watch::Receiver<bool>> {
-        let state = self.state.lock().await;
-        state
-            .threads
-            .get(&thread_id)
-            .map(|thread_entry| thread_entry.has_connections_watcher.subscribe())
     }
 }
 

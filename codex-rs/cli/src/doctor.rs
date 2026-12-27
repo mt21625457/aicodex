@@ -2553,6 +2553,9 @@ fn websocket_error_detail(err: &ApiError) -> String {
         ApiError::RateLimitExceeded { .. } => {
             "handshake error: rate limit exceeded: [redacted]".to_string()
         }
+        ApiError::GatewaySpendLimitExceeded { .. } => {
+            "handshake error: gateway spend limit exceeded: [redacted]".to_string()
+        }
         ApiError::RateLimit(_) => "handshake error: rate limit: [redacted]".to_string(),
         ApiError::InvalidRequest { .. } => {
             "handshake error: invalid request: [redacted]".to_string()
@@ -2572,6 +2575,9 @@ fn websocket_error_detail(err: &ApiError) -> String {
         }
         ApiError::AccessProgramNotEnabled { .. } => {
             "handshake error: access program not enabled".to_string()
+        }
+        ApiError::StrongSessionRequired { .. } => {
+            "handshake error: stronger sign-in required".to_string()
         }
         ApiError::CyberPolicy { .. } => "handshake error: cyber policy: [redacted]".to_string(),
         ApiError::BioPolicy { .. } => "handshake error: bio policy: [redacted]".to_string(),
@@ -3435,6 +3441,7 @@ mod tests {
                 retry_after: None,
             },
             ApiError::RateLimit(message()),
+            ApiError::GatewaySpendLimitExceeded { message: message() },
             ApiError::InvalidRequest { message: message() },
             ApiError::InvalidAudioInput {
                 message: message(),
@@ -3451,6 +3458,7 @@ mod tests {
                 status: None,
             },
             ApiError::AccessProgramNotEnabled { message: message() },
+            ApiError::StrongSessionRequired { message: message() },
             ApiError::CyberPolicy { message: message() },
             ApiError::BioPolicy { message: message() },
             ApiError::MisalignmentPolicyViolation {
@@ -3476,12 +3484,14 @@ mod tests {
                 "handshake error: retryable error: [redacted]",
                 "handshake error: rate limit exceeded: [redacted]",
                 "handshake error: rate limit: [redacted]",
+                "handshake error: gateway spend limit exceeded: [redacted]",
                 "handshake error: invalid request: [redacted]",
                 "handshake error: invalid audio input: [redacted]",
                 "handshake error: model not found: [redacted]",
                 "handshake error: invalid prompt: [redacted]",
                 "handshake error: content policy violation",
                 "handshake error: access program not enabled",
+                "handshake error: stronger sign-in required",
                 "handshake error: cyber policy: [redacted]",
                 "handshake error: bio policy: [redacted]",
                 "handshake error: misalignment policy violation: [redacted]",

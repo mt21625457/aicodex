@@ -12,6 +12,9 @@ use crate::context::ContextualUserFragment;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
+use chrono::DurationRound;
+use chrono::TimeDelta;
+use chrono::Utc;
 use codex_analytics::CompactionPhase;
 use codex_client::RetryOperation;
 use codex_features::Feature;
@@ -19,6 +22,8 @@ use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::protocol::ErrorEvent;
+use http::StatusCode;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -35,20 +40,46 @@ pub(crate) enum ResponsesStreamRequest {
     RemoteCompactionV2(CompactionPhase),
 }
 
+pub(crate) fn terminal_error_event(err: &CodexErr, message_prefix: Option<String>) -> ErrorEvent {
+    let mut error_event = err.to_error_event(message_prefix);
+    if let CodexErrorDetails::RetryLimit(limit) = err.details()
+        && limit.status == StatusCode::TOO_MANY_REQUESTS
+    {
+        // This message is replayed on resume, so keep the deadline independent of display time.
+        if let Some(delay) = err.server_retry_delay().filter(|delay| !delay.is_zero())
+            && let Ok(delay) = TimeDelta::from_std(delay)
+            && let Some(deadline) = Utc::now().checked_add_signed(delay)
+            && let Ok(deadline) = deadline.duration_round_up(TimeDelta::seconds(1))
+        {
+            let retry_at = deadline.format("%Y-%m-%d %H:%M:%S UTC");
+            error_event
+                .message
+                .push_str(&format!(". Try again at {retry_at}."));
+        } else {
+            error_event.message.push_str(
+                ". Try again later. If this keeps happening, check your provider's rate limits.",
+            );
+        }
+    }
+    error_event
+}
+
 /// A new generation cannot repair a terminal provider response or settle the
 /// previous attempt's bill. Preserve these outcomes across transport retries,
 /// same-turn steering, and compaction's fallback to another model.
 pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
-    matches!(
-        error.details(),
-        CodexErrorDetails::ResponseIncomplete(_)
-            | CodexErrorDetails::InvalidRequest(_)
-            | CodexErrorDetails::MalformedProviderResponse(_)
-            | CodexErrorDetails::UsageAccountingFailed(_)
-            | CodexErrorDetails::SessionBudgetExceeded
-            | CodexErrorDetails::APISpendLimitExceeded(_)
-            | CodexErrorDetails::InferenceHookDenied { .. }
-    )
+    error.retry_disabled()
+        || matches!(
+            error.details(),
+            CodexErrorDetails::ResponseIncomplete(_)
+                | CodexErrorDetails::InvalidRequest(_)
+                | CodexErrorDetails::MalformedProviderResponse(_)
+                | CodexErrorDetails::UsageAccountingFailed(_)
+                | CodexErrorDetails::StrongSessionRequired(_)
+                | CodexErrorDetails::SessionBudgetExceeded
+                | CodexErrorDetails::InferenceHookDenied { .. }
+        )
+        || error.to_codex_protocol_error().is_usage_limit()
 }
 
 pub(crate) struct ResponsesStreamRetryState {

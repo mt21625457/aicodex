@@ -83,9 +83,9 @@ pub(super) async fn run_remote_compact_v2_attempt(
     input: RemoteCompactV2AttemptInput<'_>,
 ) -> CodexResult<RemoteCompactV2Attempt> {
     let turn_context = &step_context.turn;
+    let model_info = &step_context.settings.model_info;
     let mut owned_client_session = None;
     let (
-        model_info,
         input_goal_ids,
         trace_input_history,
         base_instructions,
@@ -95,7 +95,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
         captured_window,
     ) = match input {
         RemoteCompactV2AttemptInput::Foreground(client_session) => {
-            let model_info = turn_context.model_info();
             let mut history = sess.clone_history().await;
             let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
             let tools_in_history = step_context.incremental_tools_feature().is_some()
@@ -112,7 +111,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 trim_function_call_history_to_fit_context_window(
                     &mut history,
                     turn_context,
-                    turn_context.model_context_window(),
+                    model_info.usable_context_window(),
                     &base_instructions,
                 );
             if rewritten_outputs > 0 {
@@ -158,7 +157,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 )
             });
             (
-                model_info,
                 input_goal_ids,
                 trace_input_history,
                 base_instructions,
@@ -169,7 +167,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
             )
         }
         RemoteCompactV2AttemptInput::Background(input) => (
-            &step_context.settings.model_info,
             UserGoalUpdate::message_ids(input.input.iter()),
             None,
             input.base_instructions,
@@ -249,6 +246,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         ),
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
+        saved_program: turn_context.extension_data.get(),
     });
 
     let mut responses_metadata = match captured_window {
@@ -312,6 +310,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         );
         let error = match compaction_output_result {
             Ok(output) => break output,
+            Err(error) if error.retry_disabled() => return Err(error),
             Err(error) => error,
         };
         let input = &mut Arc::make_mut(&mut prompt).input;

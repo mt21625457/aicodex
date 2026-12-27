@@ -7,7 +7,6 @@ use super::super::runtime::ReviewRuntime;
 use super::super::runtime::validate;
 use super::*;
 use crate::codex_thread::GuardianAuthorizationVersion;
-use crate::guardian::reviewer_config::can_reuse_model_scores;
 use crate::guardian_review::AttachedReviewer;
 use crate::guardian_review::ReviewPreparationError;
 use attached::AttachedApproval;
@@ -417,14 +416,11 @@ impl ReviewHost for ReviewRuntime {
     ) -> Option<CachedApprovalContext> {
         let root = self.session.guardian_root_snapshot().await.ok()?;
         let history = self.session.conversation_history_snapshot().await;
+        // The reviewer checks selection identity after this await. Returning None for
+        // a model switch would cancel the live review as if the action had been revoked.
         if self.history_reset.is_cancelled()
             || self.validate_action().is_err()
             || prepared.root_history != root.as_ref().map(root_history_key)
-            || (codex_guardian_reviewer::follow_active_model()
-                && !can_reuse_model_scores(
-                    &self.session.services.thread_extension_data,
-                    &prepared.context,
-                ))
         {
             return None;
         }

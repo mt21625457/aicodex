@@ -52,3 +52,11 @@ API 桥接层此前在提前返回 HTTP 503 专用错误时跳过了 `x-should-r
 - 回归：`responses_retry::tests` 覆盖 300 秒等待提前唤醒、自动到期和取消。app-server 的 `turn_retry_now` 两项集成测试通过。`suite::retry_after` 51 项全部通过，调试测试二进制使用 `RUST_MIN_STACK=33554432`，未修改运行时配置。模拟上游在分页及旧版历史模式下验证了手动提前、自动等待、连续错误及旧请求拒绝。
 - 规模：相对 `1fd2514806`，common.rs 4817 → 4823，message_processor.rs 2243 → 2247，turn_processor.rs 2141 → 2142 仅登记协议和路由；thread_state.rs 1467 → 1480 仅消费当前快照。session/mod.rs 6922 → 6927 保留错误类型，session/session.rs 2469 → 2471 和 session/tests.rs 14496 → 14498 仅接入会话状态。等待登记及处理器分别放在 retry_wait.rs 和 turn_processor/retry_now.rs，新增调度或路由职责继续放入独立模块。
 - 手动跳过服务端建议等待的变更尚未提交。未验证真实网关及安装后运行。
+
+## 0.180.0 合并回归
+
+`core/src/client.rs` 处理 WebSocket 握手 426 时，在设置会话级 HTTP 回退前检查显式禁重试响应头。普通 426 仍可回退。新增 `upgrade_required_with_retry_disabled_does_not_fall_back_to_http` 覆盖预热和连续两轮请求，验证未发出 HTTP POST。另用 `quota_and_explicit_retry_rejections_block_steering_and_model_fallback` 区分账户额度终态、显式拒绝与普通限流和容量错误。两项本地回归通过，见 [CORE-021](CORE-021-upstream-0180-merge-compatibility.md)。
+
+合并复审又发现授权恢复、上下文超限和换模型压缩各有独立的重发入口。HTTP 和 WebSocket 的 401 现在先检查 `x-should-retry: false`。采样和压缩遇到明确禁止重试时，停止音频裁剪、自动压缩和重新采样。追加输入与压缩回退共用协议层额度分类，强会话要求也作为终态。见 `unauthorized_with_retry_disabled_skips_auth_recovery` 和 `context_overflow_respects_explicit_retry_suppression`。
+
+`codex-api` 在 HTTP 402、403、429 中仅将同时具有 `type=usage_limit_reached` 和 `code=spend_limit_reached` 的网关响应映射为支出上限。流内缺少有效 code 时识别 `insufficient_quota` 和 `usage_not_included` 类型，仍优先处理具体错误码。对应的 API 库测试和 Core 重试回归在本机通过，提交和真实服务验收状态见 [CORE-021](CORE-021-upstream-0180-merge-compatibility.md)。

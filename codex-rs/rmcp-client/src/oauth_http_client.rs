@@ -23,6 +23,8 @@ use http::header::USER_AGENT;
 use http::header::WWW_AUTHENTICATE;
 use oauth2::HttpRequest;
 use oauth2::HttpResponse;
+use oauth2::basic::BasicErrorResponse;
+use oauth2::basic::BasicErrorResponseType;
 use rmcp::model::ClientCapabilities;
 use rmcp::model::ConstString;
 use rmcp::model::DiscoverRequest;
@@ -46,7 +48,8 @@ use crate::auth_status::OAuthDiscoveryTimeout;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
 use crate::http_headers::is_reserved_mcp_header;
 use crate::utils::MCP_USER_AGENT;
-use crate::www_authenticate::discovery_challenge;
+use crate::www_authenticate::discovery_challenges;
+use crate::www_authenticate::probe_discovery_challenge;
 
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_OAUTH_HTTP_REDIRECTS: usize = 10;
@@ -62,7 +65,7 @@ tokio::task_local! {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum OAuthHttpClientAdapterError {
+pub(super) enum OAuthHttpClientAdapterError {
     #[error("unsupported OAuth HTTP redirect policy")]
     UnsupportedRedirectPolicy,
     #[error("OAuth HTTP request timed out")]
@@ -145,7 +148,7 @@ impl OAuthHttpClientAdapter {
             .headers()
             .get_all(WWW_AUTHENTICATE)
             .iter()
-            .filter_map(|value| discovery_challenge(value.to_str().ok()?, &self.resource_url))
+            .filter_map(|value| probe_discovery_challenge(value.to_str().ok()?, &self.resource_url))
             .collect::<Vec<_>>();
         if challenges.is_empty() {
             return Ok(None);
@@ -331,6 +334,9 @@ impl OAuthHttpClientAdapter {
         let mut request_url =
             Url::parse(&parts.uri.to_string()).map_err(oauth_http_client_error)?;
         let is_resource_origin = request_url.origin() == self.resource_url.origin();
+        let is_discovery = parts.method == Method::GET
+            && parts.headers.contains_key(HEADER_MCP_PROTOCOL_VERSION)
+            && is_resource_origin;
         let mut headers = if !is_resource_origin {
             HeaderMap::new()
         } else if is_challenge_probe {
@@ -403,6 +409,23 @@ impl OAuthHttpClientAdapter {
         };
         let mut redirects = 0;
         let (response, body) = loop {
+            // Redirects and an explicitly rejected scope retry both consume
+            // the original request's remaining deadline.
+            if !params.request_id.is_empty()
+                && let Some(deadline) = deadline
+            {
+                let remaining =
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(|| {
+                            oauth_http_client_error(OAuthHttpClientAdapterError::TimedOut)
+                        })?;
+                params.timeout_ms = Some(
+                    u64::try_from(remaining.as_millis())
+                        .unwrap_or(u64::MAX)
+                        .max(1),
+                );
+            }
             let request_id = NEXT_OAUTH_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
             params.request_id = format!("oauth-request-{request_id}");
             let (response, mut body_stream) = self
@@ -429,6 +452,16 @@ impl OAuthHttpClientAdapter {
             let Ok(status) = StatusCode::from_u16(response.status) else {
                 break (response, body);
             };
+            if status == StatusCode::BAD_REQUEST
+                && params.method == Method::POST.as_str()
+                && let Some(unscoped) = refresh_without_unsupported_scope(&params, &body)
+            {
+                params.body = Some(unscoped.into());
+                params
+                    .headers
+                    .retain(|header| !header.name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str()));
+                continue;
+            }
             if !follow_same_origin_redirects
                 || !matches!(
                     status,
@@ -475,19 +508,6 @@ impl OAuthHttpClientAdapter {
                 });
             }
             params.url = next_url.to_string();
-            if let Some(deadline) = deadline {
-                let remaining =
-                    deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or_else(|| {
-                            oauth_http_client_error(OAuthHttpClientAdapterError::TimedOut)
-                        })?;
-                params.timeout_ms = Some(
-                    u64::try_from(remaining.as_millis())
-                        .unwrap_or(u64::MAX)
-                        .max(1),
-                );
-            }
             request_url = next_url;
             redirects += 1;
         };
@@ -505,10 +525,41 @@ impl OAuthHttpClientAdapter {
         }
         let mut builder = oauth2::http::Response::builder().status(response.status);
         for header in response.headers {
-            builder = builder.header(header.name, header.value);
+            if is_discovery
+                && response.status == StatusCode::UNAUTHORIZED.as_u16()
+                && header.name.eq_ignore_ascii_case(WWW_AUTHENTICATE.as_str())
+            {
+                for value in discovery_challenges(&header.value, &request_url) {
+                    builder = builder.header(WWW_AUTHENTICATE, value);
+                }
+            } else {
+                builder = builder.header(header.name, header.value);
+            }
         }
         builder.body(body).map_err(oauth_http_client_error)
     }
+}
+
+// Salesforce rejects scoped refreshes (rust-sdk#1408). Retry only this explicit
+// refusal, never an ambiguous failure that might have rotated the refresh token.
+fn refresh_without_unsupported_scope(params: &HttpRequestParams, body: &[u8]) -> Option<Vec<u8>> {
+    let error = serde_json::from_slice::<BasicErrorResponse>(body).ok()?;
+    if error.error() != &BasicErrorResponseType::InvalidRequest
+        || !error
+            .error_description()?
+            .eq_ignore_ascii_case("scope parameter not supported")
+    {
+        return None;
+    }
+    // Keep the SDK's form encoding intact. A request without scope cannot retry.
+    let form = std::str::from_utf8(params.body.as_ref()?.as_ref()).ok()?;
+    let mut fields = form.split('&').collect::<Vec<_>>();
+    if !fields.contains(&"grant_type=refresh_token") {
+        return None;
+    }
+    let count = fields.len();
+    fields.retain(|field| !field.starts_with("scope="));
+    (fields.len() < count).then(|| fields.join("&").into_bytes())
 }
 
 fn oauth_redirect_policy(

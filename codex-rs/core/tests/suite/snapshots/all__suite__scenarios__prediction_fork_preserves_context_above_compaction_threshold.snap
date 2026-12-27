@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
-assertion_line: 3840
+assertion_line: 4303
 expression: "context_snapshot::format_request_history_snapshot(\"The parent finishes above the compaction threshold. Its prediction fork retains the parent's context and reminder, but neither compacts nor adds another reminder after a tool call.\",\n&requests, &ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: The parent finishes above the compaction threshold. Its prediction fork retains the parent's context and reminder, but neither compacts nor adds another reminder after a tool call.
@@ -17,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=1fa7e949195fa82f):
-        - namespace/functions; hash=859746e80a250f58
+00:additional_tools/developer (3; hash=89d0af3058275df5):
+        - namespace/functions; hash=22f010347fbffa0e
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -96,14 +96,13 @@ Settings:
     </environment_context>
 07:message/user:
     Prepare the release.
-08:configuration_update:reasoning={"effort":"low"}
 -- request 2 (turn) --
-09:message/assistant:
+08:message/assistant:
     The release is ready for validation.
-10:message/developer:
+09:message/developer:
     Your context window is nearly exhausted (only 0 tokens remaining) and will be automatically reset for yo... and history items will be persistent across windows. [hash=23016acc05795bc3]
-11:message/user:
+10:message/user:
     Suggest my next message.
 -- request 3 (turn) --
-12:function_call/functions.get_context_remaining:{}
-13:function_call_output:You have 0 tokens left before this context window is reset.
+11:function_call/functions.get_context_remaining:{}
+12:function_call_output:You have 0 tokens left before this context window is reset.

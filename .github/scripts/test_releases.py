@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -5,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -63,6 +65,52 @@ class VersionComparisonTest(unittest.TestCase):
 
     def test_invalid_release_version(self) -> None:
         self.assertRaises(ValueError, should_update_version, "0.123", "")
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (
+            Path(__file__).resolve().parents[1] / "workflows/rust-release.yml"
+        ).read_text()
+
+    def test_upstream_publication_jobs_are_repository_scoped(self):
+        for job in ("winget", "deploy-dev-website"):
+            with self.subTest(job=job):
+                header = self.workflow.split(f"\n  {job}:\n", 1)[1].split(
+                    "\n    runs-on:", 1
+                )[0]
+                self.assertIn("github.repository == 'openai/codex' &&", header)
+
+    def test_canary_uses_the_release_version_and_rejects_unreadable_input(self):
+        self.assertIn("/contents/AICODEX_VERSION?ref=latest-alpha-cli", self.workflow)
+        script = Path(__file__).with_name("releases.py")
+        for current, expected in (
+            ("0.2.15-alpha.1\n", "true"),
+            ("0.2.15-alpha.2\n", "false"),
+            ("0.2.15-alpha.10\n", "false"),
+            ("", None),
+            ('[workspace.package]\nversion = "0.2.11"\n', None),
+        ):
+            with self.subTest(current=current):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        script,
+                        "0.2.15-alpha.2",
+                        "--check-github",
+                        "canary",
+                    ],
+                    input=current,
+                    capture_output=True,
+                    text=True,
+                )
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
 
 
 class NpmAlphaTagTest(unittest.TestCase):
@@ -246,6 +294,15 @@ class DotSlashReleaseConfigTests(unittest.TestCase):
             [("dotslash-config.json", "aicodex", "macos-aarch64")],
         )
 
+    def test_provisioned_macos_uses_the_aicodex_launcher(self):
+        provisioned = self.configs["dotslash-provisioned-config.json"][
+            "codex-provisioned"
+        ]
+        for arch in ("aarch64", "x86_64"):
+            with self.subTest(arch=arch):
+                platform = provisioned["platforms"][f"macos-{arch}"]
+                self.assertEqual(platform["path"], "bin/aicodex")
+
     def test_missing_provisioned_cargo_asset_is_detected(self):
         for arch in ("aarch64", "x86_64"):
             with self.subTest(arch=arch):
@@ -261,6 +318,200 @@ class DotSlashReleaseConfigTests(unittest.TestCase):
                         )
                     ],
                 )
+
+
+@unittest.skipUnless(os.name == "posix", "Exercises the macOS Bash release step")
+class MacDmgVerificationTests(unittest.TestCase):
+    def test_verification_never_writes_to_the_mounted_dmg(self):
+        repo = Path(__file__).resolve().parents[2]
+        script = repo / ".github/scripts/macos-signing/actions/verify/artifacts.sh"
+        # Stand in for macOS tooling and a read-only hdiutil mount. The signed
+        # artifact download and the raw zstd output both lose execute bits.
+        fixture = r"""
+            set -euo pipefail
+            mkdir -p "dist/$TARGET" signed-binaries signed-dmg
+            touch signed-binaries/aicodex "signed-dmg/aicodex-$TARGET.dmg"
+            git() { echo fixture; }
+            zstd() { echo fixture; }
+            python3() { cat >/dev/null; }
+            plutil() { :; }
+            xcrun() { :; }
+            lipo() { [[ -x "$1" || "$1" == *.dylib ]]; }
+            codesign() {
+                if [[ "$1" == --verify ]]; then echo "$4"; fi
+            }
+            tar() {
+                local root="$4" voice="$4/codex-resources/voice"
+                mkdir -p "$root/bin" "$root/codex-path" "$voice/lib" "$voice/bin"
+                touch "$root/codex-package.json" "$voice/manifest.json"
+                touch "$voice/lib/libgstreamer-1.0.0.dylib" "$root/codex-path/rg"
+                touch "$root/bin/"{aicodex,codex-code-mode-host,codex-exec-server}
+                touch "$root/aicodex-$TARGET"
+                printf '#!/bin/sh\necho fixture\n' > "$voice/bin/codex-voice-host"
+                command chmod +x "$root/bin/"* "$root/aicodex-$TARGET" "$voice/bin/"*
+            }
+            hdiutil() {
+                if [[ "$1" == attach ]]; then
+                    [[ "$4" == -readonly ]]
+                    cp -R "$package_dir/." "$mount_dir/"
+                    ln -s bin/aicodex "$mount_dir/aicodex"
+                    command chmod "$MOUNT_MODE" "$mount_dir/bin/aicodex"
+                fi
+            }
+            chmod() {
+                [[ "$2" != "$RUNNER_TEMP/"*"-dmg-mount-"* ]] || return 30
+                command chmod "$@"
+            }
+            source "$1"
+        """
+        target = "aarch64-apple-darwin"
+        for mode in ("0755", "0644"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ["bash", "-c", fixture, "fixture", str(script)],
+                    cwd=tmp,
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "GITHUB_WORKSPACE": str(repo),
+                        "RUNNER_TEMP": tmp,
+                        "TARGET": target,
+                        "BINARIES": "aicodex",
+                        "BUNDLE": "primary",
+                        "VERIFY_DMG": "true",
+                        "MOUNT_MODE": mode,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if mode == "0755":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"/aicodex-dmg-mount-{target}/aicodex", result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("not executable", result.stderr)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("zstd"), "Needs Bash and zstd")
+class ReleasePackageTests(unittest.TestCase):
+    def test_tag_version_and_aicodex_entrypoint_survive_packaging(self):
+        repo = Path(__file__).resolve().parents[2]
+        target = "aarch64-apple-darwin"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("aicodex", "codex-code-mode-host", "codex-exec-server", "rg"):
+                (root / name).write_bytes(name.encode())
+                (root / name).chmod(0o755)
+            subprocess.run(
+                [
+                    "bash",
+                    str(repo / ".github/scripts/build-codex-package-archive.sh"),
+                    "--target",
+                    target,
+                    "--bundle",
+                    "primary",
+                    "--entrypoint-dir",
+                    tmp,
+                    "--archive-dir",
+                    tmp,
+                    "--rg-bin",
+                    str(root / "rg"),
+                ],
+                cwd=root,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "CODEX_REPO_ROOT": str(repo),
+                    "GITHUB_WORKSPACE": str(repo),
+                    "RUNNER_TEMP": tmp,
+                    "GITHUB_REF_TYPE": "tag",
+                    "GITHUB_REF_NAME": "rust-v1.2.3-beta.4",
+                },
+                capture_output=True,
+                check=True,
+            )
+            with tarfile.open(root / f"codex-package-{target}.tar.gz") as archive:
+                metadata = json.load(archive.extractfile("codex-package.json"))
+                self.assertEqual(metadata["version"], "1.2.3-beta.4")
+                self.assertEqual(metadata["entrypoint"], "bin/aicodex")
+                self.assertEqual(archive.extractfile("bin/aicodex").read(), b"aicodex")
+
+
+@unittest.skipUnless(os.name == "posix", "Exercises the macOS Bash release step")
+class MacVoiceBuildTests(unittest.TestCase):
+    def run_build(self, diagnostic, first=1, second=0, *, retry=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "log").write_text(diagnostic)
+            (root / "bazel").write_text(
+                '#!/bin/sh\necho "$*" >> "$TMPDIR/calls"\n'
+                'cat "$TMPDIR/log" >&2\n'
+                f'if [ -f "$TMPDIR/first" ]; then exit {second}; fi\n'
+                f'touch "$TMPDIR/first"\nexit {first}\n'
+            )
+            (root / "sleep").write_text('#!/bin/sh\necho "$1" >> "$TMPDIR/delay"\n')
+            for name in ("bazel", "sleep"):
+                (root / name).chmod(0o755)
+            result = subprocess.run(
+                ["bash", ".github/scripts/build-macos-voice.sh"],
+                cwd=Path(__file__).resolve().parents[2],
+                env={"PATH": f"{tmp}:{os.environ['PATH']}", "TMPDIR": tmp},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                result.returncode, second if retry else first, result.stderr
+            )
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(len(calls), 2 if retry else 1)
+            self.assertEqual(
+                calls[0].split()[-2:],
+                [
+                    "//codex-rs/voice-host:codex-voice-host",
+                    "//third_party/voice:native_runtime",
+                ],
+            )
+            if retry:
+                self.assertEqual(calls[0], calls[1])
+                self.assertIn(int((root / "delay").read_text()), range(30, 61))
+            else:
+                self.assertFalse((root / "delay").exists())
+            self.assertFalse(list(root.glob("macos-voice.*")))
+
+    def fetch_error(self, reason, context=""):
+        cause = (
+            "java.io.IOException: Error downloading [https://github.com/org/dep/archive/v1.tar.gz] "
+            f"to /tmp/dep/v1.tar.gz: {reason}"
+        )
+        return (
+            "ERROR: /repo/http.bzl:203:45: An error occurred during the fetch of repository 'dep+':\n"
+            f"Error in download_and_extract: {cause}\n"
+            f"ERROR: no such package '@@dep+//': {cause}\n"
+            f"ERROR: /consumer/BUILD:25:10: no such package '@@dep+//': {cause}{context}\n"
+            "ERROR: /voice/BUILD.bazel:1:2: Analysis failed\n"
+            "ERROR: Analysis of target '//third_party/voice:native_runtime' failed; "
+            "build aborted: Analysis failed\n"
+            "ERROR: Build did NOT complete successfully\n"
+        )
+
+    def test_one_retry_for_network_fetch_only(self):
+        self.run_build(self.fetch_error("Unknown host: github.com"), retry=True)
+        timeout = self.fetch_error("java.net.SocketTimeoutException: Read timed out")
+        self.run_build(timeout, second=1, retry=True)
+        for status in (0, 8, 130, 143):
+            self.run_build(timeout, first=status)
+        self.run_build(timeout + "ERROR: Compiling Rust failed\n")
+        self.run_build(timeout.replace("Error in download_and_extract:", "WARNING:"))
+        self.run_build(timeout.replace("https://github.com/", "https://example.org/"))
+        for reason in ("Checksum mismatch", "GET returned 403 Forbidden"):
+            self.run_build(self.fetch_error(reason))
+
+    def test_explicit_dependency_context_only_on_missing_packages(self):
+        reason = "Unknown host: github.com"
+        context = " and referenced by '//third_party/voice:native_runtime'"
+        self.run_build(self.fetch_error(reason, context), retry=True)
+        self.run_build(self.fetch_error(reason, context + ": other failure"))
+        self.run_build(self.fetch_error(reason + context))
 
 
 class StablePublicationTests(unittest.TestCase):
@@ -410,6 +661,193 @@ class StablePublicationTests(unittest.TestCase):
             self.assertTrue(
                 r2.should_update_channel("endpoint", "0.99.9-alpha.1", "prerelease")
             )
+
+
+class R2DownloadTests(unittest.TestCase):
+    def test_metadata_and_assets_use_the_repository_that_published_the_tag(self):
+        metadata = json.dumps(
+            [
+                {
+                    "name": "aicodex",
+                    "size": 2,
+                    "state": "uploaded",
+                    "digest": "sha256:" + hashlib.sha256(b"ok").hexdigest(),
+                }
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.dict(os.environ, GITHUB_REPOSITORY="example/aicodex"),
+            patch.object(r2, "run_command", return_value=metadata) as run,
+        ):
+            directory = Path(tmpdir)
+            assets = r2.get_release_metadata("rust-v0.2.15", directory, "assets")
+            assets[0].path.write_bytes(b"ok")
+            r2.download_assets("rust-v0.2.15", directory, assets)
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                args = call.args[0]
+                self.assertEqual(args[args.index("--repo") + 1], "example/aicodex")
+
+    def test_retries_only_missing_or_short_downloads(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            files = [directory / name for name in ("complete", "partial", "missing")]
+            digest = hashlib.sha256(b"ok").hexdigest()
+            assets = [r2.ReleaseAsset(path, 2, digest) for path in files]
+
+            def download(args):
+                if "--clobber" not in args:
+                    files[0].write_bytes(b"ok")
+                    files[1].write_bytes(b"o")
+                    raise subprocess.CalledProcessError(
+                        1, args, stderr="unexpected EOF\n"
+                    )
+                self.assertEqual(
+                    args[-4:], ["--pattern", "partial", "--pattern", "missing"]
+                )
+                self.assertNotIn("complete", args)
+                for path in files[1:]:
+                    path.write_bytes(b"ok")
+
+            with (
+                patch.object(r2, "run_command", side_effect=download),
+                patch.object(r2.time, "sleep") as sleep,
+            ):
+                r2.download_assets("rust-v0.1.0", directory, assets)
+            sleep.assert_called_once()
+            for asset in assets:
+                r2.validate_asset(asset)
+
+    def test_retries_are_bounded_and_require_a_reported_transient_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            asset = r2.ReleaseAsset(directory / "asset", 1, "0" * 64)
+            reason = "read: connection reset by peer"
+            reset = f"read tcp 192.0.2.1:45678->192.0.2.2:443: {reason}"
+            ipv6_reset = f"read tcp [2001:db8::1]:45678->[2001:db8::2]:443: {reason}\n"
+            get = 'Get "https://example.com/asset": '
+            broken = "net/http: HTTP/1.x transport connection broken: "
+            stream = "stream error: stream ID 87; PROTOCOL_ERROR; received from peer"
+            status = "HTTP 503: Service unavailable (url)"
+            for code, message, attempts in [
+                (1, "HTTP 500 (url)", 3),
+                (1, "HTTP 502: Server Error (url)", 3),
+                (1, f"{status}\nretry later\n", 3),
+                (1, f"{status}\nHTTP Error 503. The service is unavailable.", 3),
+                (1, f"{status}\nHTTP Error 403. Forbidden", 1),
+                (1, f"{status}\nHTTP/1.1 403 Forbidden", 1),
+                (1, f"{status}\nHTTP/2 403", 1),
+                (1, f"{status}\nHTTP/2 502", 3),
+                (1, f"{status}\nHTTP 429 Too Many Requests", 1),
+                (1, f"{status}\nHTTP 429. Too Many Requests", 1),
+                (1, f"{status}\nHTTP Error 429.", 1),
+                (1, f"{status}\nHTTP/2.0 429 Too Many Requests", 1),
+                (1, "HTTP/1.1 503 Service Unavailable", 1),
+                (1, "HTTP Error 503.", 1),
+                (1, f"{status}\nHTTP 503 Service Unavailable", 3),
+                (1, f"{status}\nHTTP 502 Bad Gateway", 3),
+                (1, "HTTP 503: HTTP/2 429 Too Many Requests", 1),
+                (1, f"{status}\nHTTP/1.1\t429 Too Many Requests", 1),
+                (1, "HTTP 503: HTTP 200 OK is required; retry later", 3),
+                (1, f"{status}\nExpected HTTP 200, got HTTP 429", 1),
+                (1, f"{status}\nUpstream returned HTTP 403 (forbidden)", 1),
+                (1, f"{status}\nHTTP 502, then HTTP Error 403.", 1),
+                (1, f"{status}\nHTTP 502 (HTTP/2 429)", 1),
+                (1, "HTTP 503: Upstream returned HTTP 502", 3),
+                (1, f"{status}\nNotHTTP 403 and HTTP 4030", 3),
+                (1, f"{status}\nHTTP 502\nHTTP 403", 1),
+                (1, f"{status}\nHTTP 502\ncontext canceled", 1),
+                (1, "HTTP 504: Gateway Timeout", 3),
+                (1, "non-200 OK status code: 503 Service Unavailable", 3),
+                (1, "unexpected EOF", 3),
+                (1, reset, 3),
+                (1, ipv6_reset, 3),
+                (1, get + "EOF", 3),
+                (1, get + "unexpected EOF", 3),
+                (1, get + broken + "unexpected EOF", 3),
+                (1, get + broken + reset, 3),
+                (1, get + broken + "EOF", 1),
+                (1, get + broken + reset + "\nHTTP 403", 1),
+                (1, get + broken + "context canceled", 1),
+                (1, get + reset, 3),
+                (1, stream, 3),
+                (1, get + "context canceled", 1),
+                (1, 'Post "https://example.com/asset": EOF', 1),
+                (1, f"{get}EOF\nHTTP 403: Forbidden", 1),
+                (1, stream.replace("PROTOCOL_ERROR", "CANCEL"), 1),
+                (1, f"{stream}\ncontext canceled", 1),
+                (1, f"{status}\n{stream}", 1),
+                (1, f"{status}\n{get}{reset}", 1),
+                (1, f"{status}\n{get}context canceled", 1),
+                (1, f"{status}\nEOF", 1),
+                (1, "connection reset by peer", 1),
+                (1, reset.replace("connection reset by peer", "i/o timeout"), 1),
+                (1, f"HTTP 403: Forbidden\n{reset}", 1),
+                (1, f"HTTP 503: Unavailable\n{reset}", 1),
+                (1, f"{reset}\ncontext canceled", 1),
+                (2, reset, 1),
+                (1, "non-200 OK status code: 403 Forbidden", 1),
+                (1, "non-200 OK status code: 501 Not Implemented", 1),
+                (1, "error: non-200 OK status code: 503 Service Unavailable", 1),
+                (1, "non-200 OK status code: 5030", 1),
+                (1, "HTTP 403: Forbidden (url)\nUpstream returned HTTP 503", 1),
+                (1, "HTTP 503: Unavailable\nHTTP 403: Forbidden", 1),
+                (1, "HTTP 503: Unavailable\nnon-200 OK status code: 403 Forbidden", 1),
+                (1, "non-200 OK status code: 503 Service Unavailable\nHTTP 403", 1),
+                (1, "HTTP 503: Unavailable\ncontext canceled", 1),
+                (1, "EOF", 1),
+                (1, "unexpected EOF\nHTTP 403: Forbidden", 1),
+                (1, "no assets match the file pattern", 1),
+                (2, "HTTP 502: Server Error (url)", 1),
+                (2, "unexpected EOF", 1),
+            ]:
+                error = subprocess.CalledProcessError(code, "gh", stderr=message)
+                with (
+                    self.subTest(code=code, message=message),
+                    patch.object(r2, "run_command", side_effect=error) as download,
+                    patch.object(r2.time, "sleep") as sleep,
+                ):
+                    with self.assertRaises(r2.PublishError):
+                        r2.download_assets("rust-v0.1.0", directory, [asset])
+                    self.assertEqual(download.call_count, attempts)
+                    self.assertEqual(sleep.call_count, attempts - 1)
+
+    def test_complete_download_can_end_with_unexpected_eof(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            digest = hashlib.sha256(b"ok").hexdigest()
+            assets = [
+                r2.ReleaseAsset(directory / name, 2, digest) for name in ("a", "b")
+            ]
+
+            def download(args):
+                if command.call_count == 1:
+                    assets[0].path.write_bytes(b"ok")
+                elif command.call_count == 3:
+                    assets[1].path.write_bytes(b"ok")
+                raise subprocess.CalledProcessError(1, args, stderr="unexpected EOF")
+
+            with (
+                patch.object(r2, "run_command", side_effect=download) as command,
+                patch.object(r2.time, "sleep") as sleep,
+            ):
+                r2.download_assets("rust-v0.1.0", directory, assets)
+            self.assertEqual(command.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_failed_download_with_a_bad_digest_is_terminal(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            asset = r2.ReleaseAsset(
+                directory / "asset", 2, hashlib.sha256(b"ok").hexdigest()
+            )
+            asset.path.write_bytes(b"no")
+            error = subprocess.CalledProcessError(1, "gh", stderr="unexpected EOF")
+            with patch.object(r2, "run_command", side_effect=error) as download:
+                with self.assertRaisesRegex(r2.PublishError, "GitHub asset mismatch"):
+                    r2.download_assets("rust-v0.1.0", directory, [asset])
+                download.assert_called_once()
 
 
 if __name__ == "__main__":

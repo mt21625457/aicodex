@@ -115,6 +115,7 @@ fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
             cwd: Some(std::env::current_dir().expect("current dir")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Disabled,
+            rollout_image_mode: codex_rollout::RolloutImageMode::Inline,
         },
     }
 }

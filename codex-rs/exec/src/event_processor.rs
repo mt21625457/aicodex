@@ -7,6 +7,7 @@ use codex_app_server_protocol::ServerNotification;
 use codex_core::config::Config;
 use codex_exec_server::BoundOutput;
 use codex_protocol::protocol::SessionConfiguredEvent;
+use codex_protocol::protocol::TokenUsage;
 use codex_utils_path_uri::PathUri;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,9 @@ pub(crate) trait EventProcessor {
     );
 
     fn print_thread_started(&mut self, thread_id: &str);
+
+    /// Seed per-turn accounting before the first turn of a resumed or forked thread.
+    fn set_usage_baseline(&mut self, _total: TokenUsage) {}
 
     /// Handle a single typed app-server notification emitted by the agent.
     fn process_server_notification(&mut self, notification: ServerNotification) -> CodexStatus;

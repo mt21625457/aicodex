@@ -80,6 +80,7 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
         ApiError::ResponseIncomplete(_) => "incomplete response".to_string(),
         ApiError::ContextWindowExceeded => "context window exceeded".to_string(),
         ApiError::SpendLimitExceeded(_) | ApiError::QuotaExceeded => "quota exceeded".to_string(),
+        ApiError::GatewaySpendLimitExceeded { .. } => "gateway spend limit exceeded".to_string(),
         ApiError::UsageNotIncluded => "usage not included".to_string(),
         ApiError::SessionBudgetExceeded => "session budget exceeded".to_string(),
         ApiError::Retryable { .. } => "retryable error".to_string(),
@@ -87,6 +88,7 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
         ApiError::RateLimit(_) => "rate limit".to_string(),
         ApiError::ModelNotFound { .. } => "model not found".to_string(),
         ApiError::AccessProgramNotEnabled { .. } => "access program not enabled".to_string(),
+        ApiError::StrongSessionRequired { .. } => "stronger sign-in required".to_string(),
         ApiError::ContentPolicyViolation { .. } => "content policy violation".to_string(),
         ApiError::InvalidRequest { .. }
         | ApiError::InvalidAudioInput { .. }
@@ -187,6 +189,12 @@ mod tests {
                 retry_after: None,
             }),
             "rate limit exceeded"
+        );
+        assert_eq!(
+            telemetry_api_error_message(&ApiError::GatewaySpendLimitExceeded {
+                message: "private budget guidance".to_string(),
+            }),
+            "gateway spend limit exceeded"
         );
     }
 

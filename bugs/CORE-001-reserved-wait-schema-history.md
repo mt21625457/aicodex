@@ -134,3 +134,13 @@ Responses API 的 319 项单元测试和 40 项集成测试通过，包含 SSE �
 模型目录覆盖内置工具描述时也要保留等待参数的公开类型。仅修正已知保留名称和参数的旧 `integer` 声明，保留第三方命名空间和未知 schema。失败后的完成事件不再发布暂存内容。HTTP 400 的历史压缩兼容只处理无结构化原因的两种消息格式，流内参数拒绝和结构化错误保持终态。见 [CORE-002](CORE-002-compaction-recovery-budget.md)。
 
 在 `codex-rs` 下执行 `cargo test --locked --offline -p codex-core --lib wait_` 和 `cargo test --locked --offline -p codex-core --lib client_`，分别通过 61 和 45 项。macOS ARM64 调试构件通过 CLI 新会话、连续两次恢复和 App Server 重启恢复。回环服务捕获的两代旧等待声明在出站请求中均为 `number`，派生 ID 稳定，原始历史行逐字节不变，用户输入和工具结果留存。HTTP 200 SSE 流内 `invalid_request_error` 后再送完成帧，CLI 和 App Server 都只请求一次并保留错误原因，后者返回 `badRequest`。所有会话均为合成数据。合并提交和其他验收见 [CORE-012](CORE-012-upstream-0177-merge-compatibility.md)。
+
+## 0.180.0 合并回归
+
+[CORE-021](CORE-021-upstream-0180-merge-compatibility.md) 在 macOS ARM64 上用调试版 CLI 和独立 App Server 分别验收。合并初次验收的构件 SHA-256 前 12 位分别为 `32d3c6231b82` 和 `1097561ec5c8`。两者都在隔离目录内，通过回环 SSE 服务核对新会话和同一合成历史的连续两次重启恢复。新声明为 `number`，两代保留命名空间的旧 `integer` 在出站副本中修复为 `number`，原有正确声明 ID 未改变，修复项的派生 ID 跨恢复稳定。旧历史前缀逐字节保留，工具参数 `180000.0` 和工具结果仍在。
+
+HTTP 200 流内返回 `invalid_request_error` 后继续发送助手消息和完成帧，两个入口均只发出一次请求。CLI 保留原错误并以 1 退出，App Server 返回 `badRequest`、`willRetry=false` 和失败状态。证据仅涉及本地模拟服务。
+
+合并复审时增加了旧版 `LocalShellCall` 仅有条目 ID、没有 `call_id` 的合成记录。原配对逻辑忽略了这类调用，发送时再移除条目 ID 会丢失结果关联。`core/src/context_manager/normalize.rs` 现在优先使用显式调用 ID，缺失时才在请求副本中补入旧条目 ID。历史截断按同一规则成对处理。执行 `cargo test --locked --offline -p codex-core --lib local_shell` 可检查两种 ID、截断和中断恢复。
+
+复审重编的 CLI 和独立 App Server 在验收时的 SHA-256 前 12 位分别为 `a03184a21b72` 和 `5b874e114a98`。两者各发出 4 个回环请求，分别覆盖新会话、两次重启恢复和流内错误。上述声明、派生 ID、历史字节前缀和终态断言再次通过。两次恢复的实际出站请求均保留了旧 shell 调用和匹配的输出。

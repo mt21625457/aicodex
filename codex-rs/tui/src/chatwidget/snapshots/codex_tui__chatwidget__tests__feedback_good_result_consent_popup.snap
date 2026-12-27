@@ -5,9 +5,11 @@ expression: popup
       Include logs and session history?
 › As
       Saving a ZIP does not submit feedback to OpenAI.
-  GP  Files may contain prompts, commands, and tool output:
+  GP  Logs may include other TUI sessions active in the past 72 hours.
+      Files may contain prompts, commands, and tool output:
         • codex-logs.log
         • client-logs.txt (if available)
+        • tui-logs.txt (if available)
         • codex-doctor-report.json
         • codex-apps-tools-cache.json (if available)
         • codex-app-directory-cache.json (if available)

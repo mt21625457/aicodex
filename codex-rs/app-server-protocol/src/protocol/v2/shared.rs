@@ -84,6 +84,7 @@ pub enum CodexErrorInfo {
     ApiKeySpendLimitExceeded,
     ProjectSpendLimitExceeded,
     OrganizationSpendLimitExceeded,
+    GatewaySpendLimitExceeded,
     RateLimitExceeded,
     FlexUnavailable,
     ServerOverloaded,
@@ -175,6 +176,9 @@ impl From<CoreCodexErrorInfo> for CodexErrorInfo {
             }
             CoreCodexErrorInfo::OrganizationSpendLimitExceeded => {
                 CodexErrorInfo::OrganizationSpendLimitExceeded
+            }
+            CoreCodexErrorInfo::GatewaySpendLimitExceeded => {
+                CodexErrorInfo::GatewaySpendLimitExceeded
             }
             CoreCodexErrorInfo::UsageLimitExceeded => CodexErrorInfo::UsageLimitExceeded,
             CoreCodexErrorInfo::RateLimitExceeded => CodexErrorInfo::RateLimitExceeded,

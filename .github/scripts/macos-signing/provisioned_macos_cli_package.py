@@ -116,6 +116,38 @@ def entitlements(configuration: ProfileConfiguration):
     }
 
 
+def check_voice_entrypoint(package: Path, *, provisioned: bool) -> None:
+    manifest = package / "codex-resources/voice/manifest.json"
+    if not manifest.exists():
+        return
+    hashes = json.loads(manifest.read_text())["sha256"]
+    paths = ["bin/aicodex"]
+    if provisioned:
+        paths.append(EXECUTABLE.as_posix())
+    for relative in paths:
+        with (package / relative).open("rb") as source:
+            if (
+                hashes.get(relative)
+                != hashlib.file_digest(source, "sha256").hexdigest()
+            ):
+                raise ValueError(f"Voice manifest does not match {relative}")
+
+
+def record_signed_voice_entrypoint(package: Path) -> None:
+    # Provisioning replaces the original entrypoint with a launcher and signs
+    # the relocated binary. Keep the voice runtime and helper hashes intact.
+    path = package / "codex-resources/voice/manifest.json"
+    if not path.exists():
+        return
+    manifest = json.loads(path.read_text())
+    for relative in ("bin/aicodex", EXECUTABLE.as_posix()):
+        with (package / relative).open("rb") as source:
+            manifest["sha256"][relative] = hashlib.file_digest(
+                source, "sha256"
+            ).hexdigest()
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
 def prepare(package, reports, configuration: ProfileConfiguration):
     load_profile(configuration)
     metadata = json.loads((package / "codex-package.json").read_text())
@@ -130,6 +162,7 @@ def prepare(package, reports, configuration: ProfileConfiguration):
         path = package / relative
         if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"Expected a regular executable: {relative}")
+    check_voice_entrypoint(package, provisioned=False)
     # Refuse to overwrite a previously prepared or signed bundle.
     (package / EXECUTABLE).parent.mkdir(parents=True, exist_ok=False)
     (package / "bin/aicodex").rename(package / EXECUTABLE)
@@ -173,6 +206,7 @@ def verify(package, reports, expected_target, configuration: ProfileConfiguratio
         raise ValueError("Embedded profile differs from the reviewed profile")
     if (package / "bin/aicodex").read_text() != LAUNCHER:
         raise ValueError("Unexpected CLI launcher")
+    check_voice_entrypoint(package, provisioned=True)
     metadata = json.loads((package / "codex-package.json").read_text())
     if metadata["target"] != expected_target:
         raise ValueError(

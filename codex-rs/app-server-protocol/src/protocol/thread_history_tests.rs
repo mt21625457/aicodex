@@ -8,6 +8,7 @@ use crate::protocol::v2::AsyncUserInputQuestion;
 use crate::protocol::v2::CommandAction;
 use crate::protocol::v2::CommandExecutionSource;
 use crate::protocol::v2::FileUpdateChange;
+use crate::protocol::v2::MessageFileEnvironment;
 use crate::protocol::v2::PatchApplyStatus;
 use crate::protocol::v2::PatchChangeKind;
 use crate::protocol::v2::WebSearchAction;
@@ -17,6 +18,8 @@ use codex_extension_items::sleep::SleepItem as CoreSleepItem;
 use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::CommandExecutionItem as CoreCommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::EnteredReviewModeItem as CoreEnteredReviewModeItem;
@@ -61,10 +64,13 @@ use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
 use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
+use codex_protocol::user_input::ByteRange;
+use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_rollout::CompactedItem;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::test_path_buf;
+use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -109,6 +115,20 @@ fn indexed_sleep_item(id: &str, duration_ms: u64) -> ThreadItemPayload {
         id: id.to_string(),
         duration_ms,
     })
+}
+
+fn raw_exec_output(call_id: &str, text: &str) -> RolloutItem {
+    RolloutItem::ResponseItem(
+        ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: Some(call_id.into()),
+            name: Some("exec_command".into()),
+            namespace: None,
+            output: FunctionCallOutputPayload::from_text(text.into()),
+            internal_chat_message_metadata_passthrough: None,
+        }
+        .into(),
+    )
 }
 
 #[test]
@@ -233,6 +253,34 @@ fn response_item_exec_command_rebuilds_command_execution_item() {
 }
 
 #[test]
+fn raw_command_history_redacts_command_and_actions() {
+    let mut builder = ThreadHistoryBuilder::new();
+    builder.handle_event(&turn_started("turn-1"));
+    builder.handle_exec_command_function_call(
+        "exec-1",
+        r#"{"cmd":"git -c 'http.extraHeader=Authorization: Bearer example_synthetic_bearer_token_123456' push"}"#,
+        Some("turn-1"),
+    );
+    let turns = builder.finish();
+    let ThreadItemPayload::CommandExecution {
+        command,
+        command_actions,
+        ..
+    } = &turns[0].items[0].payload
+    else {
+        panic!("expected command execution");
+    };
+    let expected = "git -c 'http.extraHeader=Authorization: Bearer [REDACTED_SECRET]' push";
+    assert_eq!(command, expected);
+    assert_eq!(
+        command_actions,
+        &[CommandAction::Unknown {
+            command: expected.into()
+        }]
+    );
+}
+
+#[test]
 fn exec_command_history_keeps_assistant_command_final_order() {
     let items = vec![
         RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
@@ -244,6 +292,7 @@ fn exec_command_history_keeps_assistant_command_final_order() {
             ..Default::default()
         })),
         RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+            file_environment: None,
             moderation: None,
             message: "I'll check.".into(),
             phase: None,
@@ -277,6 +326,7 @@ fn exec_command_history_keeps_assistant_command_final_order() {
             .into(),
         ),
         RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+            file_environment: None,
             moderation: None,
             message: "Done.".into(),
             phase: None,
@@ -339,6 +389,7 @@ fn late_exec_output_updates_command_without_moving_it() {
             .into(),
         ),
         RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+            file_environment: None,
             moderation: None,
             message: "Done.".into(),
             phase: None,
@@ -457,6 +508,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::AgentReasoning(AgentReasoningEvent {
             text: "thinking".into(),
@@ -472,6 +524,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -517,6 +570,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             transcript_metadata: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
     assert_eq!(
@@ -556,6 +610,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             transcript_metadata: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
 }
@@ -667,6 +722,30 @@ fn review_mode_items_replay_without_turn_started() {
             },
         ]
     );
+}
+
+#[test]
+fn legacy_history_preserves_text_elements_on_blank_messages() {
+    let element = TextElement::new(ByteRange { start: 0, end: 0 }, Some("selection".into()));
+    for message in ["", " \t"] {
+        let turns = build_turns_from_rollout_items(&[RolloutItem::EventMsg(
+            EventMsg::UserMessage(UserMessageEvent {
+                message: message.into(),
+                text_elements: vec![element.clone()],
+                ..Default::default()
+            }),
+        )]);
+        let ThreadItemPayload::UserMessage { content, .. } = &turns[0].items[0].payload else {
+            panic!("expected a user message");
+        };
+        assert_eq!(
+            content,
+            &[UserInput::Text {
+                text: message.into(),
+                text_elements: vec![element.clone().into()],
+            }]
+        );
+    }
 }
 
 #[test]
@@ -884,10 +963,63 @@ fn rebuilds_sleep_item_from_persisted_completion() {
 }
 
 #[test]
+fn live_metadata_keeps_order_without_duplicating_replay_content_after_reset() {
+    let mut live = ThreadHistoryBuilder::for_live_transcript_metadata();
+    for turn_id in ["first", "second"] {
+        let mut full = ThreadHistoryBuilder::new();
+        for event in [
+            turn_started(turn_id),
+            user_message("prompt"),
+            EventMsg::AgentReasoning(AgentReasoningEvent {
+                text: "first".into(),
+            }),
+            EventMsg::AgentReasoning(AgentReasoningEvent {
+                text: "second".into(),
+            }),
+            EventMsg::AgentMessage(AgentMessageEvent {
+                moderation: None,
+                message: "reply".repeat(1000),
+                questions: None,
+                phase: None,
+                memory_citation: None,
+                delivery: None,
+                file_environment: None,
+            }),
+        ] {
+            full.handle_event(&event);
+            live.handle_event(&event);
+        }
+        let replay = full.finish().pop().unwrap();
+        let snapshot = live.active_turn_snapshot().unwrap();
+        assert_eq!(snapshot.items.len(), 3);
+        for item in &replay.items {
+            assert_eq!(
+                live.item_transcript_metadata(turn_id, item.id()),
+                item.transcript_metadata()
+            );
+        }
+        assert!(
+            matches!(&snapshot.items[0].payload, ThreadItemPayload::UserMessage { content, .. } if content.is_empty())
+        );
+        assert!(
+            matches!(&snapshot.items[1].payload, ThreadItemPayload::Reasoning { summary, .. } if summary.is_empty())
+        );
+        assert!(
+            matches!(&snapshot.items[2].payload, ThreadItemPayload::AgentMessage { text, .. } if text.capacity() == 0)
+        );
+        assert!(
+            matches!(&replay.items[2].payload, ThreadItemPayload::AgentMessage { text, .. } if text.len() == 5000)
+        );
+        live.reset();
+    }
+}
+
+#[test]
 fn last_metadata_skips_metadata_less_duplicate_before_and_after_indexing() {
     let mut builder = ThreadHistoryBuilder::new();
     builder.ensure_turn().id = "turn-1".into();
     builder.handle_event(&EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
         moderation: None,
         message: "original".into(),
         questions: None,
@@ -973,7 +1105,7 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
                     status: "completed".to_string(),
                     revised_prompt: Some("A blue square".to_string()),
                     image: GeneratedImageRef::Inline {
-                        result: "cG5n".to_string(),
+                        result: Arc::from("cG5n"),
                     },
                     transparent_background: Some(true),
                     failure: None,
@@ -1007,7 +1139,7 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
             status: "completed".to_string(),
             revised_prompt: Some("A blue square".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "cG5n".to_string(),
+                result: Arc::from("cG5n"),
             },
             transparent_background: Some(true),
             failure: None,
@@ -1037,6 +1169,7 @@ fn preserves_command_plugin_id_and_redacts_secrets_across_legacy_upsert() {
     let command_item = CoreTurnItem::CommandExecution(CoreCommandExecutionItem {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: Some("launch-environment".into()),
         id: "exec-1".to_string(),
         plugin_id: Some("sample@openai-curated".to_string()),
         script_path: Some("scripts/run.py".to_string()),
@@ -1106,6 +1239,7 @@ fn preserves_command_plugin_id_and_redacts_secrets_across_legacy_upsert() {
         [&ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "exec-1".to_string(),
             plugin_id: Some("sample@openai-curated".to_string()),
             script_path: Some("scripts/run.py".to_string()),
@@ -1125,7 +1259,22 @@ fn preserves_command_plugin_id_and_redacts_secrets_across_legacy_upsert() {
             transcript_metadata: None,
         }]
     );
-    let turns = build_turns_from_rollout_items(&items);
+    let late_output = raw_exec_output("exec-1", "Output:\ntruncated");
+    let mut started = items[..2].to_vec();
+    started.push(late_output.clone());
+    let fallback = build_turns_from_rollout_items(&started);
+    assert!(matches!(
+        &fallback[0].items[0].payload,
+        ThreadItemPayload::CommandExecution {
+            plugin_id: Some(plugin),
+            script_path: Some(script),
+            aggregated_output: Some(output),
+            ..
+        } if plugin == "sample@openai-curated" && script == "scripts/run.py" && output == "truncated"
+    ));
+    let mut completed = items;
+    completed.push(late_output);
+    let turns = build_turns_from_rollout_items(&completed);
 
     assert_eq!(turns.len(), 1);
     assert_eq!(
@@ -1133,6 +1282,7 @@ fn preserves_command_plugin_id_and_redacts_secrets_across_legacy_upsert() {
         [&ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: Some("launch-environment".into()),
             id: "exec-1".to_string(),
             plugin_id: Some("sample@openai-curated".to_string()),
             script_path: Some("scripts/run.py".to_string()),
@@ -1205,7 +1355,7 @@ fn preserves_user_message_client_id_from_legacy_event() {
 }
 
 #[test]
-fn preserves_agent_message_phase_delivery_and_questions_in_history() {
+fn preserves_agent_message_metadata_in_legacy_history() {
     let questions = vec![
         AsyncUserInputQuestion {
             title: "Which environment?".into(),
@@ -1216,16 +1366,26 @@ fn preserves_agent_message_phase_delivery_and_questions_in_history() {
             options: None,
         },
     ];
-    let events = vec![EventMsg::AgentMessage(AgentMessageEvent {
+    let environment = MessageFileEnvironment {
+        environment_id: String::from("desktop"),
+        cwd: Some(LegacyAppPathString::from_string("/workspace/repo/src")),
+        workspace_roots: vec![LegacyAppPathString::from_string("/workspace")],
+    };
+    let message = AgentMessageItem {
         moderation: None,
-        message: "Final reply".into(),
+        id: String::from("agent-1"),
+        content: vec![AgentMessageContent::Text {
+            text: String::from("Final reply"),
+        }],
         phase: Some(CoreMessagePhase::FinalAnswer),
         memory_citation: None,
         delivery: Some(AgentMessageDelivery::Async),
         questions: Some(questions.clone()),
-    })];
-
-    let items = events
+        file_environment: Some(environment.clone()),
+    };
+    let wire = serde_json::to_vec(&message.as_legacy_events()).unwrap();
+    let items = serde_json::from_slice::<Vec<EventMsg>>(&wire)
+        .unwrap()
         .into_iter()
         .map(RolloutItem::EventMsg)
         .collect::<Vec<_>>();
@@ -1242,6 +1402,7 @@ fn preserves_agent_message_phase_delivery_and_questions_in_history() {
             transcript_metadata: None,
             delivery: Some(AgentMessageDelivery::Async),
             questions: Some(questions),
+            file_environment: Some(environment),
         }
     );
 }
@@ -1355,6 +1516,7 @@ fn splits_reasoning_when_interleaved() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::AgentReasoning(AgentReasoningEvent {
             text: "second summary".into(),
@@ -1401,6 +1563,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
@@ -1420,6 +1583,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -1456,6 +1620,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             transcript_metadata: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
 
@@ -1485,6 +1650,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             transcript_metadata: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
 }
@@ -1500,6 +1666,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         user_message("Second"),
         EventMsg::AgentMessage(AgentMessageEvent {
@@ -1509,6 +1676,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 1 }),
         user_message("Third"),
@@ -1519,6 +1687,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -1554,6 +1723,7 @@ fn drops_last_turns_on_thread_rollback() {
                 transcript_metadata: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
             },
         ]
     );
@@ -1578,6 +1748,7 @@ fn drops_last_turns_on_thread_rollback() {
                 transcript_metadata: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
             },
         ]
     );
@@ -1594,6 +1765,7 @@ fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         user_message("Two"),
         EventMsg::AgentMessage(AgentMessageEvent {
@@ -1603,6 +1775,7 @@ fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 99 }),
     ];
@@ -1743,6 +1916,7 @@ fn reconstructs_tool_items_from_persisted_completion_events() {
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "exec-1".into(),
             plugin_id: None,
             script_path: None,
@@ -1982,6 +2156,7 @@ fn reconstructs_declined_exec_and_patch_items() {
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "exec-declined".into(),
             plugin_id: None,
             script_path: None,
@@ -2011,6 +2186,68 @@ fn reconstructs_declined_exec_and_patch_items() {
             status: PatchApplyStatus::Declined,
         }
     );
+}
+
+#[test]
+fn late_exec_output_only_fills_missing_text_after_failure() {
+    let turns = build_turns_from_rollout_items(&[
+        RolloutItem::EventMsg(turn_started("turn-1")),
+        RolloutItem::EventMsg(EventMsg::ExecCommandEnd(ExecCommandEndEvent {
+            call_id: "exec-1".into(),
+            plugin_id: None,
+            script_path: None,
+            process_id: Some("pid-1".into()),
+            turn_id: "turn-1".into(),
+            completed_at_ms: 0,
+            command: vec!["false".into()],
+            cwd: test_path_buf("/tmp").abs().into(),
+            parsed_cmd: Vec::new(),
+            source: ExecCommandSource::Agent,
+            interaction_input: None,
+            aggregated_output: String::new(),
+            exit_code: 1,
+            duration: Duration::from_millis(12),
+            status: CoreExecCommandStatus::Failed,
+        })),
+        RolloutItem::EventMsg(turn_completed("turn-1")),
+        raw_exec_output(
+            "exec-1",
+            "Wall time: 1 seconds\nProcess exited with code 0\nOutput:\nAuthorization: Bearer example_synthetic_bearer_token_123456",
+        ),
+    ]);
+    assert!(matches!(
+        &turns[0].items[0].payload,
+        ThreadItemPayload::CommandExecution {
+            status: CommandExecutionStatus::Failed,
+            process_id: Some(process_id),
+            exit_code: Some(1),
+            duration_ms: Some(12),
+            aggregated_output: Some(output),
+            ..
+        } if process_id == "pid-1" && output == "Authorization: Bearer [REDACTED_SECRET]"
+    ));
+}
+
+#[test]
+fn late_exec_exit_code_corrects_provisional_completion() {
+    let mut builder = ThreadHistoryBuilder::new();
+    builder.handle_event(&turn_started("turn-1"));
+    builder.handle_exec_command_function_call("exec-1", r#"{"cmd":"false"}"#, Some("turn-1"));
+    builder.handle_rollout_item(&raw_exec_output("exec-1", "Output:\npreview"));
+    builder.handle_rollout_item(&raw_exec_output(
+        "exec-1",
+        "Process exited with code 1\nOutput:\nfailed",
+    ));
+    let turns = builder.finish();
+    assert!(matches!(
+        &turns[0].items[0].payload,
+        ThreadItemPayload::CommandExecution {
+            status: CommandExecutionStatus::Failed,
+            exit_code: Some(1),
+            aggregated_output: Some(output),
+            ..
+        } if output == "failed"
+    ));
 }
 
 #[test]
@@ -2085,6 +2322,7 @@ fn reconstructs_declined_guardian_command_item() {
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "guardian-exec".into(),
             plugin_id: Some("sample@openai-curated".into()),
             script_path: Some("scripts/run.py".into()),
@@ -2102,6 +2340,21 @@ fn reconstructs_declined_guardian_command_item() {
             transcript_metadata: None,
         }
     );
+
+    let mut items = items;
+    items.push(raw_exec_output("guardian-exec", "rejected by user"));
+    let turns = build_turns_from_rollout_items(&items);
+    let replayed = &turns[0].items[1];
+    assert_eq!(replayed.completed_at_ms, Some(1_042));
+    assert!(matches!(
+        &replayed.payload,
+        ThreadItemPayload::CommandExecution {
+            status: CommandExecutionStatus::Declined,
+            exit_code: None,
+            aggregated_output: Some(output),
+            ..
+        } if output == "rejected by user"
+    ));
 }
 
 #[test]
@@ -2147,6 +2400,7 @@ fn reconstructs_in_progress_guardian_execve_item() {
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "guardian-execve".into(),
             plugin_id: Some("sample@openai-curated".into()),
             script_path: Some("scripts/run.py".into()),
@@ -2280,6 +2534,7 @@ fn assigns_late_exec_completion_to_original_turn() {
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "exec-late".into(),
             plugin_id: None,
             script_path: None,
@@ -2364,6 +2619,7 @@ fn live_paginated_changes_preserve_new_items_and_evict_old_text() {
                 thread_id: ThreadId::default(),
                 turn_id: turn_id.clone(),
                 item: CoreTurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
+                    file_environment: None,
                     moderation: None,
                     id: id.into(),
                     content: vec![codex_protocol::items::AgentMessageContent::Text {
@@ -2410,6 +2666,7 @@ fn live_paginated_turn_releases_superseded_agent_text() {
             thread_id: ThreadId::default(),
             turn_id: turn_id.clone(),
             item: CoreTurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
+                file_environment: None,
                 moderation: None,
                 id: id.into(),
                 content: vec![codex_protocol::items::AgentMessageContent::Text {
@@ -2456,6 +2713,7 @@ fn active_turn_summary_preserves_selection_and_completed_metadata() {
     builder.handle_event(&user_message("steering"));
     for message in ["draft", "answer"] {
         builder.handle_event(&EventMsg::AgentMessage(AgentMessageEvent {
+            file_environment: None,
             moderation: None,
             message: message.into(),
             phase: None,
@@ -2575,19 +2833,10 @@ fn active_turn_metadata_snapshot_tracks_turn_lifecycle() {
         builder.active_turn_metadata_snapshot(),
         Some(expected.clone())
     );
-    assert_eq!(builder.active_turn_snapshot().unwrap().items.len(), 1);
-    assert_eq!(
-        builder
-            .active_turn_snapshot()
-            .unwrap()
-            .client_turn_id
-            .as_deref(),
-        Some(client_turn_id)
-    );
-    assert_eq!(
-        builder.active_turn_snapshot().unwrap().root_turn_id,
-        expected.root_turn_id
-    );
+    let active = builder.turn_snapshot("turn-1").expect("open turn");
+    assert_eq!(active.items.len(), 1);
+    assert_eq!(active.client_turn_id.as_deref(), Some(client_turn_id));
+    assert_eq!(active.root_turn_id, expected.root_turn_id);
 
     let completed = builder.handle_event_with_changes(&EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
@@ -2609,17 +2858,17 @@ fn active_turn_metadata_snapshot_tracks_turn_lifecycle() {
         Some(expected.clone())
     );
     assert_eq!(
-        builder.active_turn_snapshot_with_items_view(TurnItemsView::NotLoaded),
-        Some(Turn::from(expected.clone()))
+        builder.finish(),
+        [Turn {
+            items: active.items,
+            items_view: TurnItemsView::Full,
+            ..expected.into()
+        }]
     );
-    assert_eq!(builder.active_turn_snapshot().unwrap().items.len(), 1);
-    let turns = builder.finish();
-    assert_eq!(turns[0].root_turn_id, expected.root_turn_id);
-    assert_eq!(turns[0].client_turn_id.as_deref(), Some(client_turn_id));
 }
 
 #[test]
-fn patch_apply_begin_updates_active_turn_snapshot_with_file_change() {
+fn patch_apply_begin_records_file_change() {
     let turn_id = "turn-1";
     let mut builder = ThreadHistoryBuilder::new();
     let events = vec![
@@ -2644,9 +2893,7 @@ fn patch_apply_begin_updates_active_turn_snapshot_with_file_change() {
         builder.handle_event(event);
     }
 
-    let snapshot = builder
-        .active_turn_snapshot()
-        .expect("active turn snapshot");
+    let snapshot = builder.turn_snapshot(turn_id).expect("open turn");
     assert_eq!(snapshot.id, turn_id);
     assert_eq!(snapshot.status, TurnStatus::InProgress);
     assert_eq!(
@@ -2675,7 +2922,7 @@ fn patch_apply_begin_updates_active_turn_snapshot_with_file_change() {
 }
 
 #[test]
-fn apply_patch_approval_request_updates_active_turn_snapshot_with_file_change() {
+fn apply_patch_approval_request_records_file_change() {
     let turn_id = "turn-1";
     let mut builder = ThreadHistoryBuilder::new();
     let events = vec![
@@ -2702,9 +2949,7 @@ fn apply_patch_approval_request_updates_active_turn_snapshot_with_file_change() 
         builder.handle_event(event);
     }
 
-    let snapshot = builder
-        .active_turn_snapshot()
-        .expect("active turn snapshot");
+    let snapshot = builder.turn_snapshot(turn_id).expect("open turn");
     assert_eq!(snapshot.id, turn_id);
     assert_eq!(snapshot.status, TurnStatus::InProgress);
     assert_eq!(snapshot.items[1].started_at_ms, Some(1_250));
@@ -2749,6 +2994,7 @@ fn late_turn_complete_does_not_close_active_turn() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         turn_completed("turn-b"),
     ];
@@ -2890,6 +3136,7 @@ fn late_turn_aborted_does_not_interrupt_active_turn() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -3126,6 +3373,7 @@ fn rollback_failed_error_does_not_mark_turn_failed() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::Error(ErrorEvent {
             misalignment: None,
@@ -3367,10 +3615,7 @@ fn legacy_wait_end_preserves_canonical_failure() {
     builder.handle_event(&EventMsg::ItemCompleted(completed));
 
     assert!(builder.handle_event_with_changes(&legacy).is_empty());
-    assert_eq!(
-        builder.active_turn_snapshot().expect("active turn").items,
-        [expected]
-    );
+    assert_eq!(builder.finish()[0].items, [expected]);
 }
 
 #[test]
@@ -3398,7 +3643,7 @@ fn canonical_hook_prompt_completion_updates_turn_history() {
         completed_at_ms: 20,
     }));
 
-    let snapshot = builder.active_turn_snapshot().expect("active turn");
+    let snapshot = builder.turn_snapshot("turn-a").expect("open turn");
     assert_eq!(snapshot.items, [expected_item]);
     assert_eq!(changes.changed_items[0].item, snapshot.items[0]);
 }
@@ -3532,6 +3777,7 @@ fn restores_reasoning_response_items_in_rollout_replay() {
             .into(),
         ),
         RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+            file_environment: None,
             moderation: None,
             message: "done".into(),
             phase: None,

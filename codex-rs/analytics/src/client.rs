@@ -91,6 +91,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 
 const ANALYTICS_EVENTS_QUEUE_SIZE: usize = 256;
@@ -298,13 +299,11 @@ impl AnalyticsEventsQueue {
     }
 
     fn try_send(&self, input: AnalyticsFact) {
-        if self
+        if let Err(error) = self
             .sender
             .try_send(AnalyticsEventsQueueMessage::Fact(Box::new(input)))
-            .is_err()
         {
-            //TODO: add a metric for this
-            tracing::warn!("dropping analytics events: queue is full");
+            report_queue_drop("fact", error);
         }
     }
 
@@ -350,6 +349,21 @@ impl AnalyticsEventsQueue {
     }
 }
 
+fn report_queue_drop(kind: &'static str, error: TrySendError<AnalyticsEventsQueueMessage>) {
+    let reason = match error {
+        TrySendError::Full(_) => "full",
+        TrySendError::Closed(_) => "closed",
+    };
+    tracing::warn!(
+        name: "codex.analytics.queue_drop",
+        target: "codex_analytics::delivery",
+        message = "analytics queue dropped item",
+        event.name = "codex.analytics.queue_drop",
+        kind,
+        reason,
+    );
+}
+
 impl AnalyticsEventsClient {
     /// Registers this thread's product attribution without changing authentication.
     /// A full queue clears shared attribution until threads register again, without blocking startup.
@@ -361,17 +375,16 @@ impl AnalyticsEventsClient {
         let Some(queue) = &self.queue else {
             return;
         };
-        if queue
+        if let Err(error) = queue
             .sender
             .try_send(AnalyticsEventsQueueMessage::ThreadProduct {
                 thread_id: thread_id.to_string(),
                 product_sku,
                 generation: queue.product_generation.load(Ordering::Acquire),
             })
-            .is_err()
         {
             queue.product_generation.fetch_add(1, Ordering::AcqRel);
-            tracing::warn!("clearing analytics product attribution: queue is unavailable");
+            report_queue_drop("thread_product", error);
         }
     }
 
@@ -1316,13 +1329,19 @@ async fn send_track_events_request(
     if let Some(product_sku) = product_sku {
         request = request.header("X-OpenAI-Product-Sku", product_sku);
     }
-    let response = request.send().await;
-
-    match response {
-        Ok(response) if response.status().is_success() => {}
+    // Never read error bodies or log transport errors. Both can contain private data.
+    let (stage, reason, status) = match request.send().await {
+        Ok(response) if response.status().is_success() => return,
         Ok(response) => {
-            // 失败时无需等待或缓冲整个响应正文，也不自动重投状态不明的事件。
-            warn_delivery_failure("http_status", Some(response.status().as_u16()));
+            let status = response.status();
+            let reason = if status.is_client_error() {
+                "4xx"
+            } else if status.is_server_error() {
+                "5xx"
+            } else {
+                "other_status"
+            };
+            ("http_status", reason, Some(status.as_u16()))
         }
         Err(err) => {
             let stage = if err.is_timeout() {
@@ -1332,9 +1351,21 @@ async fn send_track_events_request(
             } else {
                 "transport"
             };
-            warn_delivery_failure(stage, None);
+            (stage, "request", None)
         }
-    }
+    };
+    tracing::warn!(
+        name: "codex.analytics.delivery_failed",
+        target: "codex_analytics::delivery",
+        message = "analytics delivery failed",
+        event.name = "codex.analytics.delivery_failed",
+        code = "analytics.delivery_failed",
+        operation = "analytics.send",
+        stage,
+        status,
+        reason,
+        event_count = payload.events.len(),
+    );
 }
 
 #[cfg(debug_assertions)]

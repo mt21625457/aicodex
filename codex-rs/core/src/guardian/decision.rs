@@ -212,7 +212,7 @@ pub(crate) fn decide_approval(
         let retried = reasons.retry.is_some();
         let request = Arc::new(request);
         let decision = codex_guardian_reviewer::ReviewRequest {
-            sampling_model: &context.model_info.slug,
+            model: Arc::clone(&context.model_info),
             turn_id: &turn.sub_id,
             serving_assessment: context.serving_assessment.as_ref().map(|value| value.requires_review),
             host: ReviewRuntime {
@@ -243,12 +243,6 @@ pub(crate) fn decide_approval(
             cancellation: cancellation.clone(),
             timeout: turn.config.guardian_review_timeout,
             host_deadline,
-            // 桌面模式下拒绝文案和快速批准归因也必须来自发起动作的步骤。
-            model: if follow_active_model {
-                context.model_info.model.as_ref()
-            } else {
-                turn.model_info()
-            },
             telemetry: &turn.session_telemetry,
             log_assessments: turn.config.otel.guardian_assessment_logging_enabled(),
             analytics: &session.services.analytics_events_client,

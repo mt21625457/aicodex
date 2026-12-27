@@ -11,6 +11,120 @@ use crate::rmcp_client::ClientOperationError;
 
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn startup_retry_after_uses_the_later_deadline_without_restarting_the_hint() {
+    let hint = RetryAfter::from_header("2");
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    assert_eq!(
+        startup_retry_delay(250, hint, deadline),
+        Some(Duration::from_secs(2))
+    );
+    time::advance(Duration::from_millis(1_900)).await;
+    assert_eq!(
+        startup_retry_delay(250, hint, deadline),
+        Some(Duration::from_millis(250))
+    );
+}
+
+#[tokio::test]
+async fn startup_retry_after_beyond_the_budget_preserves_the_rejection() -> anyhow::Result<()> {
+    use crate::McpProtocolMode;
+    use codex_config::types::AuthKeyringBackendKind;
+    use codex_config::types::OAuthCredentialsStoreMode;
+    use rmcp::model::ClientCapabilities;
+    use rmcp::model::Implementation;
+    use rmcp::model::InitializeRequestParams;
+    use serde_json::Value;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::Request;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::method;
+
+    for (rejected, status, mode) in [
+        ("initialize", 429, McpProtocolMode::Legacy),
+        ("server/discover", 503, McpProtocolMode::V20260728),
+        ("notifications/initialized", 503, McpProtocolMode::Legacy),
+        ("tools/list", 503, McpProtocolMode::Legacy),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().expect("JSON-RPC request");
+                match body["method"].as_str().expect("method") {
+                    name if name == rejected => {
+                        ResponseTemplate::new(status).insert_header("Retry-After", "3600")
+                    }
+                    "initialize" => ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0", "id": body["id"], "result": {
+                            "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "test", "version": "1"}
+                        }
+                    })),
+                    "notifications/initialized" => ResponseTemplate::new(202),
+                    other => panic!("unexpected method: {other}"),
+                }
+            })
+            .expect(match rejected {
+                "tools/list" => 3,
+                "notifications/initialized" => 2,
+                _ => 1,
+            })
+            .mount(&server)
+            .await;
+        let client = RmcpClient::new_streamable_http_client_with_protocol_mode(
+            "cooldown",
+            &server.uri(),
+            /*bearer_token*/ Some("loopback-fixture".to_string()),
+            /*http_headers*/ None,
+            /*env_http_headers*/ None,
+            OAuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+            codex_exec_server::Environment::default_for_tests().get_http_client(),
+            /*auth_provider*/ None,
+            mode,
+        )
+        .await?;
+        let timeout = Some(Duration::from_secs(5));
+        let initialized = client
+            .initialize(
+                InitializeRequestParams::new(
+                    ClientCapabilities::default(),
+                    Implementation::new("test", "1"),
+                ),
+                timeout,
+                Box::new(|_, _| panic!("unexpected elicitation")),
+            )
+            .await;
+        let TransportRecipe::StreamableHttp { handshake, .. } = &client.transport_recipe else {
+            panic!("expected HTTP transport");
+        };
+        assert!(handshake.lock().unwrap().last_rejection.is_none());
+        let error = if rejected == "tools/list" {
+            initialized?;
+            client
+                .list_tools(/*params*/ None, timeout)
+                .await
+                .expect_err("rejected listing")
+        } else {
+            initialized.expect_err("rejected handshake")
+        };
+        assert_eq!(crate::startup_http_status(&error), Some(status));
+        assert!(
+            RmcpClient::startup_retry_after(&error)
+                .unwrap()
+                .remaining_delay()
+                > Duration::from_secs(3500)
+        );
+        assert_eq!(
+            RmcpClient::is_transient_http_initialize_error(&error),
+            matches!(rejected, "initialize" | "server/discover")
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn local_validation_never_retries_or_recovers_a_session() {
     let error = ClientOperationError::Validation(anyhow::anyhow!("invalid edit"));
@@ -77,6 +191,7 @@ fn streamable_http_retry_classifies_transport_and_auth_errors() {
         StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
             status: 502,
             retryable: true,
+            retry_after: None,
             body: "upstream failure".to_string(),
         }),
         StreamableHttpError::UnexpectedServerResponse("HTTP 400: bad request".into()),
@@ -259,6 +374,9 @@ async fn discovery_retries_remember_offers_across_transports() -> anyhow::Result
                 format!("{error:#}").contains("discovery failed"),
                 "{error:#}"
             );
+            assert_eq!(crate::startup_http_status(&error), Some(rejection_status));
+            let retryable = RmcpClient::is_transient_http_initialize_error(&error);
+            assert_eq!(retryable, rejection_status == 503);
         } else {
             result?;
         }

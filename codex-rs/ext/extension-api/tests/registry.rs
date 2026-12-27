@@ -115,6 +115,7 @@ impl ContextContributor for AllContributors {
         &'a self,
         _session_store: &'a ExtensionData,
         _thread_store: &'a ExtensionData,
+        _step_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(std::future::ready(Vec::new()))
     }
@@ -205,8 +206,7 @@ impl ApprovalReviewContributor for AllContributors {
         input: &'a codex_extension_api::ApprovalDecisionInput<'_>,
     ) -> ExtensionFuture<'a, Option<codex_extension_api::ApprovalDecision>> {
         Box::pin(async {
-            assert_eq!(input.sampling_model, "test-model");
-            assert_eq!(input.model.slug, "test-model");
+            assert_eq!(input.sampling_model.slug, "test-model");
             Some(codex_extension_api::ApprovalDecision::AskUser)
         })
     }
@@ -266,8 +266,10 @@ async fn build_round_trips_every_contributor_category() {
     }))
     .expect("fixture model metadata");
     let input = codex_extension_api::ApprovalDecisionInput {
-        sampling_model: "test-model",
-        model: &model,
+        sampling_model: Arc::new(codex_protocol::openai_models::CatalogModel {
+            origin: codex_protocol::openai_models::ModelOrigin::ExplicitConfig,
+            model: Arc::new(model),
+        }),
         serving_assessment: None,
         permissions: Some(&Default::default()),
         approval_id: "approval-1",
@@ -312,6 +314,7 @@ impl ContextContributor for NamedContextContributor {
         &'a self,
         _session_store: &'a ExtensionData,
         _thread_store: &'a ExtensionData,
+        _step_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(std::future::ready(vec![PromptFragment::developer_policy(
             self.0,
@@ -376,12 +379,13 @@ async fn contributors_preserve_registration_order() {
     let session_store = ExtensionData::new("session");
     let thread_store = ExtensionData::new("thread");
     let turn_store = ExtensionData::new("turn");
+    let step_store = ExtensionData::new("step");
 
     let mut fragments = Vec::new();
     for contributor in registry.context_contributors() {
         fragments.extend(
             contributor
-                .contribute_thread_context(&session_store, &thread_store)
+                .contribute_thread_context(&session_store, &thread_store, &step_store)
                 .await,
         );
     }

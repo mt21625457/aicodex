@@ -14,7 +14,7 @@ use std::path::PathBuf;
 fn daemon(home: &std::path::Path) -> crate::Daemon {
     let state = home.join("app-server-daemon");
     crate::Daemon {
-        log_diagnostics: false,
+        caller: crate::Caller::LifecycleCommand,
         socket_path: state.join("app-server.sock"),
         pid_file: state.join("app-server.pid"),
         update_pid_file: state.join("app-server-updater.pid"),
@@ -29,7 +29,7 @@ fn package(root: &Path, version: &str) -> PathBuf {
     for dir in ["bin", "codex-path", "codex-resources/nested"] {
         std::fs::create_dir_all(root.join(dir)).expect("package directory");
     }
-    let bin = root.join("bin/codex");
+    let bin = root.join("bin/aicodex");
     codex_utils_cargo_bin::write_executable(&bin, &format!("#!/bin/sh\necho 'codex {version}'\n"))
         .expect("codex executable");
     for file in ["bin/codex-code-mode-host", "codex-path/rg"] {
@@ -44,7 +44,7 @@ fn package(root: &Path, version: &str) -> PathBuf {
     std::fs::write(
         root.join("codex-package.json"),
         serde_json::json!({
-            "version": version, "target": target, "entrypoint": "bin/codex"
+            "version": version, "target": target, "entrypoint": "bin/aicodex"
         })
         .to_string(),
     )
@@ -81,7 +81,7 @@ async fn seeds_full_package() {
         std::fs::read_to_string(standalone.join("auto-update-version")).expect("marker"),
         selected.file_name().expect("name").to_string_lossy()
     );
-    assert!(validate_package(&selected, "bin/codex").is_ok());
+    assert!(validate_package(&selected, "bin/aicodex").is_ok());
 
     let root = standalone;
     let releases = root.join("releases").canonicalize().unwrap();
@@ -94,7 +94,7 @@ async fn seeds_full_package() {
     let previous = releases.join(format!("0.151.0-{target}"));
     package(&old, "0.152.0");
     // Match the alias present in actual Unix downloads.
-    std::os::unix::fs::symlink("bin/codex", old.join("codex")).unwrap();
+    std::os::unix::fs::symlink("bin/aicodex", old.join("aicodex")).unwrap();
     package(&previous, "0.151.0");
     let outside = temp.path().join("outside");
     package(&outside, "0.149.0");
@@ -152,6 +152,44 @@ async fn seeds_full_package() {
         // Subsequent pruning does not retry a retirement, even when deletable now.
         assert_eq!(std::fs::read(leftover.join("runtime")).unwrap(), b"runtime");
     }
+}
+
+#[tokio::test]
+async fn legacy_package_must_launch_its_declared_entrypoint() {
+    let temp = tempfile::TempDir::new().expect("temp");
+    let source = temp.path().join("package");
+    let preferred = package(&source, "0.152.0");
+    let legacy = source.join("bin/codex");
+    std::fs::rename(&preferred, &legacy).unwrap();
+    let manifest = source.join("codex-package.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    metadata["entrypoint"] = "bin/codex".into();
+    std::fs::write(manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let home = temp.path().join("home");
+    let install = || async {
+        prepare_from_package(
+            &daemon(&home),
+            &DaemonSettings::default(),
+            InstallMode::Missing,
+            Some(&source),
+            &legacy,
+            |_| Ok(true),
+        )
+        .await
+    };
+    std::fs::write(&preferred, b"unrelated").unwrap();
+    let error = install().await.expect_err("ambiguous package");
+    assert!(error.to_string().contains("declared executable"));
+    let current = home.join("packages/app-server-daemon/current");
+    assert!(!current.exists());
+
+    std::fs::remove_file(&preferred).unwrap();
+    assert!(install().await.expect("legacy package"));
+    assert_eq!(
+        crate::managed_install::managed_codex_bin(&home),
+        current.join("bin/codex")
+    );
 }
 
 #[tokio::test]
@@ -360,7 +398,7 @@ async fn explicit_selection_requires_unchanged_cli_and_pins_all_versions() {
                 previous.to_string_lossy().as_bytes(),
             )
             .unwrap();
-            let before = std::fs::read(previous.join("bin/codex")).unwrap();
+            let before = std::fs::read(previous.join("bin/aicodex")).unwrap();
             assert!(
                 !prepare_from_package(
                     &daemon,
@@ -405,10 +443,10 @@ async fn explicit_selection_requires_unchanged_cli_and_pins_all_versions() {
             }
             assert_ne!(selected, previous);
             assert_eq!(
-                std::fs::read(selected.join("bin/codex")).unwrap(),
+                std::fs::read(selected.join("bin/aicodex")).unwrap(),
                 std::fs::read(&bin).unwrap()
             );
-            assert_eq!(std::fs::read(previous.join("bin/codex")).unwrap(), before);
+            assert_eq!(std::fs::read(previous.join("bin/aicodex")).unwrap(), before);
             // Different resources, even at the same version: retain last two selections.
             for entry in std::fs::read_dir(root.join("releases")).unwrap() {
                 let path = entry.unwrap().path().canonicalize().unwrap();
@@ -466,7 +504,7 @@ async fn broken_selection_requires_explicit_repair() {
     assert!(
         error
             .to_string()
-            .contains("codex app-server daemon update --from-cli")
+            .contains("aicodex app-server daemon update --from-cli")
     );
     let start_error = daemon.start(&BTreeMap::new()).await.unwrap_err();
     assert_eq!(start_error.failure_reason(), "install");
@@ -504,11 +542,11 @@ async fn broken_selection_requires_explicit_repair() {
 
     assert!(repair().await.unwrap());
     let pinned = current.canonicalize().unwrap();
-    std::fs::remove_file(pinned.join("bin/codex")).unwrap();
+    std::fs::remove_file(pinned.join("bin/aicodex")).unwrap();
     assert!(repair().await.unwrap());
     assert!(pinned.is_dir());
     assert_eq!(
-        std::fs::read(current.join("bin/codex")).unwrap(),
+        std::fs::read(current.join("bin/aicodex")).unwrap(),
         std::fs::read(&bin).unwrap()
     );
     let repaired = current.canonicalize().unwrap();

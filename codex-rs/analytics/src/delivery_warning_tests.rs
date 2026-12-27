@@ -101,7 +101,9 @@ async fn http_failure_records_status_without_private_data_or_resend() {
     .await;
     server.verify().await;
     let output = diagnostics.0.lock().unwrap();
-    assert!(output.contains("analytics.delivery_failed"));
+    assert!(output.contains("codex.analytics.delivery_failed"));
+    assert!(output.contains("reason=\"5xx\""));
+    assert!(output.contains("event_count=1"));
     assert!(output.contains("http_status"));
     assert!(output.contains("503"));
     assert!(!output.contains("private-fixture"));

@@ -704,6 +704,7 @@ async fn metrics_exporters_respect_analytics_preferences() -> Result<()> {
         runtime_metrics: false,
         headers_helper: None,
         span_attributes: Default::default(),
+        resource_attributes: Default::default(),
         tracestate: Default::default(),
     })
     .map_err(|err| anyhow::anyhow!(err.to_string()))?;

@@ -429,6 +429,7 @@ async fn assert_revert_invalidates_stop(
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: thread.into(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,

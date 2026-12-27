@@ -60,6 +60,7 @@ pub(super) fn restart_mode(
         HandshakeError {
             source,
             status: None,
+            retry_after: None,
         }
         .into()
     })

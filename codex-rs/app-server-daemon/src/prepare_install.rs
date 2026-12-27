@@ -75,7 +75,7 @@ pub async fn update_from_cli(
             .ok()
             .map(|info| info.app_server_version),
         managed_codex_path,
-        message: "The CLI package is selected and pinned. Run `codex app-server daemon update` to return to production updates.".to_string(),
+        message: "The CLI package is selected and pinned. Run `aicodex app-server daemon update` to return to production updates.".to_string(),
     }))
 }
 
@@ -125,7 +125,7 @@ async fn prepare_from_package(
     let backend = daemon.running_backend_instance(settings).await?;
     anyhow::ensure!(
         backend.is_some() || crate::client::probe(&daemon.socket_path).await.is_err(),
-        "app server is running but is not managed by codex app-server daemon"
+        "app server is running but is not managed by aicodex app-server daemon"
     );
     let selected = managed_install::managed_codex_bin(home);
     let current = previous_root.join("current");
@@ -141,7 +141,7 @@ async fn prepare_from_package(
     if !installed {
         anyhow::ensure!(
             backend.is_none(),
-            "stop the daemon with `codex app-server daemon stop` before repairing its package"
+            "stop the daemon with `aicodex app-server daemon stop` before repairing its package"
         );
         if previous_root == root && previous_link.is_none() {
             anyhow::ensure!(
@@ -167,15 +167,23 @@ async fn prepare_from_package(
     let version = manifest.version.to_string();
     let target = platform_target()?;
     let mut metadata: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
-    let entrypoint = if cfg!(windows) {
+    let legacy_entrypoint = if cfg!(windows) {
         "bin/codex.exe"
     } else {
         "bin/codex"
     };
     let source_entrypoint = metadata["entrypoint"].as_str().unwrap_or_default();
+    let legacy = source_entrypoint == legacy_entrypoint
+        || (cfg!(windows) && source_entrypoint == format!("codex-{target}.exe"));
+    let entrypoint = if legacy {
+        legacy_entrypoint
+    } else {
+        managed_install::PACKAGE_ENTRYPOINT
+    };
     let winget = cfg!(windows)
         && metadata["layoutVersion"] == 1
-        && source_entrypoint == format!("codex-{target}.exe");
+        && (source_entrypoint == format!("aicodex-{target}.exe")
+            || source_entrypoint == format!("codex-{target}.exe"));
     anyhow::ensure!(
         metadata["target"] == target && (source_entrypoint == entrypoint || winget),
         "the CLI package does not match this platform or executable"
@@ -301,8 +309,14 @@ async fn prepare_from_package(
         digest
     };
     validate_package(stage.path(), entrypoint)?;
-    let binary_version =
-        managed_install::managed_codex_version(&stage.path().join(entrypoint)).await?;
+    let staged_entrypoint = stage.path().join(entrypoint);
+    // A legacy package may also contain a higher-priority AICodex binary.
+    // Reject it if the daemon would select a different file after installation.
+    anyhow::ensure!(
+        managed_install::installed_binary(stage.path()).as_ref() == Some(&staged_entrypoint),
+        "the daemon would not launch the CLI package's declared executable"
+    );
+    let binary_version = managed_install::managed_codex_version(&staged_entrypoint).await?;
     anyhow::ensure!(
         !stable || version == binary_version,
         "the CLI package version does not match its executable"
@@ -376,8 +390,11 @@ async fn prepare_from_package(
         );
     } else {
         #[cfg(unix)]
-        if !stage.path().join("codex").exists() {
-            std::os::unix::fs::symlink("bin/codex", stage.path().join("codex"))?;
+        {
+            let alias = stage.path().join(if legacy { "codex" } else { "aicodex" });
+            if !alias.exists() {
+                std::os::unix::fs::symlink(entrypoint, alias)?;
+            }
         }
         #[cfg(windows)]
         windows::publish_release(stage.path(), &release).await?;
@@ -477,7 +494,7 @@ async fn prepare_from_package(
             ..daemon.clone()
         };
         selected.start_managed_backend(settings).await.context(
-            "daemon package selected but could not start; retry with `codex app-server daemon start`",
+            "daemon package selected but could not start; retry with `aicodex app-server daemon start`",
         )?;
         selected.wait_until_ready().await?;
     }
@@ -502,10 +519,7 @@ fn package_tree(
     while let Some(path) = paths.pop() {
         let relative = path.strip_prefix(root)?;
         // The Unix installer adds this alias outside the package layout.
-        if cfg!(unix)
-            && relative == Path::new("codex")
-            && std::fs::read_link(&path).ok().as_deref() == Some(Path::new("bin/codex"))
-        {
+        if cfg!(unix) && managed_install::is_installer_alias(root, &path) {
             continue;
         }
         anyhow::ensure!(

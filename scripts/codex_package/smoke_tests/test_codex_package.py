@@ -67,8 +67,18 @@ def test_cli_version_matches_release_sources(package: SmokePackage) -> None:
         for parent in Path(__file__).resolve().parents
         if (parent / "codex-rs/Cargo.toml").is_file()
     )
-    manifest = tomllib.loads((root / "codex-rs/Cargo.toml").read_text())
-    version = manifest["workspace"]["package"]["version"]
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get(
+        "GITHUB_REF_NAME", ""
+    ).startswith("rust-v"):
+        # Smoke jobs unpack the release in a fresh checkout of the tag.
+        version = (root / "AICODEX_VERSION").read_text().strip()
+        assert os.environ["GITHUB_REF_NAME"] == f"rust-v{version}"
+    else:
+        manifest = tomllib.loads((root / "codex-rs/Cargo.toml").read_text())
+        version = manifest["workspace"]["package"]["version"]
+    for package_root in (package.cli_root, package.app_server_root):
+        metadata = json.loads((package_root / "codex-package.json").read_text())
+        assert metadata["version"] == version
     # Clap derives the display name from the Cargo package, independently of bin_name.
     cli_manifest = tomllib.loads((root / "codex-rs/cli/Cargo.toml").read_text())
     name = cli_manifest["package"]["name"]
@@ -314,7 +324,10 @@ def test_packaged_executor_matches_subcommand_startup(
     temporary = tmp_path / "tmp"
     home.mkdir()
     temporary.mkdir()
-    (home / "config.toml").write_text("unknown_executor_option = true\n")
+    # Release builds can log timestamped Statsig failures before rejecting --listen.
+    (home / "config.toml").write_text(
+        "unknown_executor_option = true\nfeatures.statsig_gates = false\n"
+    )
     # Release builds require the helper directory to live outside their temp root.
     environment = {
         **package.environment,
@@ -377,6 +390,19 @@ def test_packaged_executor_matches_subcommand_startup(
                 )
             )
         assert outputs[0] == outputs[1], arguments
+
+
+def test_musl_packages_ship_static_ripgrep(package: SmokePackage) -> None:
+    """A glibc runner can run a dynamic rg even when it won't start on Alpine."""
+    if not package.target.endswith("-linux-musl"):
+        pytest.skip("only musl packages require a static ripgrep")
+
+    for path_dir in (package.cli_path_dir, package.app_server_path_dir):
+        rg = path_dir / "rg"
+        headers = subprocess.check_output(
+            ["readelf", "--program-headers", rg], text=True, timeout=45
+        )
+        assert "INTERP" not in headers, f"{rg} requires a dynamic loader:\n{headers}"
 
 
 @pytest.mark.parametrize("entrypoint", ["codex", "codex-app-server"])

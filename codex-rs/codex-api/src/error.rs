@@ -144,6 +144,8 @@ pub enum ApiError {
     QuotaExceeded,
     #[error("spend limit exceeded")]
     SpendLimitExceeded(SpendLimitScope),
+    #[error("{message}")]
+    GatewaySpendLimitExceeded { message: String },
     #[error("usage not included")]
     UsageNotIncluded,
     #[error("session budget exceeded")]
@@ -164,6 +166,8 @@ pub enum ApiError {
     InvalidRequest { message: String },
     #[error("{message}")]
     AccessProgramNotEnabled { message: String },
+    #[error("{message}")]
+    StrongSessionRequired { message: String },
     #[error("{message}")]
     InvalidAudioInput {
         message: String,
@@ -245,20 +249,58 @@ fn audio_input_error_kind(code: &str, message: Option<&str>) -> AudioInputErrorK
     AudioInputErrorKind::UnknownSizeLimit
 }
 
+pub(crate) const STRONG_SESSION_REQUIRED: &str = "daybreak_red_strong_session_required";
+pub(crate) const STRONG_SESSION_GUIDANCE: &str =
+    "Sign in again with a passkey or SSO, then reconnect the app and retry.";
+
+pub(crate) fn gateway_spend_limit_message(error: &Value) -> Option<String> {
+    if error["type"] != "usage_limit_reached" || error["code"] != "spend_limit_reached" {
+        return None;
+    }
+    Some(
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or(
+                "You've reached your spend limit. Contact your administrator for more access.",
+            )
+            .to_owned(),
+    )
+}
+
 pub(crate) fn parse_terminal_provider_error(
     error: Option<&Value>,
     status: Option<StatusCode>,
 ) -> Option<ApiError> {
     let error = error?;
+    // HTTP 429 keeps the optional rate-limit snapshot in the API bridge.
+    if status.is_none()
+        && let Some(message) = gateway_spend_limit_message(error)
+    {
+        return Some(ApiError::GatewaySpendLimitExceeded { message });
+    }
     let code = error
         .get("code")
         .and_then(Value::as_str)
-        .filter(|code| !code.is_empty())?;
+        .filter(|code| !code.is_empty());
+    // Streaming providers sometimes omit the code and send only the quota type.
+    // Leave HTTP classification to the status-aware API bridge.
+    let Some(code) = code else {
+        return match (status, error.get("type").and_then(Value::as_str)) {
+            (None, Some("insufficient_quota")) => Some(ApiError::QuotaExceeded),
+            (None, Some("usage_not_included")) => Some(ApiError::UsageNotIncluded),
+            _ => None,
+        };
+    };
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .filter(|message| !message.trim().is_empty());
     match (code, status) {
+        ("spend_limit_reached", None) if error["type"] == "insufficient_quota" => {
+            Some(ApiError::QuotaExceeded)
+        }
         ("insufficient_quota" | "credit_balance_exhausted", None) => Some(ApiError::QuotaExceeded),
         ("usage_not_included", None) => Some(ApiError::UsageNotIncluded),
         ("invalid_prompt", None) => {
@@ -329,6 +371,9 @@ pub(crate) fn parse_terminal_provider_error(
                 .to_owned(),
         }),
         // HTTP 403s retain their request ID and headers in the API bridge.
+        (STRONG_SESSION_REQUIRED, None) => Some(ApiError::StrongSessionRequired {
+            message: message.unwrap_or(STRONG_SESSION_GUIDANCE).to_owned(),
+        }),
         ("access_program_not_enabled", None) => Some(ApiError::AccessProgramNotEnabled {
             message: message
                 .unwrap_or("The requested access program is not enabled.")

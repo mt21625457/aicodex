@@ -9,7 +9,7 @@ const FLASH: &str = "deepseek-v4-flash";
 const PRO: &str = "deepseek-v4-pro";
 const LUNA: &str = "gpt-5.6-luna";
 
-fn select_model(store: &ExtensionData, slug: &str) -> CatalogModel {
+fn select_model(store: &ExtensionData, slug: &str) -> Arc<CatalogModel> {
     let mut model = store
         .get::<ModelInfo>()
         .expect("thread model")
@@ -20,12 +20,13 @@ fn select_model(store: &ExtensionData, slug: &str) -> CatalogModel {
     model.use_responses_lite = false;
     model.default_reasoning_level = None;
     model.supported_reasoning_levels.clear();
-    let model = Arc::new(model);
-    store.insert_arc(Arc::clone(&model));
-    CatalogModel {
-        model,
+    // A live step switch updates the selection, leaving the startup model intact.
+    let selected = Arc::new(CatalogModel {
+        model: Arc::new(model),
         origin: ModelOrigin::Provider,
-    }
+    });
+    store.insert_arc(Arc::clone(&selected));
+    selected
 }
 
 async fn fixture(server: &wiremock::MockServer) -> Result<GuardianFailureFixture> {
@@ -62,7 +63,8 @@ async fn fixture(server: &wiremock::MockServer) -> Result<GuardianFailureFixture
     let registry = builder.build();
     let session_store = ExtensionData::new("session");
     let thread_store = test.codex.thread_extension_data();
-    select_model(thread_store, FLASH);
+    let initial = select_model(thread_store, FLASH);
+    thread_store.insert_arc(Arc::clone(&initial.model));
     thread_store.insert(config.clone());
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
@@ -91,15 +93,14 @@ async fn fixture(server: &wiremock::MockServer) -> Result<GuardianFailureFixture
 async fn observe(
     fixture: &GuardianFailureFixture,
     turn: &ExtensionData,
-    model: &CatalogModel,
+    model: &Arc<CatalogModel>,
     service_tier: Option<&str>,
     call_id: &str,
 ) {
     let thread = &fixture.test.codex;
     fixture.registry.tool_lifecycle_contributors()[0]
         .on_tool_start(ToolStartInput {
-            sampling_model: &model.slug,
-            sampling_model_info: Some(model),
+            sampling_model: Arc::clone(model),
             sampling_service_tier: service_tier,
             serving_assessment: None,
             guardian_probe: None,
@@ -173,8 +174,7 @@ async fn desktop_classifier_tracks_tool_model_and_rejects_stale_scores() -> Resu
     let turn = ExtensionData::new("approval-turn");
     turn.insert_arc(store.get::<Config>().expect("captured config"));
     turn.insert(codex_api::ResponseId("response-parent".to_owned()));
-    let cache = ConversationBackend::for_turn(store, &turn).expect("classifier cache");
-    let approval = |model: Arc<ModelInfo>| {
+    let approval = |model: Arc<CatalogModel>| {
         let registry = &fixture.registry;
         let turn = &turn;
         async move {
@@ -182,7 +182,7 @@ async fn desktop_classifier_tracks_tool_model_and_rejects_stale_scores() -> Resu
                 registry,
                 store,
                 turn,
-                &model,
+                model,
                 r#"{"tool":"read_file"}"#,
                 None,
             )
@@ -196,7 +196,9 @@ async fn desktop_classifier_tracks_tool_model_and_rejects_stale_scores() -> Resu
         (LUNA, "third", 1.0, None),
     ] {
         let model = select_model(store, slug);
-        assert_eq!(approval(Arc::clone(&model.model)).await, None);
+        assert_eq!(approval(Arc::clone(&model)).await, None);
+        let cache =
+            ConversationBackend::for_action(store, &turn, &model).expect("classifier cache");
         let mut updates = cache.progress.updates.subscribe();
         observe(&fixture, &turn, &model, tier, call_id).await;
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, updates.changed()).await??;
@@ -205,25 +207,27 @@ async fn desktop_classifier_tracks_tool_model_and_rejects_stale_scores() -> Resu
             !store
                 .get::<GuardianV2Config>()
                 .expect("classifier config")
+                .with_classifier_defaults(Some(&model))
+                .expect("issuing model defaults")
                 .transcript
                 .include_images
         );
         assert_eq!(score.action_risk, Some(risk));
         assert!(!score.has_unscored_failure);
         assert_eq!(
-            approval(Arc::clone(&model.model)).await,
+            approval(Arc::clone(&model)).await,
             (risk == 0.0).then_some(ReviewDecision::Approved)
         );
         if slug == FLASH {
             // 新旧步骤即使目录字段逐字相同，也不能共用旧快照的评分。
-            let captured = store.get::<ModelInfo>().expect("thread model");
+            let captured = store.get::<CatalogModel>().expect("selected model");
             store.insert(captured.as_ref().clone());
             assert_eq!(approval(Arc::clone(&captured)).await, None);
-            let replacement = store.get::<ModelInfo>().expect("replacement model");
+            let replacement = store.get::<CatalogModel>().expect("replacement model");
             assert_eq!(approval(replacement).await, None);
             store.insert_arc(captured);
             assert_eq!(
-                approval(Arc::clone(&model.model)).await,
+                approval(Arc::clone(&model)).await,
                 Some(ReviewDecision::Approved)
             );
             first_model = Some(model.clone());
@@ -233,7 +237,7 @@ async fn desktop_classifier_tracks_tool_model_and_rejects_stale_scores() -> Resu
         let mut switched = original.as_ref().clone();
         switched.model_provider_id = "another-provider".to_owned();
         turn.insert(switched);
-        assert_eq!(approval(Arc::clone(&model.model)).await, None);
+        assert_eq!(approval(Arc::clone(&model)).await, None);
         if slug == LUNA {
             observe(&fixture, &turn, &model, None, "provider-change").await;
             assert!(cache.progress.inspect(None).has_unscored_failure);
@@ -241,6 +245,9 @@ async fn desktop_classifier_tracks_tool_model_and_rejects_stale_scores() -> Resu
         turn.insert_arc(original);
     }
     // 已换模的线程收到旧工具回调时，不再发起分类。
+    let cache = turn
+        .get::<ConversationBackend>()
+        .expect("selected classifier cache");
     let lag = cache.progress.inspect(None).lag;
     let first_model = first_model.expect("first model");
     observe(&fixture, &turn, &first_model, None, "stale").await;
@@ -256,7 +263,7 @@ async fn assert_stale_action_uses_issuing_policy(
     fixture: &GuardianFailureFixture,
     store: &ExtensionData,
     turn: &ExtensionData,
-    issuing_model: &CatalogModel,
+    issuing_model: &Arc<CatalogModel>,
 ) {
     use codex_extension_api::ApprovalDecision;
     use codex_extension_api::ApprovalDecisionInput;
@@ -278,15 +285,14 @@ async fn assert_stale_action_uses_issuing_policy(
     }
 
     // 当前模型禁用 Shell 审查，但发起动作的模型仍要求自动审批。
-    let current = store.get::<ModelInfo>().expect("current model");
+    let current = store.get::<CatalogModel>().expect("current model");
     let mut current = current.as_ref().clone();
     current.guardian = Some(Default::default());
     store.insert(current);
     let decision = fixture
         .registry
         .decide_approval(&ApprovalDecisionInput {
-            sampling_model: &issuing_model.slug,
-            model: &issuing_model.model,
+            sampling_model: Arc::clone(issuing_model),
             serving_assessment: None,
             permissions: Some(&Default::default()),
             approval_id: "stale-approval",

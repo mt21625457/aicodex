@@ -242,6 +242,7 @@ fn guardian_v3_feature_config_resolves_base_and_profile_toggles() {
     for (base, profile, enabled) in [
         ("guardianv3 = true", "", true),
         ("guardianv3 = false", "", false),
+        ("guardianv3 = [512, true, true, false, {}, {}, 1]", "", true),
         ("[guardianv3]", "", false),
         ("[guardianv3]\nenabled = true", "", true),
         ("[guardianv3]\nenabled = false", "", false),
@@ -291,6 +292,7 @@ fn guardian_v3_prompt_settings_do_not_implicitly_enable_the_feature() {
 [guardianv3]
 message_board_in_memory = true
 shadow_board_limit_mib = 32
+shadow_variant_split = { dedicated_turn = 90, persistent = 10 }
 [guardianv3.housekeeper]
 routing_instructions = "Group related deployment evidence."
 batch_limit = { mode = "tokens", limit = 50000 }
@@ -306,6 +308,10 @@ retrieval_instructions = "Search before assessing deployments."
         features.guardianv3,
         Some(FeatureToml::Config(crate::GuardianV3ConfigToml {
             shadow_board_limit_mib: std::num::NonZeroU32::new(32),
+            shadow_variant_split: Some(crate::GuardianV3ShadowVariantSplit {
+                dedicated_turn: 90,
+                persistent: 10,
+            }),
             shadow_enabled: None,
             enabled: None,
             message_board_in_memory: Some(true),
@@ -322,6 +328,19 @@ retrieval_instructions = "Search before assessing deployments."
             max_instruction_tokens: None,
         }))
     );
+}
+
+#[test]
+fn guardian_v3_shadow_split_requires_two_percentages_totaling_100() {
+    for split in [
+        "persistent = 100",
+        "dedicated_turn = 90, persistent = 9",
+        "dedicated_turn = 1, persistent = 100",
+        "dedicated_turn = 255, persistent = 101",
+    ] {
+        let input = format!("[guardianv3]\nshadow_variant_split = {{ {split} }}");
+        assert!(toml::from_str::<FeaturesToml>(&input).is_err(), "{split}");
+    }
 }
 
 #[test]
@@ -847,7 +866,7 @@ fn from_sources_ignores_removed_apply_patch_freeform_feature_key() {
 fn from_sources_accepts_and_ignores_removed_boolean_feature_values() {
     for enabled in [false, true] {
         let features_toml: FeaturesToml = toml::from_str(&format!(
-            "personality = {enabled}\nskill_search = {enabled}"
+            "analytics_plan_history = {enabled}\npersonality = {enabled}\nskill_search = {enabled}"
         ))
         .expect("legacy feature values should deserialize");
         let source = FeatureConfigSource {
@@ -1290,6 +1309,88 @@ fn guardian_v3_materialization_round_trips_resolved_overrides() {
             restored_features.apply_toml(&restored);
             assert_eq!(restored_features.enabled(Feature::GuardianV3), enabled);
         }
+    }
+}
+
+#[test]
+fn guardian_nested_flags_materialize_resolved_values_without_losing_policy() {
+    let mut config: FeaturesToml = toml::from_str(
+        r#"
+[guardianv2]
+thread_context = true
+review_threshold = 0.6
+[guardianv3]
+shadow_enabled = true
+shadow_variant_split = { dedicated_turn = 90, persistent = 10 }
+"#,
+    )
+    .expect("parse Guardian settings");
+    let mut features = Features::with_defaults();
+    for enabled in [false, true] {
+        features.set_enabled(Feature::GuardianV3Shadow, enabled);
+        config.entries = config.entries();
+        config.materialize_resolved_enabled(&features);
+        for feature in [Feature::GuardianV3Shadow, Feature::GuardianThreadContext] {
+            assert!(!config.entries.contains_key(feature.key()));
+            assert_eq!(
+                config.entries().get(feature.key()),
+                Some(&features.enabled(feature))
+            );
+        }
+        let serialized = toml::to_string(&config).expect("serialize Guardian settings");
+        let restored: FeaturesToml =
+            toml::from_str(&serialized).expect("round trip Guardian settings");
+        let mut resolved = Features::with_defaults();
+        resolved.apply_toml(&restored);
+        assert_eq!(resolved.enabled(Feature::GuardianV3Shadow), enabled);
+        assert!(!resolved.enabled(Feature::GuardianV3));
+        let Some(FeatureToml::Config(v2)) = restored.guardianv2 else {
+            panic!("expected Guardian V2 settings")
+        };
+        assert_eq!(v2.review_threshold, Some(0.6));
+        let Some(FeatureToml::Config(v3)) = restored.guardianv3 else {
+            panic!("expected Guardian V3 settings")
+        };
+        assert_eq!(
+            v3.shadow_variant_split,
+            Some(crate::GuardianV3ShadowVariantSplit {
+                dedicated_turn: 90,
+                persistent: 10,
+            })
+        );
+    }
+}
+
+#[test]
+fn materialization_removes_flat_duplicates_of_all_typed_feature_keys() {
+    let features = Features::with_defaults();
+    let typed = [
+        Feature::AsyncCompaction,
+        Feature::CodeMode,
+        Feature::CodeModeHost,
+        Feature::NonPrefixedMcpToolNames,
+        Feature::GuardianV2,
+        Feature::GuardianV3,
+        Feature::MultiAgentV2,
+        Feature::TokenBudget,
+        Feature::RolloutBudget,
+        Feature::CurrentTimeReminder,
+        Feature::ContextManagement,
+        Feature::SendMessageToUserAsync,
+        Feature::SleepTool,
+        Feature::NetworkProxy,
+        Feature::RuntimeAgentInstances,
+    ];
+    let mut config = FeaturesToml::from(BTreeMap::from(
+        typed.map(|feature| (feature.key().to_owned(), !features.enabled(feature))),
+    ));
+    config.materialize_resolved_enabled(&features);
+    let serialized = toml::to_string(&config).expect("serialize resolved settings");
+    let restored: FeaturesToml = toml::from_str(&serialized).expect("round trip features");
+    let entries = restored.entries();
+    for feature in typed {
+        assert!(!config.entries.contains_key(feature.key()));
+        assert_eq!(entries.get(feature.key()), Some(&features.enabled(feature)));
     }
 }
 

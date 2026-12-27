@@ -196,6 +196,15 @@ python_args=(
   --cargo-profile release
   --package-dir "$package_dir"
 )
+# AICodex release tags can differ from the Rust workspace version. Keep the
+# release package, voice manifest, and voice-free wheel on the same version.
+package_version="$release_version"
+if [[ -z "$package_version" && "${GITHUB_REF_TYPE:-}" == tag && "${GITHUB_REF_NAME:-}" == rust-v* ]]; then
+  package_version="${GITHUB_REF_NAME#rust-v}"
+fi
+if [[ -n "$package_version" ]]; then
+  python_args+=(--package-version "$package_version")
+fi
 if [[ -z "$voice_release_dir" ]]; then
   python_args+=(--archive-output "$gzip_archive_path" --archive-output "$zstd_archive_path")
 fi

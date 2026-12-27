@@ -171,6 +171,8 @@ fn explicit_restart_applies_feature_overrides_and_preserves_saved_settings() -> 
             "featureOverrides": {
                 "api_key_model_discovery": false,
                 "auth_elicitation": true,
+                "retired_toggle": true,
+                "guardianv3.shadow_enabled": false,
                 "connectors": true,
                 "apps": true
             }
@@ -218,6 +220,8 @@ fn explicit_restart_applies_feature_overrides_and_preserves_saved_settings() -> 
             serde_json::json!({
                 "api_key_model_discovery": discovery,
                 "auth_elicitation": true,
+                "retired_toggle": true,
+                "guardianv3.shadow_enabled": false,
                 "apps": false,
                 "network_proxy": false,
                 "send_message_to_user_async": true

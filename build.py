@@ -161,6 +161,21 @@ def _cargo_toml_with_workspace_version(text: str, version: str) -> str:
     )
 
 
+def prepare_release_workspace() -> None:
+    """Set the version in a disposable release checkout before Cargo or Bazel runs."""
+    version = read_aicodex_version()
+    if (
+        os.environ.get("GITHUB_REF_TYPE") != "tag"
+        or os.environ.get("GITHUB_REF_NAME") != f"rust-v{version}"
+    ):
+        raise RuntimeError("Release tag must match AICODEX_VERSION")
+    manifest = RUST_ROOT / "Cargo.toml"
+    text = manifest.read_text(encoding="utf-8")
+    manifest.write_text(
+        _cargo_toml_with_workspace_version(text, version), encoding="utf-8"
+    )
+
+
 @contextmanager
 def patched_rust_workspace_version(version: str) -> Iterator[None]:
     """Temporarily patch Cargo metadata so env!(\"CARGO_PKG_VERSION\") is correct."""

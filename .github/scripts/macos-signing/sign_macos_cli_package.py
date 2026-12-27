@@ -167,6 +167,8 @@ def main(configuration: bundle.ProfileConfiguration | None = None):
                     f"Bundled helper {name} must not have signing entitlements"
                 )
 
+    if provisioned and signing:
+        bundle.record_signed_voice_entrypoint(package)
     if provisioned and args.operation == "sign":
         archive = Path(os.environ["RUNNER_TEMP"]) / "provisioned-cli.zip"
         subprocess.run(["zip", "-q", "-r", str(archive), "."], cwd=package, check=True)

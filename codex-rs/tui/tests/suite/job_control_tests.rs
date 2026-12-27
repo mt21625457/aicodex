@@ -80,7 +80,7 @@ finally:
     let home = tempfile::tempdir()?;
     write_test_config_with_bundled_models(home.path(), &repo_root)?;
     let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
-        .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
+        .or_else(|_| codex_utils_cargo_bin::cargo_bin("aicodex"))?;
     let mut terminal = PtyCodex::start_binary(
         Path::new("python3"),
         &repo_root,

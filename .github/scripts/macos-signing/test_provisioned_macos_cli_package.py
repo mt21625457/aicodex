@@ -93,6 +93,35 @@ class ProvisioningTestCase(unittest.TestCase):
 
 
 class ProvisionedCliTests(ProvisioningTestCase):
+    def test_voice_hashes_follow_the_launcher_and_signed_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            voice = package / "codex-resources/voice/manifest.json"
+            voice.parent.mkdir(parents=True)
+            entry = package / "bin/aicodex"
+            entry.parent.mkdir()
+            entry.write_bytes(b"original")
+            hashes = {
+                "bin/aicodex": hashlib.sha256(b"original").hexdigest(),
+                "helper": "unchanged",
+            }
+            voice.write_text(json.dumps({"sha256": hashes}))
+            bundle.check_voice_entrypoint(package, provisioned=False)
+            binary = package / bundle.EXECUTABLE
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"signed")
+            entry.write_text(bundle.LAUNCHER)
+            with self.assertRaisesRegex(ValueError, "bin/aicodex"):
+                bundle.check_voice_entrypoint(package, provisioned=True)
+            bundle.record_signed_voice_entrypoint(package)
+            bundle.check_voice_entrypoint(package, provisioned=True)
+            self.assertEqual(
+                json.loads(voice.read_text())["sha256"]["helper"], "unchanged"
+            )
+            binary.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "CodexCLI.app"):
+                bundle.check_voice_entrypoint(package, provisioned=True)
+
     def test_profile_configuration_fails_closed(self):
         self.assertEqual(bundle.load_profile(self.configuration), self.profile)
         for changes in (

@@ -13,6 +13,7 @@ mod pending_thread_metadata;
 mod projects;
 mod read_thread;
 mod revert_thread;
+mod rollout_image_hydration;
 mod rollout_migration;
 // This lands before the reader PRs that consume the shared lineage resolver.
 #[allow(dead_code)]
@@ -21,11 +22,15 @@ mod search_threads;
 mod thread_attachments;
 mod thread_history;
 mod thread_history_materialization;
+#[cfg(test)]
+#[path = "thread_image_cleanup_tests.rs"]
+mod thread_image_cleanup_tests;
 mod thread_rollout_resolver;
 mod thread_sections;
 mod unarchive_thread;
 mod update_thread_metadata;
 
+pub use thread_history::ImageHydration;
 pub use thread_history::turn_sources::TurnChange;
 
 #[cfg(test)]
@@ -49,10 +54,12 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
+use codex_rollout::RolloutGitInfo;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::StateDbHandle;
@@ -120,6 +127,7 @@ use crate::StoredThreadSection;
 use crate::StoredThreadSectionsPage;
 use crate::ThreadAttachmentOwnerPage;
 use crate::ThreadAttachmentPage;
+use crate::ThreadHistoryHead;
 use crate::ThreadMetadataPatch;
 use crate::ThreadOccurrenceSearchPage;
 use crate::ThreadPage;
@@ -167,7 +175,8 @@ pub struct LocalThreadStore {
     /// Queue local history writers before they take a pool connection so readers
     /// can use the other connections while SQLite's single writer is busy.
     thread_history_writer: Arc<Semaphore>,
-    turn_changes: Arc<std::sync::OnceLock<Box<thread_history::turn_sources::Subscriber>>>,
+    pub(crate) turn_changes:
+        Arc<std::sync::OnceLock<Box<thread_history::turn_sources::Subscriber>>>,
     thread_data_cleanup: Option<Arc<ThreadDataCleanup>>,
     realtime_frames_local_enabled: Arc<AtomicBool>,
     #[cfg(test)]
@@ -341,6 +350,15 @@ impl LocalThreadStore {
     // Optional metadata must not compete with ordinary history on shared NFS storage.
     pub async fn turn_metadata_enabled(&self) -> bool {
         self.state_db.is_some() && matches!(self.config.sqlite.is_nfs().await, Ok(false))
+    }
+
+    /// Finds images owned by a thread even when an earlier deletion already removed its rollout.
+    pub async fn has_owned_thread_images(&self, thread_id: ThreadId) -> ThreadStoreResult<bool> {
+        codex_rollout::has_thread_images(self.config.codex_home.as_path(), &[thread_id])
+            .await
+            .map_err(|err| ThreadStoreError::Internal {
+                message: format!("failed to inspect thread images: {err}"),
+            })
     }
 
     async fn thread_history_db(&self) -> ThreadStoreResult<&sqlx::SqlitePool> {
@@ -534,17 +552,30 @@ impl LocalThreadStore {
         &self,
         params: ListTurnsParams,
         turn_id: Option<&str>,
+        images: ImageHydration,
     ) -> ThreadStoreResult<TurnPage> {
         let options = thread_history::TurnReadOptions {
             include_sources: true,
             turn_id,
+            images,
         };
         thread_history::list_turns(self, params, options).await
     }
 
-    /// Lists projection-backed items without enabling app-server routing yet.
+    /// Lists items with all image references resolved.
     pub async fn list_items(&self, params: ListItemsParams) -> ThreadStoreResult<ItemPage> {
-        thread_history::list_items(self, params).await
+        self.list_items_with_images(params, ImageHydration::Eager)
+            .await
+    }
+
+    /// Selects which images to load before projecting an item page or reading a single image.
+    /// Only eager pages can be returned to a client without further processing.
+    pub async fn list_items_with_images(
+        &self,
+        params: ListItemsParams,
+        images: ImageHydration,
+    ) -> ThreadStoreResult<ItemPage> {
+        thread_history::list_items(self, params, images).await
     }
 
     /// Reads the independent realtime projection without starting a runtime.
@@ -611,7 +642,23 @@ impl ThreadStore for LocalThreadStore {
     }
 
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move { live_writer::create_thread(self, params).await })
+        Box::pin(live_writer::create_thread(
+            self,
+            params,
+            RolloutGitInfo::CollectOnWrite,
+        ))
+    }
+
+    fn create_thread_with_git_info(
+        &self,
+        params: CreateThreadParams,
+        git_info: Option<GitInfo>,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(live_writer::create_thread(
+            self,
+            params,
+            RolloutGitInfo::Captured(git_info),
+        ))
     }
 
     fn stage_pending_thread_metadata(
@@ -723,6 +770,13 @@ impl ThreadStore for LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredModelContext> {
         Box::pin(async move { model_context::load_latest_model_context(self, params).await })
+    }
+
+    fn load_latest_fork_settings(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Vec<RolloutItem>> {
+        Box::pin(model_context::load_latest_fork_settings(self, thread_id))
     }
 
     fn read_original_history(
@@ -917,6 +971,10 @@ impl ThreadStore for LocalThreadStore {
         self.state_db.is_some()
     }
 
+    fn read_history_head(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ThreadHistoryHead> {
+        Box::pin(thread_history::read_history_head(self, thread_id))
+    }
+
     fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreFuture<'_, TurnPage> {
         Box::pin(LocalThreadStore::list_turns(self, params))
     }
@@ -1073,6 +1131,7 @@ mod tests {
     use codex_protocol::protocol::TurnContextItem;
     use codex_protocol::protocol::TurnStartedEvent;
     use codex_protocol::protocol::UserMessageEvent;
+    use codex_rollout::RolloutImageMode;
     use codex_rollout::RolloutItem;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
@@ -1311,6 +1370,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "test-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1511,6 +1571,7 @@ mod tests {
         live_thread
             .append_items(&[
                 RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+                    file_environment: None,
                     moderation: None,
                     message: "commentary".to_string(),
                     phase: Some(MessagePhase::Commentary),
@@ -1708,6 +1769,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "different-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1765,6 +1827,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "different-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -2258,6 +2321,7 @@ mod tests {
                     cwd: None,
                     model_provider: "test-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             })
             .await
@@ -2593,20 +2657,14 @@ mod tests {
             .expect("resume should succeed");
     }
 
-    #[tokio::test]
-    async fn indexed_live_thread_without_rollout_lists_only_untargeted_turns() {
-        let home = TempDir::new().expect("temp dir");
-        let config = test_config(home.path());
-        let runtime = codex_state::StateRuntime::init(
-            config.sqlite.clone(),
-            config.default_model_provider_id.clone(),
-        )
-        .await
-        .expect("state db should initialize");
-        let store = LocalThreadStore::new(config, Some(runtime));
+    async fn index_deferred_thread(
+        store: &LocalThreadStore,
+        forked_from_id: Option<ThreadId>,
+    ) -> (ThreadId, PathBuf) {
         let thread_id = ThreadId::new();
         let mut create_params = create_thread_params(thread_id);
         create_params.history_mode = ThreadHistoryMode::Paginated;
+        create_params.forked_from_id = forked_from_id;
         store
             .create_thread(create_params)
             .await
@@ -2623,7 +2681,23 @@ mod tests {
             .await
             .expect("write live settings")
             .expect("settings write should index the live thread");
-        assert!(!updated.rollout_path.expect("live rollout path").exists());
+        let path = updated.rollout_path.expect("live rollout path");
+        assert!(!path.exists());
+        (thread_id, path)
+    }
+
+    #[tokio::test]
+    async fn indexed_live_thread_without_rollout_lists_only_untargeted_turns() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = LocalThreadStore::new(config, Some(runtime));
+        let (thread_id, _) = index_deferred_thread(&store, None).await;
         let params = ListTurnsParams {
             thread_id,
             cursor: None,
@@ -2633,20 +2707,108 @@ mod tests {
             include_archived: false,
         };
         let page = store
-            .list_turns_with_sources(params.clone(), /*turn_id*/ None)
+            .list_turns_with_sources(params.clone(), /*turn_id*/ None, ImageHydration::Eager)
             .await
             .expect("untargeted history is empty");
         assert!(page.turns.is_empty());
+        assert_eq!(page.items_revision, None);
         assert!(page.next_cursor.is_none());
         assert!(page.backwards_cursor.is_none());
         let error = store
-            .list_turns_with_sources(params, Some("missing-turn"))
+            .list_turns_with_sources(params, Some("missing-turn"), ImageHydration::Eager)
             .await
             .expect_err("a requested turn must exist");
         assert!(matches!(
             error,
             ThreadStoreError::InvalidRequest { message } if message == "turn not found: missing-turn"
         ));
+    }
+
+    #[tokio::test]
+    async fn indexed_live_thread_without_rollout_has_an_empty_history_head() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = LocalThreadStore::new(config, Some(runtime.clone()));
+        let (thread_id, path) = index_deferred_thread(&store, None).await;
+        let head = store.read_history_head(thread_id).await.unwrap();
+        assert_eq!(head, ThreadHistoryHead::default());
+        assert_eq!(
+            crate::store::default_read_history_head(&store, thread_id)
+                .await
+                .unwrap(),
+            head
+        );
+        let items = ListItemsParams {
+            thread_id,
+            item_ids: None,
+            turn_id: None,
+            include_archived: true,
+            position: None,
+            page_size: 1,
+            sort_direction: crate::SortDirection::Desc,
+            sort_key: crate::ItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None,
+            before_updated_at_ordinal: None,
+        };
+        let page = store.list_items(items.clone()).await.unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.next_cursor.is_none());
+        assert!(page.backwards_cursor.is_none());
+        for params in [
+            ListItemsParams {
+                turn_id: Some("turn".into()),
+                ..items.clone()
+            },
+            ListItemsParams {
+                turn_id: Some("turn".into()),
+                item_ids: Some(vec!["item".into()]),
+                ..items.clone()
+            },
+            ListItemsParams {
+                position: Some(crate::ListItemsPosition::Cursor("invalid".into())),
+                ..items.clone()
+            },
+            ListItemsParams {
+                after_updated_at_ordinal: Some(1),
+                ..items.clone()
+            },
+            ListItemsParams {
+                before_updated_at_ordinal: Some(1),
+                ..items.clone()
+            },
+            ListItemsParams {
+                sort_key: crate::ItemSortKey::UpdatedAtOrdinal,
+                ..items.clone()
+            },
+            ListItemsParams {
+                page_size: 0,
+                ..items.clone()
+            },
+        ] {
+            assert!(matches!(
+                store.list_items(params).await,
+                Err(ThreadStoreError::InvalidRequest { .. })
+            ));
+        }
+        assert!(!path.exists());
+
+        let (fork, _) = index_deferred_thread(&store, Some(thread_id)).await;
+        assert!(store.read_history_head(fork).await.is_err());
+        runtime
+            .mark_archived(thread_id, &path, chrono::Utc::now())
+            .await
+            .unwrap();
+        assert!(store.read_history_head(thread_id).await.is_err());
+        runtime.mark_unarchived(thread_id, &path).await.unwrap();
+        store.discard_thread(thread_id).await.unwrap();
+        assert!(store.read_history_head(thread_id).await.is_err());
+        assert!(store.list_items(items).await.is_err());
     }
 
     #[tokio::test]
@@ -2747,6 +2909,7 @@ mod tests {
             cwd: Some(std::env::current_dir().expect("cwd")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
+            rollout_image_mode: RolloutImageMode::Inline,
         }
     }
 

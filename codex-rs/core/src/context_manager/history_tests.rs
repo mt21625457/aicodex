@@ -11,6 +11,8 @@ use crate::image_preparation::tests::FailingAttachmentStore;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use codex_attachment_store::InlineAttachmentStore;
+use codex_context_fragments::AnnotatedContent;
+use codex_context_fragments::message_from_parts;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::AgentPath;
@@ -20,6 +22,7 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ConfigurationReasoning;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -539,6 +542,21 @@ fn checkpoint_replayed_messages_keep_legacy_review_when_the_source_survives() {
         &[
             user_input_text_msg("Only publish privately."),
             assistant_msg("May I publish to the private repository?"),
+            message_from_parts(
+                "user",
+                vec![
+                    AnnotatedContent::text(
+                        "Yes, keep it private.",
+                        ContentItemKind("user.text".into()),
+                        ContentItemMetadata::user(),
+                    ),
+                    AnnotatedContent::text(
+                        "Could not read audio.",
+                        ContentItemKind("user.audio_preparation_error".into()),
+                        ContentItemMetadata::harness(),
+                    ),
+                ],
+            ),
         ],
         TruncationPolicy::Bytes(10_000),
     );
@@ -1432,7 +1450,7 @@ async fn for_prompt_annotated_preserves_metadata_while_normalizing_item() {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,abc".to_string(),
+                        image_url: Arc::from("data:image/png;base64,abc"),
                     },
                     detail: None,
                 },
@@ -1784,7 +1802,7 @@ async fn for_prompt_strips_media_when_model_does_not_support_it() {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/img.png".to_string(),
+                        image_url: Arc::from("https://example.com/img.png"),
                     },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 },
@@ -1832,7 +1850,7 @@ async fn for_prompt_strips_media_when_model_does_not_support_it() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/result.png".to_string(),
+                        image_url: Arc::from("https://example.com/result.png"),
                     },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 },
@@ -1862,7 +1880,7 @@ async fn for_prompt_strips_media_when_model_does_not_support_it() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/js-repl-result.png".to_string(),
+                        image_url: Arc::from("https://example.com/js-repl-result.png"),
                     },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 },
@@ -2008,7 +2026,7 @@ async fn for_prompt_strips_media_when_model_does_not_support_it() {
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "https://example.com/img.png".to_string(),
+                    image_url: Arc::from("https://example.com/img.png"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -2060,7 +2078,7 @@ async fn for_prompt_preserves_image_generation_calls_when_images_are_supported()
             id: Some(ResponseItemId::with_suffix("ig", "123")),
             status: "generating".to_string(),
             revised_prompt: Some("lobster".to_string()),
-            result: "Zm9v".to_string(),
+            result: Arc::from("Zm9v"),
             internal_chat_message_metadata_passthrough: None,
         },
         ResponseItem::Message {
@@ -2086,7 +2104,7 @@ async fn for_prompt_preserves_image_generation_calls_when_images_are_supported()
                 id: Some(ResponseItemId::with_suffix("ig", "123")),
                 status: "generating".to_string(),
                 revised_prompt: Some("lobster".to_string()),
-                result: "Zm9v".to_string(),
+                result: Arc::from("Zm9v"),
                 internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::Message {
@@ -2123,7 +2141,7 @@ async fn for_prompt_clears_image_generation_result_when_images_are_unsupported()
             id: Some(ResponseItemId::with_suffix("ig", "123")),
             status: "completed".to_string(),
             revised_prompt: Some("lobster".to_string()),
-            result: "Zm9v".to_string(),
+            result: Arc::from("Zm9v"),
             internal_chat_message_metadata_passthrough: None,
         },
     ]);
@@ -2149,7 +2167,7 @@ async fn for_prompt_clears_image_generation_result_when_images_are_unsupported()
                 id: Some(ResponseItemId::with_suffix("ig", "123")),
                 status: "completed".to_string(),
                 revised_prompt: Some("lobster".to_string()),
-                result: String::new(),
+                result: Arc::default(),
                 internal_chat_message_metadata_passthrough: None,
             },
         ]
@@ -2254,13 +2272,15 @@ fn remove_first_item_removes_matching_call_for_output() {
     assert_eq!(raw_items(&h), vec![]);
 }
 
-#[test]
-fn remove_first_item_handles_local_shell_pair() {
-    let items = vec![
+#[test_case(None, Some("call-3"); "call id")]
+#[test_case(Some("call-3"), None; "legacy item id")]
+#[test_case(Some("lsh_other"), Some("call-3"); "explicit call id takes precedence")]
+fn remove_first_item_handles_local_shell_pair(id: Option<&str>, call_id: Option<&str>) {
+    let [shell, output] = [
         ResponseItem::LocalShellCall {
             encrypted_content: None,
-            id: None,
-            call_id: Some("call-3".to_string()),
+            id: id.map(|id| ResponseItemId::from_server(id.to_owned())),
+            call_id: call_id.map(str::to_owned),
             status: LocalShellStatus::Completed,
             action: LocalShellAction::Exec(LocalShellExecAction {
                 command: vec!["echo".to_string(), "hi".to_string()],
@@ -2280,9 +2300,29 @@ fn remove_first_item_handles_local_shell_pair() {
             internal_chat_message_metadata_passthrough: None,
         },
     ];
-    let mut h = create_history_with_items(items);
+    let mut h = create_history_with_items(vec![shell.clone(), output.clone()]);
     h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
+
+    let mut reversed = create_history_with_items(vec![output.clone(), shell.clone()]);
+    reversed.remove_first_item();
+    assert_eq!(raw_items(&reversed), vec![]);
+
+    // A function call takes precedence even if a local shell call has the same ID.
+    let function = ResponseItem::FunctionCall {
+        id: None,
+        status: None,
+        encrypted_content: None,
+        name: "run".to_string(),
+        namespace: None,
+        arguments: "{}".to_string(),
+        call_id: "call-3".to_string(),
+        encrypted_function_args: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut collision = create_history_with_items(vec![output, shell.clone(), function]);
+    collision.remove_first_item();
+    assert_eq!(raw_items(&collision), vec![shell]);
 }
 
 #[tokio::test]
@@ -2934,6 +2974,73 @@ async fn normalization_retains_local_shell_outputs() {
         .for_prompt(&modalities, &InlineAttachmentStore)
         .await;
     assert_eq!(normalized, items);
+}
+
+#[test_case(None; "legacy item id")]
+#[test_case(Some("call_explicit"); "explicit call id takes precedence")]
+#[tokio::test]
+async fn restored_local_shell_pair_survives_item_id_stripping(call_id: Option<&str>) {
+    let paired_id = call_id.unwrap_or("lsh_legacy");
+    let mut history = ContextManager::default();
+    for payload in [
+        json!({
+            "type": "local_shell_call", "id": "lsh_legacy", "call_id": call_id,
+            "status": "completed", "action": {"type": "exec", "command": ["true"]},
+        }),
+        json!({"type": "function_call_output", "call_id": paired_id, "output": "original result"}),
+    ] {
+        let codex_history::RolloutItem::ResponseItem(envelope) =
+            from_value(json!({"type": "response_item", "payload": payload})).unwrap()
+        else {
+            panic!("expected a response item");
+        };
+        history.replay_annotated_item(&envelope, TruncationPolicy::Tokens(10_000));
+    }
+    let original = raw_items(&history);
+    assert!(matches!(
+        &original[0],
+        ResponseItem::LocalShellCall { call_id: stored, .. } if stored.as_deref() == call_id
+    ));
+    let mut prompt = history
+        .clone()
+        .for_prompt(&default_input_modalities(), &InlineAttachmentStore)
+        .await;
+    assert_eq!(prompt.len(), 2);
+    assert_eq!(
+        prompt[0].id().map(ResponseItemId::as_str),
+        Some("lsh_legacy")
+    );
+    crate::prepare_unstored_response_items(&mut prompt, "kimi-k2.7-code").unwrap();
+    assert!(matches!(
+        &prompt[0],
+        ResponseItem::LocalShellCall { id: None, call_id: Some(id), .. } if id == paired_id
+    ));
+    assert_eq!(prompt[1], original[1]);
+    assert_eq!(raw_items(&history), original);
+}
+
+#[test]
+fn restored_unfinished_legacy_local_shell_call_gets_one_stable_output() {
+    let mut history = create_history_with_items(vec![
+        from_value(json!({
+            "type": "local_shell_call", "id": "lsh_interrupted",
+            "status": "completed", "action": {"type": "exec", "command": ["true"]},
+        }))
+        .unwrap(),
+    ]);
+    history.restored_through_sequence = history.input_sequence();
+    let mut projected = history.clone();
+    projected.normalize_history(&default_input_modalities());
+    let once = raw_items(&projected);
+    assert_eq!(once.len(), 2);
+    assert!(matches!(
+        &once[1],
+        ResponseItem::FunctionCallOutput { id: Some(_), call_id: Some(id), output, .. }
+            if id == "lsh_interrupted" && output.text_content() == Some("aborted")
+    ));
+    projected.normalize_history(&default_input_modalities());
+    assert_eq!(raw_items(&projected), once);
+    assert_eq!(history.raw_items().len(), 1);
 }
 
 #[test]
@@ -3745,7 +3852,9 @@ fn image_data_url_payload_does_not_dominate_message_estimate() {
                 text: "Here is the screenshot".to_string(),
             },
             ContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
         ],
@@ -3821,7 +3930,9 @@ fn function_call_output_estimates_inline_and_file_images() {
                 text: "Screenshot captured".to_string(),
             },
             FunctionCallOutputContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
             FunctionCallOutputContentItem::InputImage {
@@ -3858,7 +3969,9 @@ fn image_data_url_payload_does_not_dominate_custom_tool_call_output_estimate() {
                 text: "Screenshot captured".to_string(),
             },
             FunctionCallOutputContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
         ]),
@@ -4085,7 +4198,7 @@ fn non_base64_image_urls_use_image_estimates() {
         role: "user".to_string(),
         content: vec![ContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: "https://example.com/foo.png".to_string(),
+                image_url: Arc::from("https://example.com/foo.png"),
             },
             detail: Some(DEFAULT_IMAGE_DETAIL),
         }],
@@ -4100,7 +4213,7 @@ fn non_base64_image_urls_use_image_estimates() {
         output: FunctionCallOutputPayload::from_content_items(vec![
             FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "file:///tmp/foo.png".to_string(),
+                    image_url: Arc::from("file:///tmp/foo.png"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -4230,8 +4343,9 @@ fn data_url_without_base64_marker_uses_image_estimate() {
         role: "user".to_string(),
         content: vec![ContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"
-                    .to_string(),
+                image_url: Arc::from(
+                    "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>",
+                ),
             },
             detail: Some(DEFAULT_IMAGE_DETAIL),
         }],
@@ -4257,7 +4371,9 @@ fn non_image_base64_data_url_uses_image_estimate() {
         namespace: None,
         output: FunctionCallOutputPayload::from_content_items(vec![
             FunctionCallOutputContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
         ]),
@@ -4279,7 +4395,9 @@ fn mixed_case_data_url_markers_are_adjusted() {
         id: None,
         role: "user".to_string(),
         content: vec![ContentItem::InputImage {
-            image: ImageReference::Inline { image_url },
+            image: ImageReference::Inline {
+                image_url: Arc::from(image_url),
+            },
             detail: Some(DEFAULT_IMAGE_DETAIL),
         }],
         phase: None,
@@ -4309,13 +4427,13 @@ fn multiple_inline_images_apply_multiple_fixed_costs() {
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url_one,
+                    image_url: Arc::from(image_url_one),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url_two,
+                    image_url: Arc::from(image_url_two),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -4352,7 +4470,9 @@ fn original_detail_images_scale_with_dimensions() {
         namespace: None,
         output: FunctionCallOutputPayload::from_content_items(vec![
             FunctionCallOutputContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(ImageDetail::Original),
             },
         ]),
@@ -4385,7 +4505,9 @@ fn original_detail_images_are_capped_at_max_patch_count() {
         namespace: None,
         output: FunctionCallOutputPayload::from_content_items(vec![
             FunctionCallOutputContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(ImageDetail::Original),
             },
         ]),
@@ -4421,7 +4543,9 @@ fn original_detail_webp_images_scale_with_dimensions() {
         namespace: None,
         output: FunctionCallOutputPayload::from_content_items(vec![
             FunctionCallOutputContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(ImageDetail::Original),
             },
         ]),

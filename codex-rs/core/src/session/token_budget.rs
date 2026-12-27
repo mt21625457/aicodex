@@ -1,5 +1,5 @@
 use super::session::Session;
-use super::turn_context::TurnContext;
+use super::step_context::StepContext;
 use crate::config::Config;
 use crate::config::TokenBudgetConfig;
 use crate::config::resolve_token_budget_config;
@@ -85,10 +85,6 @@ pub(super) fn resolve_token_budget(
     use_model_defaults: bool,
     model_info: &ModelInfo,
 ) -> Option<TokenBudgetConfig> {
-    if !use_model_defaults {
-        return configured_token_budget.cloned();
-    }
-
     let Some(model_defaults) = model_info
         .model_messages
         .as_ref()
@@ -97,10 +93,24 @@ pub(super) fn resolve_token_budget(
         return configured_token_budget.cloned();
     };
 
+    // Hosted note bodies belong in agent.thread_hint, even with custom budget prompts.
+    let mut configured_token_budget = configured_token_budget.cloned();
+    if let Some(budget) = &mut configured_token_budget
+        && budget.use_history_notes_extension
+        && model_defaults.history_notes_api_version.as_deref() == Some("harness_v1")
+    {
+        budget.context_window_as_tool_output = true;
+    }
+    if !use_model_defaults {
+        return configured_token_budget;
+    }
+
     let token_budget = TokenBudgetConfig {
         context_window_as_tool_output: configured_token_budget
+            .as_ref()
             .is_some_and(|budget| budget.context_window_as_tool_output),
         use_history_notes_extension: configured_token_budget
+            .as_ref()
             .is_some_and(|token_budget| token_budget.use_history_notes_extension),
         reminder_threshold_tokens: Some(model_defaults.reminder_threshold_tokens),
         reminder_message_template: model_defaults.reminder_message_template.to_string(),
@@ -117,7 +127,7 @@ pub(super) fn resolve_token_budget(
             %error,
             "ignoring invalid model-owned token-budget defaults"
         );
-        return configured_token_budget.cloned();
+        return configured_token_budget;
     }
 
     Some(token_budget)
@@ -164,10 +174,11 @@ pub(super) fn apply_model_defaults(config: &mut Config, model_info: &ModelInfo) 
 
 pub(super) async fn maybe_record(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     base_window_tokens_remaining: Option<i64>,
     allow_auto_compact_fallback: bool,
 ) {
+    let turn_context = &step_context.turn;
     if !turn_context.config.features.enabled(Feature::TokenBudget) {
         return;
     }
@@ -175,7 +186,7 @@ pub(super) async fn maybe_record(
         return;
     };
 
-    let Some(config) = turn_context.config.token_budget.as_ref() else {
+    let Some(config) = step_context.token_budget.as_ref() else {
         return;
     };
 
@@ -195,7 +206,7 @@ pub(super) async fn maybe_record(
                 ));
             sess.record_conversation_items(
                 turn_context,
-                turn_context.model_info(),
+                &step_context.settings.model_info,
                 std::slice::from_ref(&response_item),
             )
             .await;
@@ -221,7 +232,7 @@ pub(super) async fn maybe_record(
         ContextualUserFragment::into(crate::context::AutoCompactFallbackPrompt::new(prompt));
     sess.record_conversation_items(
         turn_context,
-        turn_context.model_info(),
+        &step_context.settings.model_info,
         std::slice::from_ref(&response_item),
     )
     .await;

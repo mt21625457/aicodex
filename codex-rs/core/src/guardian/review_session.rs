@@ -59,6 +59,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TokenUsage;
+use codex_protocol::turn_input::TurnStartOptions;
 use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -111,6 +112,7 @@ pub(crate) struct GuardianReviewSessionParams {
     // Checkpoint selection and thread-owned prompt evidence must use the same history.
     pub(crate) parent_history: ContextManager,
     pub(crate) spawn_config: Config,
+    pub(super) reviewer_header_model: Option<String>,
     pub(crate) node_repl_policy: GuardianNodeReplPolicy,
     pub(crate) request: GuardianApprovalRequest,
     pub(crate) category: GuardianScope,
@@ -154,6 +156,7 @@ pub struct GuardianReviewSessionReuseKey {
     node_repl_policy: String,
     model: Option<String>,
     actor_model: Option<Arc<codex_protocol::openai_models::CatalogModel>>,
+    reviewer_header_model: Option<String>,
     model_provider_id: String,
     model_provider: ModelProviderInfo,
     service_tier: Option<String>,
@@ -201,6 +204,7 @@ impl GuardianReviewSessionReuseKey {
             node_repl_policy: String::new(),
             model: spawn_config.model.clone(),
             actor_model: None,
+            reviewer_header_model: None,
             model_provider_id: spawn_config.model_provider_id.clone(),
             model_provider: spawn_config.model_provider.clone(),
             service_tier: spawn_config.service_tier.clone(),
@@ -245,6 +249,24 @@ impl GuardianReviewSessionReuseKey {
     }
 }
 
+pub(super) fn review_turn_start(
+    session: &Session,
+    context: &GuardianReviewContext,
+) -> TurnStartOptions {
+    let parent = context.turn();
+    let program = parent.cyber_access_program.filter(|_| {
+        crate::RequiredCyberAccessPrograms::for_thread(&session.services.thread_extension_data)
+            .is_none()
+    });
+    TurnStartOptions {
+        turn_trigger: Some("guardian_review".to_owned()),
+        cyber_access_program: codex_guardian_reviewer::guardian_cyber_access_program(program),
+        parent_turn_id: Some(parent.sub_id.clone()),
+        root_turn_id: parent.turn_metadata_state.root_turn_id(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn review_turn(
     session: &Session,
     context: &GuardianReviewContext,
@@ -274,7 +296,6 @@ pub(super) fn review_turn(
         .and_then(|environment| environment.cwd().to_abs_path().ok())
         .unwrap_or_else(|| context.turn().config.cwd.clone());
 
-    let parent_turn = context.turn();
     codex_guardian_reviewer::ReviewerTurn {
         items,
         environments: codex_protocol::protocol::TurnEnvironmentSelections::new(
@@ -286,17 +307,12 @@ pub(super) fn review_turn(
         personality: config.personality,
         model: review_model.model.clone(),
         reasoning_effort: review_model.reasoning_effort.clone(),
-        cyber_access_program: parent_turn.cyber_access_program.filter(|_| {
-            crate::RequiredCyberAccessPrograms::for_thread(&session.services.thread_extension_data)
-                .is_none()
-        }),
+        start: review_turn_start(session, context),
         parent_response_id: context
             .parent_response
             .as_ref()
             .map(|parent| parent.id.clone()),
         deny_threshold_basis_points,
-        parent_turn_id: parent_turn.sub_id.clone(),
-        root_turn_id: parent_turn.turn_metadata_state.root_turn_id(),
     }
 }
 
@@ -620,6 +636,7 @@ async fn run_review_on_session(
                 request,
                 evidence: PendingReviewContext {
                     context: prompt_items.context,
+                    optional: Default::default(),
                     elastic: params.spawn_config.guardian_sync_elastic_budget.clone(),
                 },
                 node_repl_evidence_sequence: node_repl_evidence_admission,
@@ -629,7 +646,7 @@ async fn run_review_on_session(
             &mut analytics_result,
         )
         .await;
-    let (turn_result, transcript_admitted) = match result {
+    let (turn_result, admitted) = match result {
         Ok(completed) => completed,
         Err(outcome) => {
             return ReviewSessionResult {
@@ -647,7 +664,7 @@ async fn run_review_on_session(
         .record_verdict_usage(&token_usage_at_review_start, &mut analytics_result)
         .await;
     if completed_review
-        || (transcript_admitted
+        || (admitted.is_some()
             && turn_result.turn_completed
             && turn_result.disposition == SessionDisposition::Reusable)
     {
@@ -717,8 +734,7 @@ pub(super) async fn prepare_verdict_session(
             ..Default::default()
         })
         .await?;
-    if !context.turn().model_info().computer_use_review_required()
-        || category != GuardianScope::ComputerUse
+    if !context.model_info.computer_use_review_required() || category != GuardianScope::ComputerUse
     {
         return Ok(());
     }
@@ -756,7 +772,7 @@ pub(super) async fn prepare_verdict_session(
                 .await?;
             review_session
                 .session
-                .record_context_updates_and_set_reference_context_item(step_context.as_ref())
+                .record_step_context(step_context.as_ref(), /*with_input*/ false)
                 .await?;
             Ok(())
         });
@@ -805,7 +821,7 @@ impl GuardianReviewSession {
         InitialHistory::Forked(self.session.guardian_fork_history().await)
     }
 
-    /// Returns the turn result and whether prompt finalization consumed its evidence.
+    /// Returns the included optional input count, or None if finalization never admitted the request.
     pub(super) async fn run_sync_verdict(
         &self,
         context: &GuardianReviewContext,
@@ -813,7 +829,7 @@ impl GuardianReviewSession {
         deadline: ReviewDeadline,
         cancel: Option<&CancellationToken>,
         analytics: &mut GuardianReviewAnalyticsResult,
-    ) -> Result<(ReviewTurnResult, bool), GuardianReviewSessionOutcome> {
+    ) -> Result<(ReviewTurnResult, Option<usize>), GuardianReviewSessionOutcome> {
         let store = &self.session.services.thread_extension_data;
         let deny_threshold_basis_points = turn.request.deny_threshold_basis_points;
         let selection = Arc::new(ReviewResponseSelection::new(
@@ -862,7 +878,10 @@ impl GuardianReviewSession {
         .await;
         store.remove::<super::PendingReviewRouting>();
         store.remove::<ReviewResponseSelection>();
-        let admitted = store.remove::<PendingReviewContext>().is_none();
+        store.remove::<PendingReviewContext>();
+        let admitted = store
+            .remove::<super::AdmittedReviewInputs>()
+            .map(|accepted| accepted.0);
         result.map(|turn| {
             let telemetry = store
                 .get::<crate::guardian_review::ShadowReviewSession>()

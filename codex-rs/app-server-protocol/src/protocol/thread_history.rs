@@ -68,9 +68,12 @@ use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
 use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
+use codex_secrets::redact_secrets;
 use codex_utils_path_uri::LegacyAppPathString;
 use serde::Deserialize;
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -289,6 +292,7 @@ pub struct ThreadHistoryBuilder {
     current_rollout_index: usize,
     next_rollout_index: usize,
     active_change_set: Option<ThreadHistoryChangeSet>,
+    live_metadata_only: bool,
 }
 
 impl Default for ThreadHistoryBuilder {
@@ -307,11 +311,25 @@ impl ThreadHistoryBuilder {
             current_rollout_index: 0,
             next_rollout_index: 0,
             active_change_set: None,
+            live_metadata_only: false,
+        }
+    }
+
+    /// Track Core event ordering for live transcript metadata. Only use this
+    /// instance for metadata lookups. LiveThreadProjection owns the payloads,
+    /// and persisted history always uses the full builder.
+    pub fn for_live_transcript_metadata() -> Self {
+        Self {
+            live_metadata_only: true,
+            ..Self::new()
         }
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            live_metadata_only: self.live_metadata_only,
+            ..Self::new()
+        };
     }
 
     pub fn finish(mut self) -> Vec<Turn> {
@@ -332,7 +350,7 @@ impl ThreadHistoryBuilder {
     }
 
     /// Snapshots active turn metadata without cloning its items.
-    /// Like the full snapshot, falls back to the last finished turn.
+    /// Falls back to the last finished turn when no turn is open.
     pub fn active_turn_metadata_snapshot(&self) -> Option<ThreadHistoryTurnMetadata> {
         self.current_turn
             .as_ref()
@@ -769,16 +787,19 @@ impl ThreadHistoryBuilder {
             return;
         };
 
+        // Raw response items bypass the redaction in CommandExecutionPresentation.
+        let command = redact_secrets(args.command);
         let command_actions = vec![CommandAction::Unknown {
-            command: args.command.clone(),
+            command: command.clone(),
         }];
         let item = ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: call_id.to_string(),
             plugin_id: None,
             script_path: None,
-            command: args.command,
+            command,
             cwd: legacy_app_path_string(args.cwd.unwrap_or_default()),
             process_id: None,
             source: CommandExecutionSource::UnifiedExecStartup,
@@ -801,33 +822,48 @@ impl ThreadHistoryBuilder {
         let Some(text) = output.body.to_text() else {
             return;
         };
-        let Some(existing) = self.find_command_execution_item(call_id, turn_id) else {
+        let Some(mut existing) = self.find_command_execution_item(call_id, turn_id) else {
             return;
         };
+        // A model-facing output can supply missing text but cannot reverse a
+        // Guardian decision or replace the process result with a stale preview.
+        if existing.terminal_status.is_some() && existing.has_output {
+            return;
+        }
         let parsed = parse_exec_command_response_text(&text);
-        let status = match parsed.exit_code {
-            Some(0) => CommandExecutionStatus::Completed,
-            Some(_) => CommandExecutionStatus::Failed,
-            None if parsed.process_id.is_some() => CommandExecutionStatus::InProgress,
-            None => CommandExecutionStatus::Completed,
+        let status = if let Some(status) = existing.terminal_status {
+            status
+        } else {
+            let status = match parsed.exit_code {
+                Some(0) => CommandExecutionStatus::Completed,
+                Some(_) => CommandExecutionStatus::Failed,
+                None if parsed.process_id.is_some() => CommandExecutionStatus::InProgress,
+                None => CommandExecutionStatus::Completed,
+            };
+            existing.process_id = parsed.process_id.or(existing.process_id);
+            existing.exit_code = parsed.exit_code.or(existing.exit_code);
+            existing.duration_ms = parsed.duration_ms.or(existing.duration_ms);
+            status
         };
         let item = ThreadItemPayload::CommandExecution {
             model_context: existing.model_context,
             sandbox_type: existing.sandbox_type,
+            executor_environment_id: existing.executor_environment_id,
             id: call_id.to_string(),
-            plugin_id: None,
-            script_path: None,
+            plugin_id: existing.plugin_id,
+            script_path: existing.script_path,
             command: existing.command,
             cwd: existing.cwd,
-            process_id: parsed.process_id.or(existing.process_id),
+            process_id: existing.process_id,
             source: existing.source,
             status,
             command_actions: existing.command_actions,
             aggregated_output: parsed
                 .aggregated_output
-                .or_else(|| (!text.is_empty()).then_some(text)),
-            exit_code: parsed.exit_code.or(existing.exit_code),
-            duration_ms: parsed.duration_ms.or(existing.duration_ms),
+                .or_else(|| (!text.is_empty()).then_some(text))
+                .map(redact_secrets),
+            exit_code: existing.exit_code,
+            duration_ms: existing.duration_ms,
             transcript_metadata: None,
         };
         self.upsert_item_in_turn_id(&existing.turn_id, item);
@@ -879,6 +915,7 @@ impl ThreadHistoryBuilder {
             transcript_metadata: None,
             delivery: payload.delivery,
             questions: payload.questions.clone(),
+            file_environment: payload.file_environment.clone(),
         });
     }
 
@@ -890,9 +927,12 @@ impl ThreadHistoryBuilder {
         // If the last item is a reasoning item, add the new text to the summary.
         let existing_item_change = {
             let tracking_changes = self.is_tracking_changes();
+            let keep_text = !self.live_metadata_only;
             let turn = self.ensure_turn();
             if let Some(ThreadItemPayload::Reasoning { summary, .. }) = turn.items.last_mut() {
-                summary.push(payload.text.clone());
+                if keep_text {
+                    summary.push(payload.text.clone());
+                }
                 let changed_item = if tracking_changes {
                     turn.items
                         .last()
@@ -931,9 +971,12 @@ impl ThreadHistoryBuilder {
         // If the last item is a reasoning item, add the new text to the content.
         let existing_item_change = {
             let tracking_changes = self.is_tracking_changes();
+            let keep_text = !self.live_metadata_only;
             let turn = self.ensure_turn();
             if let Some(ThreadItemPayload::Reasoning { content, .. }) = turn.items.last_mut() {
-                content.push(payload.text.clone());
+                if keep_text {
+                    content.push(payload.text.clone());
+                }
                 let changed_item = if tracking_changes {
                     turn.items
                         .last()
@@ -1302,7 +1345,7 @@ impl ThreadHistoryBuilder {
             status: String::new(),
             revised_prompt: None,
             image: GeneratedImageRef::Inline {
-                result: String::new(),
+                result: Arc::default(),
             },
             transparent_background: None,
             failure: None,
@@ -1886,7 +1929,8 @@ impl ThreadHistoryBuilder {
             let turn = self.ensure_turn();
             (turn.id.clone(), turn.items.len())
         };
-        let item = self.item_with_new_transcript_metadata(item, &turn_id, &item_id, order_index);
+        let metadata = self.next_transcript_metadata(&turn_id, &item_id, order_index);
+        let item = self.prepare_item(item, metadata);
         let changed_item = {
             let turn = self.ensure_turn();
             let changed_item = tracking_changes.then(|| (turn.id.clone(), item.clone()));
@@ -1908,15 +1952,16 @@ impl ThreadHistoryBuilder {
         self.upsert_item_in_current_turn(item);
     }
 
-    fn item_with_new_transcript_metadata(
-        &mut self,
-        item: ThreadItemPayload,
-        turn_id: &str,
-        item_id: &str,
-        order_index: usize,
+    fn prepare_item(
+        &self,
+        mut item: ThreadItemPayload,
+        metadata: TranscriptMetadata,
     ) -> ThreadItemPayload {
-        let metadata = self.next_transcript_metadata(turn_id, item_id, order_index);
-        item_with_transcript_metadata(item, metadata)
+        item.set_transcript_metadata(metadata);
+        if self.live_metadata_only {
+            discard_live_item_content(&mut item);
+        }
+        item
     }
 
     fn next_transcript_metadata(
@@ -1952,7 +1997,7 @@ impl ThreadHistoryBuilder {
                 .current_turn
                 .as_ref()
                 .filter(|turn| turn.id == turn_id)
-                .and_then(|turn| find_command_execution_in_items(&turn.id, &turn.items, item_id))
+                .and_then(|turn| find_command_execution_in_items(turn, item_id))
             {
                 return Some(snapshot);
             }
@@ -1960,7 +2005,7 @@ impl ThreadHistoryBuilder {
                 .turns
                 .iter()
                 .find(|turn| turn.id == turn_id)
-                .and_then(|turn| find_command_execution_in_items(&turn.id, &turn.items, item_id))
+                .and_then(|turn| find_command_execution_in_items(turn, item_id))
             {
                 return Some(snapshot);
             }
@@ -1968,11 +2013,11 @@ impl ThreadHistoryBuilder {
 
         self.current_turn
             .as_ref()
-            .and_then(|turn| find_command_execution_in_items(&turn.id, &turn.items, item_id))
+            .and_then(|turn| find_command_execution_in_items(turn, item_id))
             .or_else(|| {
-                self.turns.iter().find_map(|turn| {
-                    find_command_execution_in_items(&turn.id, &turn.items, item_id)
-                })
+                self.turns
+                    .iter()
+                    .find_map(|turn| find_command_execution_in_items(turn, item_id))
             })
     }
 
@@ -2009,13 +2054,16 @@ impl ThreadHistoryBuilder {
             (
                 turn.id.clone(),
                 turn.items.len(),
-                transcript_metadata_for_upsert(&turn.items, item.id()),
+                turn.item_index
+                    .lookup(&turn.items, item.id())
+                    .and_then(|index| turn.items[index].transcript_metadata())
+                    .cloned(),
             )
         };
         let metadata = existing_metadata.unwrap_or_else(|| {
             self.next_transcript_metadata(&metadata_turn_id, item.id(), order_index)
         });
-        let item = item_with_transcript_metadata(item, metadata);
+        let item = self.prepare_item(item, metadata);
         let turn = if let Some(turn_id) = turn_id {
             let Some(turn) = self.turn_mut(turn_id) else {
                 warn!(
@@ -2131,7 +2179,7 @@ impl ThreadHistoryBuilder {
 
     fn build_user_inputs(&self, payload: &UserMessageEvent) -> Vec<UserInput> {
         let mut content = Vec::new();
-        if !payload.message.trim().is_empty() {
+        if !payload.text_elements.is_empty() || !payload.message.trim().is_empty() {
             content.push(UserInput::Text {
                 text: payload.message.clone(),
                 text_elements: payload
@@ -2292,53 +2340,100 @@ fn convert_dynamic_tool_content_items(
 
 const TURN_ITEM_INDEX_THRESHOLD: usize = 32;
 
-/// Lazily indexes a turn's append-only item list. Replacements keep the same ID
+/// Lazily indexes a turn's items. Replacements keep the same ID
 /// and position; duplicate IDs continue to resolve to their first occurrence.
 /// Keep this index with its turn, including after completion and across rollback.
 #[derive(Default)]
-struct TurnItemIndex {
+pub(super) struct TurnItemIndex {
     positions: Option<HashMap<String, usize>>,
     // 与 first-position 索引同时懒构建，缓存 metadata 时保留重复 ID 的 last-wins。
     last_positions: Option<HashMap<String, usize>>,
 }
 
 impl TurnItemIndex {
-    fn push(&mut self, items: &mut Vec<ThreadItemPayload>, item: ThreadItemPayload) {
+    pub(super) fn push<T: Borrow<ThreadItemPayload>>(&mut self, items: &mut Vec<T>, item: T) {
         if let Some(positions) = &mut self.positions {
             positions
-                .entry(item.id().to_string())
+                .entry(item.borrow().id().to_string())
                 .or_insert(items.len());
         }
         if let Some(positions) = &mut self.last_positions {
-            positions.insert(item.id().to_string(), items.len());
+            positions.insert(item.borrow().id().to_string(), items.len());
         }
         items.push(item);
     }
 
-    fn position(&mut self, items: &[ThreadItemPayload], id: &str) -> Option<usize> {
+    pub(super) fn position(
+        &mut self,
+        items: &[impl Borrow<ThreadItemPayload>],
+        id: &str,
+    ) -> Option<usize> {
         if self.positions.is_none() && items.len() >= TURN_ITEM_INDEX_THRESHOLD {
             let mut positions = HashMap::with_capacity(items.len());
             let mut last_positions = HashMap::with_capacity(items.len());
             for (index, existing) in items.iter().enumerate() {
-                positions.entry(existing.id().to_string()).or_insert(index);
-                last_positions.insert(existing.id().to_string(), index);
+                let id = existing.borrow().id();
+                positions.entry(id.to_owned()).or_insert(index);
+                last_positions.insert(id.to_owned(), index);
             }
             self.positions = Some(positions);
             self.last_positions = Some(last_positions);
         }
 
+        self.lookup(items, id)
+    }
+
+    pub(super) fn lookup(
+        &self,
+        items: &[impl Borrow<ThreadItemPayload>],
+        id: &str,
+    ) -> Option<usize> {
         match &self.positions {
             Some(positions) => positions.get(id).copied(),
-            None => items.iter().position(|existing| existing.id() == id),
+            None => items
+                .iter()
+                .position(|existing| existing.borrow().id() == id),
+        }
+    }
+
+    pub(super) fn remove(&mut self, items: &mut Vec<impl Borrow<ThreadItemPayload>>, id: &str) {
+        let before = items.len();
+        items.retain(|item| item.borrow().id() != id);
+        if items.len() != before {
+            // Removing an item shifts later positions. Rebuild only on the next lookup.
+            self.positions = None;
+            self.last_positions = None;
         }
     }
 
     fn upsert<'a>(
         &mut self,
         items: &'a mut Vec<ThreadItemPayload>,
-        item: ThreadItemPayload,
+        mut item: ThreadItemPayload,
     ) -> &'a ThreadItemPayload {
         if let Some(index) = self.position(items, item.id()) {
+            // Legacy command events cannot represent these canonical fields.
+            if let (
+                ThreadItemPayload::CommandExecution {
+                    model_context,
+                    sandbox_type,
+                    executor_environment_id,
+                    ..
+                },
+                ThreadItemPayload::CommandExecution {
+                    model_context: old_context,
+                    sandbox_type: old_sandbox,
+                    executor_environment_id: old_environment,
+                    ..
+                },
+            ) = (&mut item, &mut items[index])
+            {
+                *model_context = model_context.take().or_else(|| old_context.take());
+                *sandbox_type = sandbox_type.or(*old_sandbox);
+                *executor_environment_id = executor_environment_id
+                    .take()
+                    .or_else(|| old_environment.take());
+            }
             items[index] = item;
             &items[index]
         } else {
@@ -2349,23 +2444,75 @@ impl TurnItemIndex {
     }
 }
 
-fn item_with_transcript_metadata(
-    mut item: ThreadItemPayload,
-    metadata: TranscriptMetadata,
-) -> ThreadItemPayload {
-    item.set_transcript_metadata(metadata);
-    item
-}
-
-fn transcript_metadata_for_upsert(
-    items: &[ThreadItemPayload],
-    item_id: &str,
-) -> Option<TranscriptMetadata> {
-    items
-        .iter()
-        .find(|existing_item| existing_item.id() == item_id)
-        .and_then(ThreadItemPayload::transcript_metadata)
-        .cloned()
+// Keep the original variant, ID, lifecycle and order. In particular, reasoning
+// fragments still coalesce and legacy wait events still see the canonical status.
+// Drop the large fields before the reducer clones a changed item for its caller.
+fn discard_live_item_content(item: &mut ThreadItemPayload) {
+    match item {
+        ThreadItemPayload::UserMessage { content, .. } => *content = Vec::new(),
+        ThreadItemPayload::HookPrompt { fragments, .. } => *fragments = Vec::new(),
+        ThreadItemPayload::AgentMessage { text, .. }
+        | ThreadItemPayload::Plan { text, .. }
+        | ThreadItemPayload::EnteredReviewMode { review: text, .. }
+        | ThreadItemPayload::ExitedReviewMode { review: text, .. } => *text = String::new(),
+        ThreadItemPayload::FunctionCallOutput { output, .. } => {
+            *output = codex_protocol::models::FunctionCallOutputBody::Text(String::new());
+        }
+        ThreadItemPayload::Reasoning {
+            summary, content, ..
+        } => {
+            *summary = Vec::new();
+            *content = Vec::new();
+        }
+        ThreadItemPayload::CommandExecution {
+            command,
+            command_actions,
+            aggregated_output,
+            ..
+        } => {
+            *command = String::new();
+            *command_actions = Vec::new();
+            *aggregated_output = None;
+        }
+        ThreadItemPayload::FileChange { changes, .. } => *changes = Vec::new(),
+        ThreadItemPayload::McpToolCall {
+            arguments,
+            result,
+            error,
+            ..
+        } => {
+            *arguments = serde_json::Value::Null;
+            *result = None;
+            *error = None;
+        }
+        ThreadItemPayload::DynamicToolCall {
+            arguments,
+            content_items,
+            ..
+        } => {
+            *arguments = serde_json::Value::Null;
+            *content_items = None;
+        }
+        ThreadItemPayload::CollabAgentToolCall {
+            prompt,
+            agents_states,
+            ..
+        } => {
+            *prompt = None;
+            *agents_states = HashMap::new();
+        }
+        ThreadItemPayload::WebSearch(search) => search.results = None,
+        ThreadItemPayload::ImageGeneration(image) => {
+            image.image = GeneratedImageRef::Inline {
+                result: Arc::default(),
+            };
+            image.input_images = Vec::new();
+        }
+        ThreadItemPayload::ImageView { .. }
+        | ThreadItemPayload::Sleep(_)
+        | ThreadItemPayload::SubAgentActivity { .. }
+        | ThreadItemPayload::ContextCompaction { .. } => {}
+    }
 }
 
 fn reasoning_texts_equivalent(left: &[String], right: &[String]) -> bool {
@@ -2474,8 +2621,13 @@ fn legacy_app_path_string(path: String) -> LegacyAppPathString {
 #[derive(Debug, Clone, PartialEq)]
 struct CommandExecutionItemSnapshot {
     turn_id: String,
+    plugin_id: Option<String>,
+    script_path: Option<String>,
+    terminal_status: Option<CommandExecutionStatus>,
+    has_output: bool,
     model_context: Option<codex_protocol::items::ModelInvocationContext>,
     sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+    executor_environment_id: Option<String>,
     command: String,
     cwd: LegacyAppPathString,
     process_id: Option<String>,
@@ -2486,15 +2638,19 @@ struct CommandExecutionItemSnapshot {
 }
 
 fn find_command_execution_in_items(
-    turn_id: &str,
-    items: &[ThreadItemPayload],
+    turn: &PendingTurn,
     item_id: &str,
 ) -> Option<CommandExecutionItemSnapshot> {
-    items.iter().find_map(|item| match item {
+    turn.items.iter().find_map(|item| match item {
         ThreadItemPayload::CommandExecution {
             id,
+            plugin_id,
+            script_path,
+            status,
+            aggregated_output,
             model_context,
             sandbox_type,
+            executor_environment_id,
             command,
             cwd,
             process_id,
@@ -2504,9 +2660,29 @@ fn find_command_execution_in_items(
             duration_ms,
             ..
         } if id == item_id => Some(CommandExecutionItemSnapshot {
-            turn_id: turn_id.to_string(),
+            turn_id: turn.id.clone(),
+            plugin_id: plugin_id.clone(),
+            script_path: script_path.clone(),
+            // Plain model output without an exit code is provisionally displayed
+            // as completed. A later process result can still correct that guess.
+            terminal_status: match status {
+                CommandExecutionStatus::InProgress => None,
+                CommandExecutionStatus::Completed
+                    if exit_code.is_none()
+                        && turn
+                            .item_times
+                            .get(item_id)
+                            .and_then(|times| times.completed_at_ms)
+                            .is_none() =>
+                {
+                    None
+                }
+                _ => Some(status.clone()),
+            },
+            has_output: aggregated_output.is_some(),
             model_context: model_context.clone(),
             sandbox_type: *sandbox_type,
+            executor_environment_id: executor_environment_id.clone(),
             command: command.clone(),
             cwd: cwd.clone(),
             process_id: process_id.clone(),

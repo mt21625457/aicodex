@@ -29,15 +29,14 @@ pub(super) fn select_parent_compaction(
     sampler: &LunaSampler,
     parent_model_hash: Option<&str>,
 ) -> Result<ParentCompaction, ParentCompactionError> {
+    if mode == GuardianContextMode::Independent {
+        return Ok(ParentCompaction { item: None });
+    }
+    // A different model may have produced the checkpoint before the current tool call.
     let checkpoint = history.latest_compaction();
-    let model_hash = match mode {
-        GuardianContextMode::Independent => {
-            return Ok(ParentCompaction { item: None });
-        }
-        GuardianContextMode::Legacy => parent_model_hash,
-        GuardianContextMode::ThreadOwned => checkpoint.and_then(|checkpoint| checkpoint.model_hash),
-    };
-    let compatible = sampler.supports_parent_compaction(model_hash, parent_model_hash);
+    let compatible = checkpoint.is_some_and(|checkpoint| {
+        sampler.supports_parent_compaction(checkpoint, parent_model_hash)
+    });
     if mode == GuardianContextMode::ThreadOwned
         && checkpoint.is_some()
         && (!config.reuse_parent_compaction || !compatible)
@@ -46,16 +45,14 @@ pub(super) fn select_parent_compaction(
     }
     let item = if config.reuse_parent_compaction {
         match encrypted_parent_compaction(checkpoint, config.max_parent_compaction_tokens) {
-            Ok(item) => item,
+            // Legacy can use raw history, but oversized items must still fail validation.
+            Ok(item) => item.filter(|_| compatible),
             Err(ParentCompactionError::Unusable) if mode == GuardianContextMode::Legacy => None,
             Err(error) => return Err(error),
         }
     } else {
         None
     };
-    // Legacy has raw history, so it can omit an incompatible checkpoint. Validate its size
-    // before omission, preserving the previous failure behavior for oversized items.
-    let item = item.filter(|_| mode == GuardianContextMode::ThreadOwned || compatible);
     Ok(ParentCompaction { item })
 }
 

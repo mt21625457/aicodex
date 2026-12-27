@@ -37,6 +37,8 @@ impl ResponsesWebsocketClient {
         let headers = merge_request_headers(&self.provider.headers, extra_headers, default_headers);
         let mut headers = self.auth.apply_auth_headers(headers).await?;
         crate::aicodex_app_proof::apply_to_headers(&mut headers, "GET", ws_url.as_str());
+        // The connector generates Host from the URL unless the final headers supply it.
+        let uses_url_host = !headers.contains_key(http::header::HOST);
         let (stream, _response, server_reasoning_included, server_model) =
             connect_websocket(ws_url, headers, connector, turn_state)
                 .await
@@ -46,6 +48,7 @@ impl ResponsesWebsocketClient {
             self.provider.stream_idle_timeout,
             server_reasoning_included,
             server_model,
+            uses_url_host,
             telemetry,
             crate::request_budget::RequestBudget::for_provider(&self.provider),
         ))

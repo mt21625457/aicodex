@@ -7,8 +7,10 @@ use std::time::Instant;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_exec_server::ExecServerError;
+use codex_http_client::RetryAfter;
 use futures::future::BoxFuture;
 use rmcp::service::ClientInitializeError;
+use rmcp::service::ServiceError;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 use tokio::time;
 use tracing::warn;
@@ -16,6 +18,7 @@ use tracing::warn;
 use crate::http_client_adapter::HttpHandshake;
 use crate::http_client_adapter::StreamableHttpClientAdapterError;
 
+use super::ClientOperationError;
 use super::InitializeContext;
 use super::InitializeMode;
 use super::PendingTransport;
@@ -98,7 +101,7 @@ impl RmcpClient {
                 state.deadline =
                     attempt_timeout.and_then(|duration| Instant::now().checked_add(duration));
                 state.final_attempt = retry.is_none();
-                state.last_error_status = None;
+                state.last_rejection = None;
             }
             let error = match self
                 .connect_pending_transport(transport, initialize_context, attempt_timeout)
@@ -116,6 +119,17 @@ impl RmcpClient {
             let Some(operation) = Self::retryable_initialize_operation(&error) else {
                 return Err(error);
             };
+            let deadline = match mode {
+                InitializeMode::ExpiredReplyRecovery(Some(end)) => {
+                    Some(retry_deadline.map_or(end, |local| local.min(end)))
+                }
+                _ => retry_deadline,
+            };
+            let Some(delay) =
+                startup_retry_delay(delay_ms, Self::startup_retry_after(&error), deadline)
+            else {
+                return Err(error);
+            };
 
             // 传输错误可带完整 URL、响应正文或动态凭据。保留服务器和失败阶段，不展开错误链。
             warn!(
@@ -124,11 +138,10 @@ impl RmcpClient {
                 http_status = ?crate::startup_http_status(&error),
                 attempt = attempt + 1,
                 max_attempts = retry_delays_ms.len() + 1,
-                delay_ms,
+                delay_ms = delay.as_millis(),
                 "streamable HTTP MCP initialize failed with a retryable error; retrying"
             );
-            let delay = Duration::from_millis(delay_ms);
-            if !sleep_with_retry_deadline(delay, retry_deadline).await {
+            if !sleep_with_retry_deadline(delay, deadline).await {
                 return Err(initialize_timeout_error(timeout, delay));
             }
             let pending = Self::pending_transport_for(&self.transport_recipe, mode);
@@ -139,6 +152,27 @@ impl RmcpClient {
                 None => pending.await?,
             };
         }
+    }
+
+    /// Keep the original server deadline across startup and later reconnects.
+    pub fn startup_retry_after(error: &anyhow::Error) -> Option<RetryAfter> {
+        error.chain().find_map(|source| {
+            if let Some(error) = source.downcast_ref::<HandshakeError>() {
+                return error.retry_after;
+            }
+            source.downcast_ref::<ClientOperationError>()?.retry_after()
+        })
+    }
+
+    /// Only retry explicit transient rejections before a session was established.
+    pub fn is_transient_http_initialize_error(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<HandshakeError>().is_some_and(|error| {
+            matches!(error.status, Some(408 | 429 | 500 | 502 | 503 | 504))
+                && matches!(
+                    handshake_http_error(&error.source),
+                    Some(("send initialize request" | "send discover request", _))
+                )
+        })
     }
 
     /// 只返回允许重试的握手阶段。回退后的失败仍由最后一次协议协商决定。
@@ -162,6 +196,24 @@ impl RmcpClient {
                 _ => None,
             }
         })
+    }
+
+    pub(crate) fn task_poll_retry_delay(
+        error: &ClientOperationError,
+        attempt: usize,
+    ) -> Option<Duration> {
+        let delay = Duration::from_millis(*STREAMABLE_HTTP_RETRY_DELAYS_MS.get(attempt)?);
+        let ClientOperationError::Service(ServiceError::TransportSend(transport)) = error else {
+            return None;
+        };
+        let error = transport.error.downcast_ref()?;
+        if !Self::is_retryable_streamable_http_error(error) {
+            return None;
+        }
+        if let Some(hint) = http_retry_after(error) {
+            return Some(delay.max(hint.remaining_delay()));
+        }
+        Some(delay)
     }
 
     pub(super) fn is_retryable_streamable_http_error(
@@ -203,6 +255,44 @@ impl RmcpClient {
             _ => false,
         }
     }
+}
+
+impl ClientOperationError {
+    pub(super) fn retry_after(&self) -> Option<RetryAfter> {
+        let Self::Service(ServiceError::TransportSend(transport)) = self else {
+            return None;
+        };
+        http_retry_after(transport.error.downcast_ref()?)
+    }
+}
+
+fn http_retry_after(
+    error: &StreamableHttpError<StreamableHttpClientAdapterError>,
+) -> Option<RetryAfter> {
+    match error {
+        StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
+            retry_after,
+            ..
+        }) => *retry_after,
+        _ => None,
+    }
+}
+
+// If the server asks us to wait beyond this startup, preserve the rejection
+// and its deadline for the next turn instead of converting it to a timeout.
+pub(super) fn startup_retry_delay(
+    local_ms: u64,
+    hint: Option<RetryAfter>,
+    deadline: Option<Instant>,
+) -> Option<Duration> {
+    let local = Duration::from_millis(local_ms);
+    let Some(hint) = hint else {
+        return Some(local);
+    };
+    let delay = local.max(hint.remaining_delay());
+    deadline
+        .is_none_or(|end| delay < end.saturating_duration_since(Instant::now()))
+        .then_some(delay)
 }
 
 // After fallback the initialize failure determines whether to retry.
@@ -257,6 +347,7 @@ pub(crate) struct HandshakeError {
     #[source]
     pub(super) source: ClientInitializeError,
     pub(crate) status: Option<u16>,
+    pub(super) retry_after: Option<RetryAfter>,
 }
 
 #[cfg(test)]

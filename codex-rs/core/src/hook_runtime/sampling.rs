@@ -8,6 +8,7 @@ use super::hooks_for_model_request;
 use super::run_model_request_hooks;
 use super::thread_spawn_subagent_hook_context;
 use super::tool_hook_cwd;
+use crate::client::ModelClientSession;
 use crate::client::OpenedModelResponse;
 use crate::client_common::SamplingStream;
 use crate::session::session::Session;
@@ -28,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) struct SamplingRequest {
-    id: Uuid,
+    pub(crate) id: Uuid,
     attempts: u32,
     kind: SamplingKind,
 }
@@ -39,6 +40,19 @@ impl SamplingRequest {
             id: Uuid::new_v4(),
             attempts: 0,
             kind,
+        }
+    }
+
+    /// Use the request's actual provider, which may differ from the thread default.
+    /// A model switch during compaction is still an attempt on the same request.
+    pub(crate) fn prepare_transport(&self, client: &ModelClientSession) {
+        if self.attempts == 0
+            && matches!(
+                self.kind,
+                SamplingKind::Sampling | SamplingKind::ForegroundCompaction
+            )
+        {
+            client.retry_websocket_at_request_start();
         }
     }
 
@@ -229,5 +243,39 @@ impl SamplingAttempt {
             post.schedule(session, event);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_protocol::error::CodexErr;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn websocket_recovery_only_reopens_the_selected_provider_on_a_new_request() {
+        let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let client = &session.services.model_client;
+        let mut provider = turn.provider.info().clone();
+        provider.name = "alternate".to_string();
+        provider.supports_websockets = true;
+        let mut selected = client
+            .new_session_for_provider(codex_model_provider::create_model_provider(provider, None));
+        let mut initial = client.new_session();
+        tokio::time::pause();
+        for stream in [&mut selected, &mut initial] {
+            assert!(
+                stream.try_switch_fallback_transport(&turn.session_telemetry, &CodexErr::Timeout)
+            );
+        }
+        tokio::time::advance(Duration::from_mins(5)).await;
+        let mut previous = SamplingRequest::new(SamplingKind::Sampling);
+        previous.attempts = 1;
+        previous.prepare_transport(&selected);
+        SamplingRequest::new(SamplingKind::BackgroundCompaction).prepare_transport(&selected);
+        assert!(!selected.responses_websocket_enabled_for_model("gpt-5.5"));
+        SamplingRequest::new(SamplingKind::ForegroundCompaction).prepare_transport(&selected);
+        assert!(selected.responses_websocket_enabled_for_model("gpt-5.5"));
+        assert!(!initial.responses_websocket_enabled_for_model("gpt-5.5"));
     }
 }

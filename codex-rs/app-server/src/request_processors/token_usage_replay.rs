@@ -378,6 +378,7 @@ mod tests {
         )));
         items.push(RolloutItem::EventMsg(EventMsg::AgentMessage(
             AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "large answer 汉字\n".repeat(8192),
                 phase: None,
@@ -455,6 +456,7 @@ mod tests {
                 ..Default::default()
             })),
             RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "first answer".to_string(),
                 phase: None,

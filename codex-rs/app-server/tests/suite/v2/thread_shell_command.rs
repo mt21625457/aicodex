@@ -196,6 +196,7 @@ async fn thread_shell_command_history_full_responses_include_persisted_command_e
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: thread.id.clone(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: Some(SortDirection::Asc),
@@ -213,6 +214,7 @@ async fn thread_shell_command_history_full_responses_include_persisted_command_e
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: thread.id.clone(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: Some(SortDirection::Asc),

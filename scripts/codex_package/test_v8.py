@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,48 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from codex_package import v8
 from codex_package.targets import TARGET_SPECS, TargetSpec
+
+GNU = "x86_64-unknown-linux-gnu"
+PAIR = {
+    "RUSTY_V8_ARCHIVE": "/path with spaces/v8.a",
+    "RUSTY_V8_SRC_BINDING_PATH": "/path with spaces/binding.rs",
+}
+PAIR_WITH_DIGEST = {**PAIR, "RUSTY_V8_ARCHIVE_SHA256": "f" * 64}
+
+
+class V8PackageTest(unittest.TestCase):
+    def test_package_build_requests_bazel_pair_without_leaking_import_path(self):
+        builder = MagicMock()
+        builder.cargo_env.return_value = PAIR_WITH_DIGEST
+        original_path = sys.path.copy()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.dict(sys.modules, {"build_cargo_v8": builder}),
+        ):
+            self.assertEqual(v8.cargo_v8_env(GNU), PAIR_WITH_DIGEST)
+        builder.cargo_env.assert_called_once_with(GNU)
+        self.assertEqual(sys.path, original_path)
+
+    def test_native_and_explicit_inputs_bypass_bazel(self):
+        for override in ({"V8_FROM_SOURCE": "1"}, PAIR, PAIR_WITH_DIGEST):
+            with (
+                self.subTest(override=override),
+                patch.dict(os.environ, override, clear=True),
+            ):
+                self.assertEqual(v8.cargo_v8_env(GNU), {})
+                self.assertEqual(v8.resolve_codex_v8_cargo_env(TARGET_SPECS[GNU]), {})
+
+    def test_partial_override_or_skipped_archive_fails_before_build(self):
+        for key in (
+            "RUSTY_V8_ARCHIVE",
+            "RUSTY_V8_SRC_BINDING_PATH",
+            "RUSTY_V8_SKIP_DOWNLOAD",
+        ):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "1"}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, key):
+                    v8.cargo_v8_env(GNU)
+                with self.assertRaisesRegex(RuntimeError, key):
+                    v8.resolve_codex_v8_cargo_env(TARGET_SPECS[GNU])
 
 
 class FetchCodexV8ArtifactsTest(unittest.TestCase):

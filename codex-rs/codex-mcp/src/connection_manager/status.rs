@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_protocol::mcp::McpServerConnectionStatus;
 
 use super::McpConnectionSet;
 use crate::McpServerKey;
-use crate::server::McpServerConnectionIdentity;
 
 impl McpConnectionSet {
     pub(crate) fn has_failed_startup_for_retry(&self) -> bool {
@@ -25,7 +25,11 @@ impl McpConnectionSet {
 
     /// 只检查现有连接。状态页可等待同一线程正在进行的握手，不能唤醒休眠连接，
     /// 也不能在凭据可能变化或上次启动已失败时阻止独立的重新发现。
-    pub(crate) async fn has_reusable_status_catalog(&self, key: &McpServerKey) -> bool {
+    pub(crate) async fn has_reusable_status_catalog(
+        &self,
+        key: &McpServerKey,
+        requested_store: OAuthCredentialsStoreMode,
+    ) -> bool {
         let Some(view) = self.servers.get(key) else {
             return false;
         };
@@ -34,7 +38,7 @@ impl McpConnectionSet {
             && connection
                 .identity
                 .as_ref()
-                .is_some_and(McpServerConnectionIdentity::has_fixed_status_credentials)
+                .is_some_and(|identity| identity.has_fixed_status_credentials(requested_store))
             && matches!(
                 connection.client.connection_status().await,
                 McpServerConnectionStatus::Starting | McpServerConnectionStatus::Connected

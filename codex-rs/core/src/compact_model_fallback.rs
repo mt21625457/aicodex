@@ -1,4 +1,4 @@
-use crate::session::turn_context::TurnContext;
+use crate::session::step_context::StepContext;
 use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionReason;
 use codex_otel::SessionTelemetry;
@@ -10,13 +10,13 @@ use tracing::warn;
 /// Returns whether a failed compaction attempt should use the current model.
 pub(crate) fn should_retry_with_current_model(
     error: &CodexErr,
-    previous: &TurnContext,
-    current: &TurnContext,
+    previous: &StepContext,
+    current: &StepContext,
 ) -> bool {
     // Older endpoints reject compaction on a retired model with a message-only
     // HTTP 400. Allow the single switch to the user's current model, never a
     // transport retry, a structured invalid request, or an in-stream error.
-    let model_changed = previous.model_info().slug != current.model_info().slug;
+    let model_changed = previous.settings.model_info.slug != current.settings.model_info.slug;
     let legacy_rejection = model_changed
         && matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
         && error.subreason() == Some(CodexErrorSubreason::LegacyHttpMessage);
@@ -29,13 +29,15 @@ pub(crate) fn should_retry_with_current_model(
                 | CodexErrorDetails::WorkspaceAccessDenied(_)
                 | CodexErrorDetails::ContentPolicyViolation { .. }
         )
-        || (!model_changed && previous.cyber_access_program == current.cyber_access_program)
+        || (!model_changed
+            && previous.turn.cyber_access_program == current.turn.cyber_access_program)
     {
         return false;
     }
 
-    current.provider.info().is_openai()
+    current.turn.provider.info().is_openai()
         && current
+            .turn
             .auth_manager
             .as_deref()
             .and_then(codex_login::AuthManager::auth_cached)

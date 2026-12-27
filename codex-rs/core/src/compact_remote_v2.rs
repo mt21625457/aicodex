@@ -1,7 +1,6 @@
 use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use crate::compact_retained_tool_outputs::is_retained_tool_output;
 use crate::session::FileAudioDurations;
@@ -9,6 +8,7 @@ use crate::session::FileAudioDurations;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::client::ResponsesHttpExecutor;
+use crate::client::ResponsesTurnState;
 use crate::client::SamplingOptions;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
@@ -36,6 +36,7 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::terminal_error_event;
 use crate::session::RequestEffortUsage;
 use crate::session::SamplingInterrupt;
 use crate::session::session::Session;
@@ -117,6 +118,8 @@ enum CompactionRequestTransport<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionFallback {
     Foreground,
+    /// Reserve the incoming text when checking the installed history.
+    BeforeInput(i64),
     Skip,
 }
 
@@ -228,11 +231,6 @@ async fn run_remote_compact_task_inner(
     } else {
         None
     };
-    let candidate = if candidate.is_none() && fallback == CompactionFallback::Foreground {
-        crate::session::async_compaction::wait_for_pending(sess, step_context).await
-    } else {
-        candidate
-    };
     // Box the combined request/install future to keep it off the turn stack.
     let result = Box::pin(run_compaction(
         sess,
@@ -288,9 +286,10 @@ async fn run_remote_compact_task_inner(
             sess.track_turn_codex_error(turn_context, &err);
             // Pre-turn failures are reported by run_turn after preserving the incoming prompt.
             if !matches!(phase, CompactionPhase::PreTurn) {
-                let event = EventMsg::Error(
-                    err.to_error_event(Some("Error running remote compact task".to_string())),
-                );
+                let event = EventMsg::Error(terminal_error_event(
+                    &err,
+                    Some("Error running remote compact task".to_string()),
+                ));
                 sess.send_event(turn_context, event).await;
             }
             Err(err)
@@ -323,7 +322,7 @@ async fn run_remote_compaction_request_v2(
                 .await;
             let trace = InferenceTraceContext::disabled();
             // Replay the routing token without letting this request change foreground routing.
-            let turn_state = Arc::new(turn_state.clone().map(OnceLock::from).unwrap_or_default());
+            let mut turn_state = ResponsesTurnState::new(auth_owner.clone(), turn_state.clone());
             let provider_session = (sess.services.model_client.provider_info()
                 != turn_context.provider.info())
             .then(|| {
@@ -336,7 +335,7 @@ async fn run_remote_compaction_request_v2(
                 None => ResponsesHttpExecutor::new(&sess.services.model_client),
             };
             let send = http_executor.stream_responses_http(
-                &turn_state,
+                &mut turn_state,
                 auth_owner.clone(),
                 /*event_sender*/ None,
                 prompt,
@@ -368,23 +367,24 @@ async fn run_remote_compaction_request_v2(
         }
         CompactionRequestTransport::Foreground(client_session, phase) => (client_session, *phase),
     };
-    let settings = &turn_context.initial_settings;
+    let settings = &step_context.settings;
     let mut retry_state = ResponsesStreamRetryState::default();
     let cancellation = &step_context.turn_cancellation;
     let interrupt_request = cancellation.child_token();
     let interrupt_at_boundary = SamplingInterrupt::enabled(turn_context);
     loop {
         let trace = InferenceTraceContext::disabled();
+        request.prepare_transport(client_session);
         let send = client_session.open_model_response(
             prompt,
             &settings.model_info,
-            &turn_context.session_telemetry,
+            &step_context.session_telemetry,
             SamplingOptions {
                 reasoning_effort: sess
                     .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
                     .await,
                 reasoning_summary: settings.reasoning_summary,
-                service_tier: step_context.settings.service_tier.clone(),
+                service_tier: settings.service_tier.clone(),
             },
             responses_metadata,
             &trace,
@@ -1395,13 +1395,13 @@ mod tests {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,abc".to_string(),
+                        image_url: Arc::from("data:image/png;base64,abc"),
                     },
                     detail: None,
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,def".to_string(),
+                        image_url: Arc::from("data:image/png;base64,def"),
                     },
                     detail: None,
                 },
@@ -1469,7 +1469,7 @@ mod tests {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,abc".to_string(),
+                        image_url: Arc::from("data:image/png;base64,abc"),
                     },
                     detail: None,
                 },
@@ -1483,7 +1483,7 @@ mod tests {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,def".to_string(),
+                        image_url: Arc::from("data:image/png;base64,def"),
                     },
                     detail: None,
                 },
@@ -1543,7 +1543,7 @@ mod tests {
                     },
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,abc".to_string()
+                            image_url: Arc::from("data:image/png;base64,abc")
                         },
                         detail: None,
                     },
@@ -1554,7 +1554,7 @@ mod tests {
                     },
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,def".to_string()
+                            image_url: Arc::from("data:image/png;base64,def")
                         },
                         detail: None,
                     },
@@ -1585,7 +1585,7 @@ mod tests {
             role: "user".to_string(),
             content: vec![ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,abc".to_string(),
+                    image_url: Arc::from("data:image/png;base64,abc"),
                 },
                 detail: None,
             }],
@@ -1613,7 +1613,7 @@ mod tests {
             role: "user".to_string(),
             content: vec![ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,abc".to_string(),
+                    image_url: Arc::from("data:image/png;base64,abc"),
                 },
                 detail: None,
             }],
@@ -1628,10 +1628,11 @@ mod tests {
         assert_eq!(truncated, vec![newest]);
     }
 
-    #[test_case::test_case(false; "completed without an installable summary")]
-    #[test_case::test_case(true; "incomplete with reported tokens")]
+    #[test_case::test_case(false, false; "completed without an installable summary")]
+    #[test_case::test_case(true, false; "incomplete with reported tokens")]
+    #[test_case::test_case(false, true; "provider interrupted after a compaction item")]
     #[tokio::test]
-    async fn background_compaction_forwards_guardian_usage(incomplete: bool) {
+    async fn background_compaction_forwards_guardian_usage(incomplete: bool, interrupted: bool) {
         let (mut parent, _) = crate::session::tests::make_session_and_context().await;
         let path = crate::session::tests::attach_thread_persistence(&mut parent).await;
         let parent = Arc::new(parent);
@@ -1661,20 +1662,34 @@ mod tests {
                 }),
             )))
         } else {
-            Ok(ResponseEvent::Completed {
+            crate::compact::compaction_event(ResponseEvent::Completed {
+                interrupted,
                 response_id: "compact".into(),
                 token_usage: Some(usage.clone()),
                 provider_stop_reason: None,
                 usage_metadata: None,
                 reasoning_removals: None,
                 end_turn: Some(true),
+                engine_timing: None,
             })
+            .map_err(codex_api::map_api_error)
         };
-        // Neither response produces a usable summary. Both consumed tokens.
+        let mut events = Vec::new();
+        if interrupted {
+            events.push(Ok(ResponseEvent::OutputItemDone(
+                ResponseItem::Compaction {
+                    id: None,
+                    encrypted_content: "discarded".to_string(),
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            )));
+        }
+        events.push(terminal);
+        // Every request consumed tokens, but none produced an installable summary.
         let result = collect_compaction_output(
             &reviewer,
             &turn,
-            response_stream(vec![terminal]),
+            response_stream(events),
             CompactionRequestKind::Background {
                 cancellation: &CancellationToken::new(),
                 model: "background-reviewer",
@@ -1699,7 +1714,7 @@ mod tests {
         let owner = record.guardian.as_ref().expect("Guardian attribution");
         assert_eq!(owner.parent_turn_id, "owner-turn");
         assert_eq!(owner.model, "background-reviewer");
-        assert_eq!(owner.incomplete_error, incomplete);
+        assert_eq!(owner.incomplete_error, incomplete || interrupted);
         assert_eq!(parent.token_usage_info().await, None);
         assert_eq!(reviewer.token_usage_info().await, None);
     }
@@ -1809,12 +1824,14 @@ mod tests {
         });
         let stream = response_stream(vec![SamplingEvent {
             event: Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id: "resp-compact".into(),
                 token_usage: provider_usage.clone(),
                 usage_metadata: None,
                 reasoning_removals: None,
                 end_turn: Some(true),
                 provider_stop_reason: None,
+                engine_timing: None,
             }),
             hook_output: crate::client_common::SamplingCharge {
                 hooks: codex_hooks::ModelRequestHookOutcome {
@@ -1878,6 +1895,7 @@ mod tests {
             ))),
             Ok(ResponseEvent::OutputItemDone(compaction.clone())),
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id: "resp-compact".to_string(),
                 token_usage: Some(TokenUsage {
                     input_tokens: 123_456,
@@ -1895,6 +1913,7 @@ mod tests {
                 reasoning_removals: None,
                 end_turn: Some(true),
                 provider_stop_reason: None,
+                engine_timing: None,
             }),
         ]);
 

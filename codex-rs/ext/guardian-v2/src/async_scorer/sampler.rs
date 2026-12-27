@@ -22,6 +22,7 @@ use codex_context_fragments::RenderedFragment;
 use codex_core::SharedModelsManager;
 use codex_core::cyber_access_program::ApiKeyCyberAccessPrograms;
 use codex_extension_api::ExtensionMetrics;
+use codex_history::CompactionCheckpoint;
 use codex_history::ResponseItemEnvelope;
 use codex_http_client::HttpClientFactory;
 use codex_login::AgentIdentityAuthPolicy;
@@ -174,28 +175,22 @@ pub struct LunaSampler {
 }
 
 impl LunaSampler {
-    /// 线程启动时创建的连接池不可跨提供商发送后续工具证据，即使模型名相同。
+    /// The startup connection pool cannot send tool evidence across providers.
     pub(super) fn matches_provider(&self, config: &codex_core::config::Config) -> bool {
         self.config.provider_id == config.model_provider_id
             && self.config.provider.info() == &config.model_provider
     }
 
-    /// A checkpoint is reusable only when both models declare the same nonempty hash.
     pub(super) fn supports_parent_compaction(
         &self,
-        checkpoint_hash: Option<&str>,
+        checkpoint: CompactionCheckpoint<'_>,
         parent_model_hash: Option<&str>,
     ) -> bool {
-        let classifier_hash = if codex_guardian_reviewer::follow_active_model() {
+        checkpoint.is_compatible_with(if codex_guardian_reviewer::follow_active_model() {
             parent_model_hash
         } else {
             self.config.luna_compaction_hash.as_deref()
-        };
-        checkpoint_hash
-            .zip(classifier_hash)
-            .is_some_and(|(checkpoint, classifier)| {
-                !checkpoint.is_empty() && checkpoint == classifier
-            })
+        })
     }
 
     pub(super) fn new(config: LunaSamplerConfig) -> Self {

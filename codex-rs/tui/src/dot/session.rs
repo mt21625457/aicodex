@@ -64,6 +64,7 @@ pub(crate) async fn resolve(server: &AppServerRequestHandle, id: ThreadId) -> Li
                     request_id: request(),
                     params: ThreadTurnsListParams {
                         thread_id: id.to_string(),
+                        defer_images: false,
                         limit: Some(1),
                         cursor: None,
                         sort_direction: None,

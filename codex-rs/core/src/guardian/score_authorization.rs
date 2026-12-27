@@ -58,10 +58,18 @@ impl ScoreAuthorization {
             review_context_revision: history.guardian_review_context_revision(),
             root: root.as_ref().map(|snapshot| snapshot.authorization_version),
             root_review_context_revision: root.map(|snapshot| snapshot.review_context_revision),
-            model: session
-                .services
-                .thread_extension_data
-                .get::<codex_protocol::openai_models::ModelInfo>(),
+            // A live step switch updates the selection independently of the thread defaults.
+            model: {
+                let store = &session.services.thread_extension_data;
+                if codex_guardian_reviewer::follow_active_model()
+                    && let Some(selected) =
+                        store.get::<codex_protocol::openai_models::CatalogModel>()
+                {
+                    Some(std::sync::Arc::clone(&selected.model))
+                } else {
+                    store.get::<codex_protocol::openai_models::ModelInfo>()
+                }
+            },
         })
     }
 }

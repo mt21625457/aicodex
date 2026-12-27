@@ -197,8 +197,10 @@ async fn handler_calls_openai_search_endpoint_and_returns_search_output() {
     );
 }
 
+#[test_case::test_case(false; "initial Kimi model")]
+#[test_case::test_case(true; "switched to Kimi mid turn")]
 #[tokio::test]
-async fn kimi_handler_calls_moonshot_and_returns_bounded_external_context() {
+async fn kimi_handler_calls_moonshot_and_returns_bounded_external_context(switched: bool) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/search"))
@@ -233,7 +235,8 @@ async fn kimi_handler_calls_moonshot_and_returns_bounded_external_context() {
     config.moonshot_search.api_key = Some("moonshot-test-token".to_string());
     turn.config = Arc::new(config);
     update_turn_settings_for_test(&mut turn, |settings| {
-        Arc::make_mut(&mut settings.model_info).slug = "gateway:k3".to_string();
+        Arc::make_mut(&mut settings.model_info).slug =
+            if switched { "gpt-5.5" } else { "gateway:k3" }.to_string();
     });
     let mut provider =
         create_oss_provider_with_base_url(&format!("{}/v1", server.uri()), WireApi::Responses);
@@ -241,14 +244,22 @@ async fn kimi_handler_calls_moonshot_and_returns_bounded_external_context() {
     turn.provider = create_model_provider(provider, /*auth_manager*/ None);
     let session = Arc::new(session);
     let turn = Arc::new(turn);
-    let step_context = session
+    let mut step_context = session
         .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
         .await
         .expect("capture step context");
+    if switched {
+        let settings = Arc::make_mut(&mut Arc::make_mut(&mut step_context).settings);
+        Arc::make_mut(&mut settings.model_info).slug = "gateway:k3".to_string();
+        assert_eq!(turn.model_info().slug, "gpt-5.5");
+    }
+    assert_eq!(
+        handler.backend(&step_context),
+        WebSearchBackendKind::MoonshotSimpleSearch
+    );
     let output = handler
         .handle(ToolInvocation {
             session,
-            turn,
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
@@ -354,7 +365,6 @@ async fn invocation_for_arguments(arguments: &str) -> ToolInvocation {
         .expect("capture step context");
     ToolInvocation {
         session,
-        turn,
         step_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),

@@ -3,7 +3,11 @@ use crate::McpRefreshReason;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
 use crate::context::UserGoalUpdate;
+use crate::environment_selection::ThreadEnvironments;
+use crate::session::SessionSettingsUpdate;
 use crate::session::Submission;
+use crate::session::context_window::context_window_token_status;
+use crate::session::context_window::context_window_token_status_for_step;
 use crate::session::handlers::submission_loop;
 use crate::session::step_context::StepContext;
 use crate::session::step_settings::StepSettings;
@@ -49,9 +53,11 @@ use codex_protocol::openai_models::ModelTokenBudgetConfig;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::protocol::TurnEnvironmentSelections;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
@@ -222,6 +228,112 @@ async fn next_step_waits_for_environment_publication_before_capturing() {
         ("next-step-model", Some(&next_cwd), selections),
     );
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+enum PendingUpdate {
+    TurnOverride,
+    ThreadOverride,
+    ReplacementReady,
+    ReplacementFailed,
+    ActivatedWhilePending,
+}
+
+#[test_case(PendingUpdate::TurnOverride; "return to pending after a turn override")]
+#[test_case(PendingUpdate::ThreadOverride; "return to pending after a thread override")]
+#[test_case(PendingUpdate::ReplacementReady)]
+#[test_case(PendingUpdate::ReplacementFailed)]
+#[test_case(PendingUpdate::ActivatedWhilePending)]
+#[tokio::test]
+async fn inherited_pending_configuration_survives_reselection(
+    case: PendingUpdate,
+) -> anyhow::Result<()> {
+    let (mut session, turn) = make_session_and_context().await;
+    let parent = &session.services.turn_environments;
+    let local = turn
+        .initial_environments
+        .single_local_environment()
+        .unwrap();
+    let ready = &local.selection;
+    let pending = TurnEnvironmentSelection {
+        config: EnvironmentConfigState::Pending,
+        ..ready.clone()
+    };
+    let selected = std::slice::from_ref(&pending);
+    parent.update_selections(selected);
+    let inherited = parent.snapshot_now();
+    let child = Arc::new(ThreadEnvironments::for_test(
+        &parent.environment_manager(),
+        selected,
+        inherited,
+    ));
+    let parent = std::mem::replace(&mut session.services.turn_environments, Arc::clone(&child));
+    child.activate_configured(async_channel::unbounded().0);
+    let session = Arc::new(session);
+    session.follow_inherited_environment_configurations();
+    let settings = |selections| SessionSettingsUpdate {
+        environments: Some(TurnEnvironmentSelections::new(
+            turn.config.cwd.clone(),
+            selections,
+        )),
+        ..Default::default()
+    };
+    session.update_settings(settings(selected.to_vec())).await?;
+    match case {
+        PendingUpdate::TurnOverride => {
+            child.update_selections(std::slice::from_ref(ready));
+            child.activate_selections(selected);
+        }
+        PendingUpdate::ThreadOverride => {
+            session
+                .update_settings(settings(vec![ready.clone()]))
+                .await?;
+            session.update_settings(settings(selected.to_vec())).await?;
+        }
+        _ => {
+            // Even selecting the same executor again establishes a distinct binding.
+            session.update_settings(settings(vec![])).await?;
+            session.update_settings(settings(selected.to_vec())).await?;
+        }
+    }
+    let waiting = child.snapshot_now();
+    let waiter = waiting
+        .starting()
+        .next()
+        .expect("inherited configuration pending");
+    let config = match case {
+        PendingUpdate::TurnOverride | PendingUpdate::ThreadOverride => ready.config.clone(),
+        PendingUpdate::ReplacementReady => {
+            let mut config = local.config().clone();
+            config.allow_login_shell = !config.allow_login_shell;
+            session.environment_ready(&pending, config.clone()).await?;
+            EnvironmentConfigState::Ready(config)
+        }
+        PendingUpdate::ReplacementFailed => {
+            session
+                .environment_failed(&pending, "offline".into())
+                .await?;
+            EnvironmentConfigState::Failed("offline".into())
+        }
+        PendingUpdate::ActivatedWhilePending => {
+            child.activate_selections(selected);
+            EnvironmentConfigState::Pending
+        }
+    };
+    assert_eq!(child.selections(), selected);
+    parent.update_selections(std::slice::from_ref(ready));
+    // The owner callback holds the only status receiver in this fixture.
+    timeout(Duration::from_secs(5), session.agent_status.closed()).await?;
+    if matches!(case, PendingUpdate::ActivatedWhilePending) {
+        assert_eq!(child.selections(), selected);
+    } else {
+        timeout(Duration::from_secs(5), waiter.wait_until_ready()).await??;
+        assert_eq!(child.selections(), std::slice::from_ref(ready));
+    }
+    let configured = session.configured_environment_selections().await;
+    assert_eq!(configured, [TurnEnvironmentSelection { config, ..pending }]);
+    child.activate_selections(&configured);
+    assert_eq!(child.selections(), configured);
+    Ok(())
 }
 
 #[test_case(None; "thread only")]
@@ -619,10 +731,12 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
             .token_budget = Some(ModelTokenBudgetConfig {
             enabled: false,
             use_history_notes_extension: false,
+            history_notes_tools_in_code_mode: false,
+            history_notes_api_version: None,
             reminder_threshold_tokens: 2_000,
-            reminder_message_template: "{n_remaining} tokens remain.".into(),
+            reminder_message_template: format!("{} has {{n_remaining}} tokens.", model.slug).into(),
             guidance_message: format!("Guidance for {}.", model.slug).into(),
-            auto_compact_fallback_prompt: "Save state before rollover.".into(),
+            auto_compact_fallback_prompt: format!("Save {} state.", model.slug).into(),
             auto_compact_fallback_buffer_tokens: 4_000,
         });
     }
@@ -674,6 +788,14 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
         .await
         .expect("capture initial step");
+    let active_model = || {
+        session
+            .services
+            .thread_extension_data
+            .get::<CatalogModel>()
+            .expect("active model selection")
+    };
+    assert!(Arc::ptr_eq(&active_model(), &before.settings.model_info));
     let (submission, first_reply) = settings_submission(
         "activate-model",
         &turn.sub_id,
@@ -775,6 +897,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         ]
     );
     assert!(Arc::ptr_eq(&before.turn, &after.turn));
+    assert!(Arc::ptr_eq(&active_model(), &after.settings.model_info));
     assert_eq!(
         after.settings.model_info.as_ref(),
         &CatalogModel {
@@ -788,6 +911,8 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         .clone()
         .expect("initial model budget");
     let destination_budget = crate::config::TokenBudgetConfig {
+        reminder_message_template: format!("{MODEL_B} has {{n_remaining}} tokens."),
+        auto_compact_fallback_prompt: Some(format!("Save {MODEL_B} state.")),
         guidance_message: Some(format!("Guidance for {MODEL_B}.")),
         ..initial_budget.clone()
     };
@@ -817,6 +942,53 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
     assert!(Arc::ptr_eq(&before.settings, &during.settings));
     assert!(Arc::ptr_eq(&before.settings, &turn.initial_settings));
     assert_eq!(turn.model_info().slug, MODEL_A);
+    // Completion keeps the captured step's budget. Admission for a subsequent
+    // sampling step uses the active destination even though the turn is retained.
+    for step in [&before, &during, &after] {
+        let status = context_window_token_status_for_step(&session, step).await;
+        assert_eq!(
+            status.full_context_window_limit,
+            step.settings.model_info.usable_context_window()
+        );
+        assert_eq!(
+            status.input_admission_limit,
+            step.settings.model_info.auto_compact_context_limit()
+        );
+    }
+    let next = context_window_token_status(&session, &turn).await;
+    assert_eq!(next.full_context_window_limit, Some(152_000));
+    assert_eq!(
+        next.input_admission_limit,
+        after.settings.model_info.auto_compact_context_limit()
+    );
+    crate::session::token_budget::maybe_record(
+        &session,
+        &after,
+        Some(0),
+        /*allow_auto_compact_fallback*/ true,
+    )
+    .await;
+    let history = session.clone_history().await;
+    let prompts = history
+        .raw_items()
+        .filter_map(|item| match item {
+            codex_protocol::models::ResponseItem::Message { role, content, .. }
+                if role == "developer" =>
+            {
+                Some(content)
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            codex_protocol::models::ContentItem::InputText { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(prompts.ends_with(&[
+        "step-activation-b has 0 tokens.",
+        "Save step-activation-b state."
+    ]));
 
     let done = {
         let active = session.active_turn.lock().await;
@@ -1546,10 +1718,6 @@ async fn unchanged_explicit_reviewer_does_not_use_parent_policy() {
 }
 
 #[test_case(GuardianV2ModelConfig {
-    classifier_instructions: Some("Review the complete action.".into()),
-    ..Default::default()
-}; "classifier instructions")]
-#[test_case(GuardianV2ModelConfig {
     review_threshold_basis_points: Some(6_000),
     ..Default::default()
 }; "review threshold")]
@@ -1672,7 +1840,7 @@ async fn inactive_guardian_v2_does_not_restrict_model_defaults(
 #[test_case(None, Some(AsyncClassifierMode::Conversation); "legacy conversation")]
 #[test_case(Some(AsyncClassifierMode::Snapshot), Some(AsyncClassifierMode::Conversation); "change legacy mode")]
 #[tokio::test]
-async fn guardian_v2_empty_or_legacy_model_defaults_are_equivalent(
+async fn guardian_v2_allows_compatible_model_defaults(
     admitted_mode: Option<AsyncClassifierMode>,
     destination_mode: Option<AsyncClassifierMode>,
 ) {
@@ -1696,6 +1864,10 @@ async fn guardian_v2_empty_or_legacy_model_defaults_are_equivalent(
     destination.context_window = Some(123_456);
     for mut settings in [
         GuardianV2ModelConfig::default(),
+        GuardianV2ModelConfig {
+            classifier_instructions: Some("Review the complete action.".into()),
+            ..Default::default()
+        },
         GuardianV2ModelConfig {
             transcript: Some(GuardianV2TranscriptModelConfig::default()),
             ..Default::default()

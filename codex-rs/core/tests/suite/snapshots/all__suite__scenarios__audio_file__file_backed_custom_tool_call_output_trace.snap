@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_audio_file_tests.rs
+assertion_line: 945
 expression: "context_snapshot::format_request_history_snapshot(\"The tool returns file-backed audio. Follow-up and cold resume omit the expired clip, then use the original file again when it is available.\",\nrequests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: The tool returns file-backed audio. Follow-up and cold resume omit the expired clip, then use the original file again when it is available.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=311d6b2202139136):
-        - namespace/functions; hash=e85f5115476e2894
+00:additional_tools/developer (2; hash=dc9a0ce709daf746):
+        - namespace/functions; hash=43b8d101564d4a6c
           - custom/exec
           - function/wait
           - function/exec_command
@@ -53,8 +54,8 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 06)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (2; hash=311d6b2202139136):
-        - namespace/functions; hash=e85f5115476e2894
+00:additional_tools/developer (2; hash=dc9a0ce709daf746):
+        - namespace/functions; hash=43b8d101564d4a6c
           - custom/exec
           - function/wait
           - function/exec_command
@@ -102,8 +103,8 @@ Settings: same as window 1
 ## Window 3 (after request 4: input diverged at item 06)
 Settings: same as window 1
 -- request 5 (turn) --
-00:additional_tools/developer (2; hash=311d6b2202139136):
-        - namespace/functions; hash=e85f5115476e2894
+00:additional_tools/developer (2; hash=dc9a0ce709daf746):
+        - namespace/functions; hash=43b8d101564d4a6c
           - custom/exec
           - function/wait
           - function/exec_command

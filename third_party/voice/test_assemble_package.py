@@ -76,6 +76,12 @@ class AssembleTests(unittest.TestCase):
         return root, manifest
 
     def test_cli_packages_each_runtime_layout_without_changing_bytes(self):
+        self.check_cli_packages("codex")
+
+    def test_aicodex_packages_each_runtime_layout_without_changing_bytes(self):
+        self.check_cli_packages("aicodex")
+
+    def check_cli_packages(self, binary):
         for target, plugin in (
             ("aarch64-unknown-linux-gnu", "lib/gstreamer-1.0/libgst{}.so"),
             ("aarch64-apple-darwin", "plugins/libgst{}.dylib"),
@@ -85,9 +91,9 @@ class AssembleTests(unittest.TestCase):
                 runtime, receipt = self.make_runtime(target, plugin)
                 (runtime / "unlisted-file").write_bytes(b"must not ship")
                 windows = target.endswith("windows-msvc")
-                entrypoint = "bin/codex.exe" if windows else "bin/codex"
+                entrypoint = f"bin/{binary}.exe" if windows else f"bin/{binary}"
                 self.metadata.update(target=target, entrypoint=entrypoint)
-                (self.package / entrypoint).write_bytes(b"unchanged app")
+                (self.package / entrypoint).write_bytes(binary.encode())
                 (self.package / "codex-package.json").write_text(
                     json.dumps(self.metadata)
                 )
@@ -161,6 +167,24 @@ class AssembleTests(unittest.TestCase):
                 (root / "runtime.json").write_text(json.dumps(receipt))
                 with self.assertRaisesRegex(ValueError, "required libraries"):
                     runtime_files(root.resolve(), target)
+
+    def test_rejects_noncanonical_or_wrong_platform_entrypoints(self):
+        runtime, _ = self.make_runtime()
+        for entrypoint in ("../aicodex", "bin/other", "bin/aicodex.exe"):
+            with self.subTest(entrypoint=entrypoint):
+                self.metadata["entrypoint"] = entrypoint
+                (self.package / "codex-package.json").write_text(
+                    json.dumps(self.metadata)
+                )
+                with self.assertRaisesRegex(ValueError, "canonical"):
+                    assemble(
+                        self.package,
+                        self.helper,
+                        "aarch64-unknown-linux-gnu",
+                        self.commit,
+                        self.output,
+                        runtime=runtime,
+                    )
 
     def test_alpha_package_preserves_release_version_and_matching_build(self):
         self.commit = "b" * 40

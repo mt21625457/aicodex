@@ -51,11 +51,12 @@ def assemble(
     if targets.get(app_target) != voice_target:
         raise ValueError("incompatible app and helper targets")
     suffix = ".exe" if app_target.endswith("windows-msvc") else ""
-    entrypoint = f"bin/codex{suffix}"
+    entrypoint = metadata.get("entrypoint")
+    if entrypoint not in (f"bin/aicodex{suffix}", f"bin/codex{suffix}"):
+        raise ValueError("input is not a canonical Codex package")
     expected = {
         "layoutVersion": 1,
         "variant": "codex",
-        "entrypoint": entrypoint,
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
     }

@@ -198,8 +198,9 @@ async fn open_regular_file(
     if matches!(access, FileAccess::ReadWrite) {
         options.write(true);
     }
+    // A FIFO must reach the regular-file check without stalling the connection's write queue.
     #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
     options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options.open(path).await?;

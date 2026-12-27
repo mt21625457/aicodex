@@ -40,19 +40,47 @@ pub(crate) fn package_root(codex_home: &Path) -> PathBuf {
     dedicated
 }
 
+pub(crate) const PACKAGE_ENTRYPOINT: &str = if cfg!(windows) {
+    "bin/aicodex.exe"
+} else {
+    "bin/aicodex"
+};
+
 /// Resolve both packaged and legacy binaries without requiring a valid install.
 pub(crate) fn managed_codex_bin(codex_home: &Path) -> PathBuf {
     let root = package_root(codex_home);
     let current = root.join("current");
-    let packaged = current.join("bin").join(managed_codex_file_name());
-    let legacy = current.join(managed_codex_file_name());
-    if packaged.is_file()
-        || !legacy.is_file() && (cfg!(windows) || root.ends_with("app-server-daemon"))
-    {
-        packaged
-    } else {
-        legacy
+    if let Some(existing) = installed_binary(&current) {
+        return existing;
     }
+    // Existing selections may still use the old executable name. New installs
+    // and diagnostics use the AICodex layout even before the package exists.
+    if cfg!(windows) || root.ends_with("app-server-daemon") {
+        current.join(PACKAGE_ENTRYPOINT)
+    } else {
+        current.join(managed_codex_file_name())
+    }
+}
+
+pub(crate) fn installed_binary(release: &Path) -> Option<PathBuf> {
+    let old_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    [
+        release.join(PACKAGE_ENTRYPOINT),
+        release.join(managed_codex_file_name()),
+        release.join("bin").join(old_name),
+        release.join(old_name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+pub(crate) fn is_installer_alias(root: &Path, path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    path.parent() == Some(root)
+        && matches!(name.to_str(), Some("aicodex" | "codex"))
+        && std::fs::read_link(path).ok() == Some(Path::new("bin").join(name))
 }
 
 /// Only latest-channel stable releases may run the public latest-version updater.
@@ -270,7 +298,11 @@ pub(crate) fn path_digest(path: &Path) -> [u8; 32] {
 }
 
 fn managed_codex_file_name() -> &'static str {
-    if cfg!(windows) { "codex.exe" } else { "codex" }
+    if cfg!(windows) {
+        "aicodex.exe"
+    } else {
+        "aicodex"
+    }
 }
 
 fn parse_codex_version(output: &str) -> Result<String> {

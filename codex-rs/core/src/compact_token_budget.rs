@@ -59,7 +59,7 @@ async fn run_compact_task_inner(
     let trace = sess.services.rollout_thread_trace.compaction_trace_context(
         &turn_context.sub_id,
         compaction_item.id(),
-        &turn_context.model_info().slug,
+        &step_context.settings.model_info.slug,
         &turn_context.provider.info().name,
     );
     sess.start_new_context_window(step_context, world_state, &trace)

@@ -1,8 +1,11 @@
 use super::*;
 use crate::realtime_history::RealtimeHistoryState;
+use crate::realtime_history::handoff::PreparedRealtimeInput;
 use crate::session::InputOrigin;
 use crate::session::UserInputMetadata;
+use crate::session::tests::attach_thread_persistence;
 use crate::session::tests::make_session_and_context;
+use crate::session::turn_recording::record_pending_input;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::NativeRealtimeOrigin;
 use codex_extension_api::TurnItemContributor;
@@ -13,9 +16,44 @@ use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::RealtimeConversationStartedEvent;
 use codex_protocol::protocol::RealtimeConversationVersion;
 use codex_protocol::protocol::RealtimeHandoffRequested;
+use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
 use tracing_subscriber::prelude::*;
+
+#[tokio::test]
+async fn pending_prompt_reserves_tokens_against_provider_usage_once() {
+    let (session, mut turn) = make_session_and_context().await;
+    let config = Arc::make_mut(&mut turn.config);
+    config.model_auto_compact_token_limit = Some(200);
+    config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+    config.token_budget = None;
+    let message = session.response_item_from_user_input(&[ResolvedUserInput::text("seed".into())]);
+    session.replace_history(vec![message], None).await;
+    {
+        let mut state = session.state.lock().await;
+        state.history.update_token_info(
+            &TokenUsage {
+                input_tokens: 197,
+                total_tokens: 197,
+                ..Default::default()
+            },
+            turn.model_context_window(),
+            /*includes_reasoning*/ true,
+            /*input_item_count*/ 1,
+        );
+        // The separate local estimate already covers the same message.
+        state
+            .history
+            .set_local_context_estimate(300, turn.model_context_window());
+    }
+    let status = crate::session::context_window::context_window_token_status(&session, &turn).await;
+    assert_eq!(status.active_context_tokens, 197);
+    assert!(!status.token_limit_reached);
+    assert!(!status.input_reaches_limit(2, false));
+    assert!(status.input_reaches_limit(3, false));
+    assert!(!status.input_reaches_limit(200, true));
+}
 
 #[tokio::test]
 async fn local_context_estimates_do_not_replay_provider_usage_to_extensions() {
@@ -70,15 +108,7 @@ async fn local_context_estimates_do_not_replay_provider_usage_to_extensions() {
     }
 }
 
-#[tokio::test]
-async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
-    // The fixture has no live thread, so committing a reserved handoff fails.
-    let (mut session, turn_context) = make_session_and_context().await;
-    // This direct run_turn fixture has no active task to hold input during startup compaction.
-    session
-        .services
-        .thread_extension_data
-        .insert(crate::compact::AutoCompactionDisabled);
+fn reserve_realtime_handoff(session: &mut Session) -> PreparedRealtimeInput {
     let mut history = RealtimeHistoryState::default();
     history.frame_enrollment = Some(true);
     history.observe(&EventMsg::RealtimeConversationStarted(
@@ -97,6 +127,52 @@ async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
         .unwrap();
     assert!(history.reserve_handoff(handoff.id));
     session.realtime_history = Some(tokio::sync::Mutex::new(history));
+    handoff
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "Record the input under the session lock, then block acceptance on realtime history."
+)]
+async fn cancelling_handoff_after_seal_requires_recovery() {
+    let (mut session, turn) = make_session_and_context().await;
+    attach_thread_persistence(&mut session).await;
+    let handoff = reserve_realtime_handoff(&mut session);
+    let mut item =
+        session.response_item_from_user_input(&[ResolvedUserInput::text(handoff.input.clone())]);
+    item.set_id(Some(ResponseItemId::for_admitted_user_input(handoff.id)));
+    item.set_turn_id_if_missing(&turn.sub_id);
+
+    let (envelope, guard) = session
+        .record_realtime_handoff_input(
+            &mut *session.state.lock().await,
+            &turn.sub_id,
+            item.into(),
+            &handoff,
+            /*settings_event*/ None,
+            turn.model_info().truncation_policy.into(),
+        )
+        .await
+        .unwrap();
+
+    // Cancel while acceptance is waiting to record the committed handoff ID.
+    let _history = session.realtime_history.as_ref().unwrap().lock().await;
+    let finish = session.finish_realtime_handoff(&handoff, &envelope, guard);
+    assert!(finish.now_or_never().is_none());
+    assert!(session.turn_starts_closed());
+}
+
+#[tokio::test]
+async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
+    // The fixture has no live thread, so committing a reserved handoff fails.
+    let (mut session, turn_context) = make_session_and_context().await;
+    // This direct run_turn fixture has no active task to hold input during startup compaction.
+    session
+        .services
+        .thread_extension_data
+        .insert(crate::compact::AutoCompactionDisabled);
+    let handoff = reserve_realtime_handoff(&mut session);
     let sibling_id = uuid::Uuid::now_v7();
     let input = |text, id, realtime_handoff_id| TurnInput::UserInput {
         content: vec![ResolvedUserInput::text(text)],

@@ -124,7 +124,10 @@ export class Thread {
     let usage: Usage | null = null;
     let turnFailure: ThreadError | null = null;
     for await (const event of generator) {
-      if (event.type === "item.completed") {
+      if (event.type === "turn.started") {
+        finalResponse = undefined;
+        unclassifiedResponse = "";
+      } else if (event.type === "item.completed") {
         if (event.item.type === "agent_message") {
           if (event.item.phase === "final_answer") {
             finalResponse = event.item.text;
@@ -135,7 +138,15 @@ export class Thread {
         }
         items.push(event.item);
       } else if (event.type === "turn.completed") {
-        usage = event.usage;
+        if (usage === null) {
+          usage = event.usage;
+        } else {
+          usage.input_tokens += event.usage.input_tokens;
+          usage.cached_input_tokens += event.usage.cached_input_tokens;
+          usage.cache_write_input_tokens += event.usage.cache_write_input_tokens;
+          usage.output_tokens += event.usage.output_tokens;
+          usage.reasoning_output_tokens += event.usage.reasoning_output_tokens;
+        }
       } else if (event.type === "turn.failed") {
         turnFailure = event.error;
         break;

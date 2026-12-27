@@ -22,7 +22,7 @@ fn structured_mcp_results_preserve_media_and_status() {
                 meta: None,
             };
             assert_eq!(
-                result.as_function_call_output_payload(),
+                result.as_function_call_output_payload(McpOutputMode::PreferStructured),
                 FunctionCallOutputPayload {
                     body: FunctionCallOutputBody::ContentItems(expected),
                     success: Some(!is_error),

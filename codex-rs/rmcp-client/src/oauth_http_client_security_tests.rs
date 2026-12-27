@@ -193,7 +193,13 @@ async fn oauth_metadata_fallback_preserves_terminal_failures() -> Result<()> {
             .resolve_metadata()
             .await
             .expect_err("discovery must fail closed");
-        assert!(error.to_string().contains(expected_error), "{error}");
+        let error = anyhow::Error::new(error);
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string().contains(expected_error)),
+            "{error:#}"
+        );
         assert_eq!(
             authorization.received_requests().await.unwrap().len(),
             request_count
@@ -239,6 +245,68 @@ async fn oauth_metadata_fallback_does_not_retry_other_requests_or_statuses() -> 
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_refresh_scope_retry_uses_the_remaining_timeout() -> Result<()> {
+    struct RefreshClient;
+    impl HttpClient for RefreshClient {
+        fn http_request(
+            &self,
+            _params: HttpRequestParams,
+        ) -> BoxFuture<'_, Result<HttpRequestResponse, ExecServerError>> {
+            Box::pin(async { panic!("OAuth requests must stream responses") })
+        }
+
+        fn http_request_stream(
+            &self,
+            params: HttpRequestParams,
+        ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>>
+        {
+            Box::pin(async move {
+                let scoped = params
+                    .body
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .ends_with(b"&scope=read");
+                let (status, body) = if scoped {
+                    assert_eq!(params.timeout_ms, Some(10_000));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    (400, br#"{"error":"invalid_request","error_description":"scope parameter not supported"}"#.to_vec())
+                } else {
+                    assert!(params.timeout_ms.is_some_and(|timeout| timeout < 10_000));
+                    (200, Vec::new())
+                };
+                Ok((
+                    HttpRequestResponse {
+                        status,
+                        headers: Vec::new(),
+                        body: Vec::new().into(),
+                    },
+                    HttpResponseBodyStream::from_chunks(vec![body]),
+                ))
+            })
+        }
+    }
+    let adapter = OAuthHttpClientAdapter::new(
+        Arc::new(RefreshClient),
+        Default::default(),
+        "https://resource.example/mcp",
+    );
+    let response = adapter
+        .execute_request(
+            oauth2::http::Request::builder()
+                .method("POST")
+                .uri("https://issuer.example/token")
+                .body(b"grant_type=refresh_token&scope=read".to_vec())?,
+            OAuthHttpRedirectPolicy::Stop,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .expect("explicit refusal permits a single unscoped retry");
+    assert_eq!(response.status().as_u16(), 200);
     Ok(())
 }
 

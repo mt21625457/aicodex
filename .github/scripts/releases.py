@@ -63,7 +63,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--check-github",
         choices=("latest", "canary"),
-        help="Compare with the latest release JSON or canary Cargo.toml on stdin.",
+        help="Compare with the latest release JSON or canary AICODEX_VERSION on stdin.",
     )
     args = parser.parse_args()
     if args.check_github is None:
@@ -71,15 +71,8 @@ if __name__ == "__main__":
     if args.check_github == "latest":
         update = should_make_latest(args.version, json.load(sys.stdin))
     else:
-        import tomllib
-
-        try:
-            current_version = tomllib.loads(sys.stdin.read())["workspace"]["package"][
-                "version"
-            ]
-        except (tomllib.TOMLDecodeError, KeyError, TypeError):
-            current_version = ""
-        if not isinstance(current_version, str):
-            current_version = ""
+        current_version = sys.stdin.read().strip()
+        if not is_valid_release_version(current_version):
+            parser.error("Cannot determine the current canary AICODEX_VERSION")
         update = should_update_version(args.version, current_version)
     print(str(update).lower())

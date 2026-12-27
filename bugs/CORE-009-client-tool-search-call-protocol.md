@@ -35,3 +35,7 @@ cargo test --locked -p codex-api --lib
 `release` 合入 `dev` 的 `5a8cce9aec` 时，工具路由保留上述转换逻辑和 Code Mode 的工具可见性检查。`DynamicToolFunctionSpec` 新增了可选的输出 schema，搜索测试中的合成工具仅返回文本，因此在夹具中显式设置 `output_schema: None`。
 
 合并工作区在 macOS ARM64 上通过 `cargo check --workspace --tests --locked --offline` 和上述 23 项搜索集成测试。回环服务验证了新会话的 `additional_tools` 声明、重启后回放的原生搜索调用和执行结果，以及 WebSocket 原生调用增量续传和别名转换后完整回放。未连接真实网关或验证安装包。
+
+## 0.180.0 合并回归
+
+启动预热改为异步后，测试在预热结束前提交用户消息，导致两项 WebSocket 续传用例无法稳定区分预热帧与正式请求。`search_tool_protocol.rs` 改用 `build_with_prewarmed_websocket` 等待预热完成，保留对实际出站内容的断言。最新调试构建通过 20 项搜索集成及 5 项协议集成测试，包括原生搜索增量续传、别名规范化后的成对回放、重启恢复和畸形调用拒绝。验收边界见 [CORE-021](CORE-021-upstream-0180-merge-compatibility.md)。

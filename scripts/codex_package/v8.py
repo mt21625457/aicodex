@@ -1,4 +1,4 @@
-"""Codex-built V8 artifact overrides for package Cargo builds."""
+"""Choose sandboxed V8 inputs for package builds and local AICodex builds."""
 
 from __future__ import annotations
 
@@ -37,24 +37,44 @@ class RustyV8ArtifactPair:
     binding: Path
 
 
+def _use_explicit_inputs(environ: Mapping[str, str]) -> bool:
+    if environ.get("V8_FROM_SOURCE") in {"true", "1", "yes"}:
+        return True
+
+    archive = environ.get("RUSTY_V8_ARCHIVE")
+    binding = environ.get("RUSTY_V8_SRC_BINDING_PATH")
+    if bool(archive) != bool(binding):
+        raise RuntimeError(
+            "Set RUSTY_V8_ARCHIVE and RUSTY_V8_SRC_BINDING_PATH together."
+        )
+    if environ.get("RUSTY_V8_SKIP_DOWNLOAD") in {"true", "1", "yes"}:
+        raise RuntimeError("Unset RUSTY_V8_SKIP_DOWNLOAD to link the selected archive.")
+    return bool(archive)
+
+
+def cargo_v8_env(target: str) -> dict[str, str]:
+    """Build an archive and matching bindings for a source-built package host."""
+    if _use_explicit_inputs(os.environ):
+        return {}
+
+    sys.path.insert(0, str(REPO_ROOT / "codex-rs/scripts"))
+    try:
+        import build_cargo_v8
+    finally:
+        sys.path.pop(0)
+
+    return build_cargo_v8.cargo_env(target)
+
+
 def resolve_codex_v8_cargo_env(
     spec: TargetSpec,
     *,
     environ: Mapping[str, str] | None = None,
     cache_root: Path | None = None,
 ) -> dict[str, str]:
-    environ = os.environ if environ is None else environ
-    if environ.get("V8_FROM_SOURCE") in {"true", "1", "yes"}:
+    """Keep build.py and dev_cargo.py on the verified AICodex release pair."""
+    if _use_explicit_inputs(os.environ if environ is None else environ):
         return {}
-
-    archive_override = environ.get("RUSTY_V8_ARCHIVE")
-    binding_override = environ.get("RUSTY_V8_SRC_BINDING_PATH")
-    if archive_override and binding_override:
-        return {}
-    if archive_override or binding_override:
-        raise RuntimeError(
-            "Cargo package builds need RUSTY_V8_ARCHIVE and RUSTY_V8_SRC_BINDING_PATH set together."
-        )
 
     artifacts = fetch_codex_v8_artifacts(spec, cache_root=cache_root)
     return {
@@ -111,14 +131,27 @@ def fetch_codex_v8_artifacts(
             f"{release_url}/{artifact.name}?{query}",
         )
 
+    binding = verified_release_binding(
+        binding,
+        version,
+        target,
+        expected_checksums[archive.name],
+        expected_checksums[binding.name],
+    )
+    return RustyV8ArtifactPair(archive=archive, binding=binding)
+
+
+def verified_release_binding(
+    binding: Path, version: str, target: str, archive_digest: str, binding_digest: str
+) -> Path:
+    """Select the binding only after authenticating the release pair."""
     if (
         version == "152.2.0"
         and target == "aarch64-apple-darwin"
-        and (expected_checksums[archive.name], expected_checksums[binding.name])
-        == _MAC_ARM64_152_2_0_PAIR
+        and (archive_digest, binding_digest) == _MAC_ARM64_152_2_0_PAIR
     ):
-        binding = _mac_arm64_inline64_binding(binding)
-    return RustyV8ArtifactPair(archive=archive, binding=binding)
+        return _mac_arm64_inline64_binding(binding)
+    return binding
 
 
 def _mac_arm64_inline64_binding(binding: Path) -> Path:

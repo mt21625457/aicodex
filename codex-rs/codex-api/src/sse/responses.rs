@@ -26,6 +26,7 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use http::header::TRANSFER_ENCODING;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -42,6 +43,8 @@ const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
 const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
 const OPENAI_MODEL_HEADER: &str = "openai-model";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
+
+const FINAL_CHUNK_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub fn spawn_response_stream(
     stream_response: StreamResponse,
@@ -69,6 +72,10 @@ pub fn spawn_response_stream(
         .map(str::to_string);
     let safety_buffering_treatment =
         treatment_from_headers(&stream_response.headers).unwrap_or_default();
+    let chunked = stream_response
+        .headers
+        .get(TRANSFER_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"));
     if let Some(turn_state) = turn_state.as_ref()
         && let Some(header_value) = stream_response
             .headers
@@ -99,6 +106,7 @@ pub fn spawn_response_stream(
             idle_timeout,
             telemetry,
             safety_buffering_treatment,
+            chunked,
         )
         .await;
     });
@@ -169,6 +177,7 @@ pub struct ResponsesStreamEvent {
     pub(crate) kind: String,
     pub(crate) headers: Option<Value>,
     metadata: Option<Value>,
+    timing_metrics: Option<Value>,
     response: Option<Value>,
     response_id: Option<Value>,
     error: Option<Value>,
@@ -269,6 +278,13 @@ impl ResponsesStreamEvent {
         .into_iter()
         .flatten()
         .collect()
+    }
+
+    pub(crate) fn engine_timing(&self) -> Option<crate::ResponseEngineTiming> {
+        if self.kind() != "responsesapi.websocket_timing" {
+            return None;
+        }
+        crate::engine_timing::parse(self.timing_metrics.as_ref()?)
     }
 
     pub(crate) fn model_verifications(&self) -> Option<Vec<ModelVerification>> {
@@ -569,7 +585,9 @@ pub fn process_responses_event(
                             resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
                         }
                         return Ok(Some(ResponseEvent::Completed {
+                            interrupted,
                             response_id: resp.id,
+                            engine_timing: None,
                             token_usage: resp.usage.map(Into::into),
                             usage_metadata: resp.usage_metadata,
                             reasoning_removals,
@@ -639,18 +657,20 @@ pub async fn process_sse(
         idle_timeout,
         telemetry,
         SafetyBufferingTreatment::default(),
+        /*chunked*/ false,
     )
     .await;
 }
 
 async fn process_sse_with_treatment(
-    stream: ByteStream,
+    mut body: ByteStream,
     tx_event: mpsc::Sender<Result<ResponseEvent, ApiError>>,
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
+    chunked: bool,
 ) {
-    let mut stream = stream.eventsource();
+    let mut stream = (&mut body).eventsource();
     let mut last_server_model: Option<String> = None;
     let mut saw_message_start = false;
     let mut progress = ProgressDeadline::new(idle_timeout);
@@ -751,7 +771,7 @@ async fn process_sse_with_treatment(
                     return;
                 }
                 if is_completed {
-                    return;
+                    break;
                 }
             }
             Ok(None) => {}
@@ -760,6 +780,25 @@ async fn process_sse_with_treatment(
                 return;
             }
         };
+    }
+
+    drop(tx_event);
+    drop(stream);
+    if chunked {
+        // The event channel is closed. Let HTTP/1.1 consume a late terminator
+        // and return the socket to the pool. The parser may already have buffered
+        // bytes after completion. Only count additional body chunks here, stopping
+        // at the first chunk that takes us past the size of a [DONE] marker.
+        let _ = timeout(FINAL_CHUNK_TIMEOUT, async {
+            let mut remaining = b"data: [DONE]\r\n\r\n".len();
+            while let Some(Ok(chunk)) = body.next().await {
+                if chunk.is_empty() || chunk.len() > remaining {
+                    break;
+                }
+                remaining -= chunk.len();
+            }
+        })
+        .await;
     }
 }
 
@@ -877,6 +916,10 @@ fn provider_stream_error(kind: ProviderStreamErrorKind, message: impl Into<Strin
         | ProviderStreamErrorKind::TransportError => ApiError::StreamFailure { kind, message },
     }
 }
+
+#[cfg(test)]
+#[path = "responses_body_tests.rs"]
+mod body_tests;
 
 #[cfg(test)]
 #[path = "responses_error_tests.rs"]
@@ -1059,7 +1102,9 @@ mod tests {
 
         match &events[2] {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing,
                 token_usage,
                 usage_metadata,
                 reasoning_removals: _,
@@ -1067,6 +1112,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(response_id, "resp1");
+                assert!(engine_timing.is_none());
                 assert!(token_usage.is_none());
                 assert!(usage_metadata.is_none());
                 assert!(end_turn.is_none());
@@ -1265,7 +1311,9 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing,
                 token_usage,
                 usage_metadata,
                 reasoning_removals: _,
@@ -1273,6 +1321,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(response_id, "resp1");
+                assert!(engine_timing.is_none());
                 assert!(token_usage.is_none());
                 assert!(usage_metadata.is_none());
                 assert!(end_turn.is_none());
@@ -2198,7 +2247,9 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,
@@ -2241,7 +2292,9 @@ mod tests {
         assert_matches!(
             &events[2],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,
@@ -2279,7 +2332,9 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,
@@ -2317,7 +2372,9 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,

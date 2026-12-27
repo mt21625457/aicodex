@@ -20,7 +20,7 @@ fn winget_package_starts_and_reselects_daemon() -> Result<()> {
     let home = temp.path().join("home");
     let package = temp.path().join("WinGet/Packages/OpenAI.Codex");
     let target = format!("{}-pc-windows-msvc", std::env::consts::ARCH);
-    let entrypoint = format!("codex-{target}.exe");
+    let entrypoint = format!("aicodex-{target}.exe");
     let codex = package.join(&entrypoint);
     for directory in ["bin", "codex-path", "codex-resources/voice"] {
         std::fs::create_dir_all(package.join(directory))?;
@@ -81,7 +81,7 @@ fn winget_package_starts_and_reselects_daemon() -> Result<()> {
     }
     let selected_metadata: Value =
         serde_json::from_slice(&std::fs::read(current.join("codex-package.json"))?)?;
-    metadata["entrypoint"] = "bin/codex.exe".into();
+    metadata["entrypoint"] = "bin/aicodex.exe".into();
     assert_eq!(selected_metadata, metadata);
     let selected_voice: Value = serde_json::from_slice(&std::fs::read(
         current.join("codex-resources/voice/manifest.json"),
@@ -90,7 +90,7 @@ fn winget_package_starts_and_reselects_daemon() -> Result<()> {
         selected_voice,
         serde_json::json!({
             "sha256": {
-                "bin/codex.exe": checksum,
+                "bin/aicodex.exe": checksum,
                 "codex-resources/voice/runtime": "untouched"
             }
         })

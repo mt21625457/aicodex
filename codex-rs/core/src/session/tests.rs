@@ -8,6 +8,9 @@ use codex_thread_store::ThreadPersistenceMetadata;
 #[path = "compaction_replay_tests.rs"]
 mod compaction_replay_tests;
 
+#[path = "host_admission_tests.rs"]
+mod host_admission_tests;
+
 #[path = "mailbox_prewarm_tests.rs"]
 mod mailbox_prewarm_tests;
 
@@ -19,6 +22,9 @@ mod notification_tests;
 
 #[path = "patch_approval_tests.rs"]
 mod patch_approval_tests;
+
+#[path = "step_preparation_tests.rs"]
+mod step_preparation_tests;
 
 use super::mcp_refresh::McpRefresh;
 #[path = "turn_start_mcp_tests.rs"]
@@ -262,6 +268,7 @@ use wiremock::ResponseTemplate;
 use uuid::Uuid;
 
 use codex_protocol::mcp::CallToolResult as McpCallToolResult;
+use codex_rollout::RolloutImageMode;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use serde_json::json;
@@ -314,6 +321,7 @@ impl StepContext {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            source_response_id: Default::default(),
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -679,6 +687,7 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claimed*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
@@ -831,6 +840,7 @@ async fn timed_out_startup_prewarm_keeps_its_span_link() -> anyhow::Result<()> {
     session
         .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             tokio::spawn(std::future::pending().instrument(prewarm)),
+            /*warmup_claimed*/ Arc::default(),
             Instant::now(),
             Duration::ZERO,
             link,
@@ -870,6 +880,7 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claimed*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
@@ -1552,12 +1563,6 @@ async fn danger_full_access_tool_attempts_do_not_enforce_managed_network() -> an
         }
     }
 
-    impl crate::tools::sandboxing::Sandboxable for ProbeToolRuntime {
-        fn sandbox_preference(&self) -> codex_sandboxing::SandboxablePreference {
-            codex_sandboxing::SandboxablePreference::Auto
-        }
-    }
-
     impl crate::tools::sandboxing::ToolRuntime<TurnEnvironment, ()> for ProbeToolRuntime {
         fn turn_environment<'a>(&self, req: &'a TurnEnvironment) -> &'a TurnEnvironment {
             req
@@ -2078,6 +2083,7 @@ async fn refresh_runtime_config_refreshes_hooks() -> anyhow::Result<()> {
                     r#async: false,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             },
@@ -2565,6 +2571,7 @@ async fn record_response_item_and_emit_turn_item_emits_hook_prompt_lifecycle() {
             &turn_context,
             turn_context.model_info(),
             response_item,
+            /*file_environment*/ None,
         )
         .await;
 
@@ -2982,13 +2989,13 @@ async fn prepares_image_failures_before_history_insertion() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,%%%".to_string(),
+                        image_url: Arc::from("data:image/png;base64,%%%"),
                     },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/image.png".to_string(),
+                        image_url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::High),
                 },
@@ -3057,13 +3064,13 @@ async fn prepares_resumed_history_before_installing_it() {
         content: vec![
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image_url: Arc::from("data:image/png;base64,%%%"),
                 },
                 detail: Some(ImageDetail::High),
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -3251,7 +3258,7 @@ async fn resumed_history_injects_initial_context_on_first_context_update_only() 
 
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let initial_context = build_initial_context(&session, &turn_context).await;
@@ -3265,7 +3272,7 @@ async fn resumed_history_injects_initial_context_on_first_context_update_only() 
     );
 
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history_after_second_seed = session.clone_history().await;
@@ -4681,10 +4688,9 @@ async fn set_rate_limits_updates_plan_type_when_present() {
 }
 
 #[test]
-fn prefers_structured_content_when_present() {
+fn structured_content_alone_remains_text() {
     let ctr = McpCallToolResult {
-        // Content present but should be ignored because structured_content is set.
-        content: vec![text_block("ignored")],
+        content: vec![],
         is_error: None,
         structured_content: Some(json!({
             "ok": true,
@@ -4854,19 +4860,25 @@ fn falls_back_to_content_when_structured_is_null() {
 }
 
 #[test]
-fn success_flag_reflects_is_error_true() {
+fn preserves_structured_error_and_explanation_on_failure() {
     let ctr = McpCallToolResult {
-        content: vec![text_block("unused")],
+        content: vec![text_block("execution_failed: file_not_found")],
         is_error: Some(true),
-        structured_content: Some(json!({ "message": "bad" })),
+        structured_content: Some(json!({"error_code": "INVALID_ARGUMENT"})),
         meta: None,
     };
 
-    let got = ctr.into_function_call_output_payload();
+    let got =
+        ctr.as_function_call_output_payload(codex_protocol::models::McpOutputMode::PreserveBoth);
     let expected = FunctionCallOutputPayload {
-        body: FunctionCallOutputBody::Text(
-            serde_json::to_string(&json!({ "message": "bad" })).unwrap(),
-        ),
+        body: FunctionCallOutputBody::ContentItems(vec![
+            FunctionCallOutputContentItem::InputText {
+                text: r#"{"error_code":"INVALID_ARGUMENT"}"#.into(),
+            },
+            FunctionCallOutputContentItem::InputText {
+                text: "execution_failed: file_not_found".into(),
+            },
+        ]),
         success: Some(false),
     };
 
@@ -4936,6 +4948,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -7353,6 +7366,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
+        shutting_down: CancellationToken::new(),
         outcome_reporting: None,
         approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
@@ -7421,7 +7435,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Session::make_turn_context(
+    let turn_context = session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -8191,7 +8205,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     let handle = tokio::spawn({
         let session = Arc::clone(&session);
-        let turn_context = Arc::clone(&turn_context);
         let step_context = Arc::clone(&step_context);
         let tracker = Arc::clone(&tracker);
         let call_id = call_id.clone();
@@ -8199,7 +8212,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
             let invocation = ToolInvocation {
                 session,
                 step_context,
-                turn: turn_context,
                 cancellation_token: CancellationToken::new(),
                 tracker,
                 call_id: call_id.into(),
@@ -8286,7 +8298,6 @@ async fn request_permissions_tool_rejects_invalid_requests(
     let invocation = ToolInvocation {
         session: Arc::new(session),
         step_context,
-        turn: turn_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
         call_id: "call-1".into(),
@@ -8901,7 +8912,7 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
         }
 
         async fn run(
-            self: Arc<Self>,
+            self,
             _session: Arc<Session>,
             _ctx: Arc<TurnContext>,
             _input: Vec<TurnInput>,
@@ -8952,11 +8963,7 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
     async {
         sess.spawn_task(
             Arc::clone(&tc),
-            vec![TurnInput::UserInput {
-                metadata: Default::default(),
-                content: vec![ResolvedUserInput::text("hello".to_string())],
-                client_id: None,
-            }],
+            Vec::new(),
             TraceCaptureTask {
                 captured_trace: Arc::clone(&captured_trace),
             },
@@ -8966,6 +8973,11 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
     .instrument(dispatch_span)
     .await;
 
+    let start = tokio::time::timeout(StdDuration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout waiting for turn start")
+        .expect("event");
+    assert!(matches!(start.msg, EventMsg::TurnStarted(_)));
     let evt = tokio::time::timeout(StdDuration::from_secs(2), rx.recv())
         .await
         .expect("timeout waiting for turn completion")
@@ -9074,6 +9086,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -9215,6 +9228,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -9710,6 +9724,7 @@ where
         is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
+        shutting_down: CancellationToken::new(),
         outcome_reporting: None,
         approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
@@ -9778,7 +9793,7 @@ where
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Arc::new(Session::make_turn_context(
+    let turn_context = Arc::new(session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -10009,6 +10024,7 @@ async fn refresh_mcp_servers_uses_latest_state_for_existing_turns() {
     let rematerialized_old = session
         .mcp_runtime_for_step(
             &turn_context,
+            &turn_context.model_info().slug,
             &[],
             /*captured_executor_discovery_v2*/ None,
             /*required_servers*/ &[],
@@ -10515,6 +10531,7 @@ async fn refresh_mcp_servers_preserves_elicitation_runtime_owner() -> anyhow::Re
     refresh_config.mcp_servers.set(HashMap::from([(
         "refreshed".to_string(),
         McpServerConfig {
+            upstream_url: None,
             startup_readiness: Default::default(),
             tool_input_schema_max_bytes: None,
             auth: Default::default(),
@@ -10860,6 +10877,7 @@ async fn step_context_keeps_its_mcp_runtime_for_tools() -> anyhow::Result<()> {
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -10946,6 +10964,7 @@ async fn refresh_mcp_servers_shuts_down_replaced_stdio_server_process() -> anyho
     let pid_file = temp_dir.path().join("mcp-server.pid");
 
     let server_config = codex_config::types::McpServerConfig {
+        upstream_url: None,
         startup_readiness: Default::default(),
         tool_input_schema_max_bytes: None,
         auth: Default::default(),
@@ -11327,14 +11346,14 @@ async fn record_context_update_items(
 ) -> Vec<ResponseItem> {
     let previous_step = StepContext::for_test(previous_context);
     session
-        .record_context_updates_and_set_reference_context_item(&previous_step)
+        .record_step_context(&previous_step, /*with_input*/ false)
         .await
         .expect("world state should build");
     let previous_len = session.clone_history().await.raw_items().len();
 
     let current_step = StepContext::for_test(Arc::new(current_context));
     session
-        .record_context_updates_and_set_reference_context_item(&current_step)
+        .record_step_context(&current_step, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history = session.clone_history().await;
@@ -11521,6 +11540,7 @@ impl codex_extension_api::ContextContributor for PromptExtensionTestContributor 
         &'a self,
         _session_store: &'a codex_extension_api::ExtensionData,
         thread_store: &'a codex_extension_api::ExtensionData,
+        _step_store: &'a codex_extension_api::ExtensionData,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Vec<codex_extension_api::PromptFragment>> + Send + 'a>,
     > {
@@ -11653,7 +11673,7 @@ async fn record_context_updates_includes_turn_context_fragments_on_steady_state_
 
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11947,7 +11967,7 @@ async fn record_context_updates_and_set_reference_context_item_injects_full_cont
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history = session.clone_history().await;
@@ -11990,7 +12010,7 @@ async fn record_context_updates_and_set_reference_context_item_reinjects_full_co
         )
         .await;
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     {
@@ -12005,7 +12025,7 @@ async fn record_context_updates_and_set_reference_context_item_reinjects_full_co
         .await;
 
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -12052,7 +12072,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_baseline
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -12111,7 +12131,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_permissi
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     session
@@ -12341,7 +12361,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_full_rei
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     session
@@ -12462,7 +12482,7 @@ impl SessionTask for CompletingTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         _session: Arc<Session>,
         _ctx: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -12517,6 +12537,7 @@ async fn attach_in_memory_thread_store(
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -12601,9 +12622,18 @@ async fn recv_terminal_event(
 }
 
 #[derive(Clone, Copy)]
-struct NeverEndingTask {
-    kind: TaskKind,
-    listen_to_cancellation_token: bool,
+pub(super) struct NeverEndingTask {
+    pub(super) kind: TaskKind,
+    pub(super) listen_to_cancellation_token: bool,
+}
+
+impl NeverEndingTask {
+    pub(super) fn regular() -> Self {
+        Self {
+            kind: TaskKind::Regular,
+            listen_to_cancellation_token: true,
+        }
+    }
 }
 
 impl SessionTask for NeverEndingTask {
@@ -12616,7 +12646,7 @@ impl SessionTask for NeverEndingTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         _session: Arc<Session>,
         _ctx: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -12645,7 +12675,7 @@ impl SessionTask for ExtensionInterruptedTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         session: Arc<Session>,
         ctx: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -12681,7 +12711,7 @@ impl SessionTask for HeldStepTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         _session: Arc<Session>,
         _turn: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -12773,6 +12803,58 @@ async fn make_remote_compaction_session(
     .await
 }
 
+#[test_case(false; "local")]
+#[test_case(true; "remote v2")]
+#[tokio::test]
+async fn foreground_compaction_uses_captured_step_model(remote: bool) -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let (session, turn, _events) = make_remote_compaction_session(&server.uri()).await;
+    session
+        .record_conversation_items(
+            &turn,
+            turn.model_info(),
+            &[user_message("before the switch")],
+        )
+        .await;
+    let selected = turn
+        .with_model("gpt-5.4".to_string(), &session.services.models_manager)
+        .await;
+    turn.next_step_settings.store(selected.initial_settings);
+    let step = session
+        .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
+        .await?;
+    // A later switch cannot retarget the compaction already admitted for this step.
+    turn.next_step_settings
+        .store(Arc::clone(&turn.initial_settings));
+    assert_eq!(step.settings.model_info.slug, "gpt-5.4");
+    assert_eq!(turn.capture_current_model_info().slug, "gpt-5.2");
+    let world_state = Arc::new(
+        session
+            .build_world_state_for_step(&step, /*new_window*/ true)
+            .await?,
+    );
+    let summary = if remote {
+        json!({
+            "type": "response.output_item.done",
+            "item": { "type": "compaction", "encrypted_content": "checkpoint" },
+        })
+    } else {
+        responses::ev_assistant_message("summary", "Captured step summary")
+    };
+    let requests = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![summary, responses::ev_completed("compact-response")]),
+    )
+    .await;
+    if remote {
+        crate::compact_remote_v2::run_remote_compact_task(session, step, world_state).await?;
+    } else {
+        crate::compact::run_compact_task(session, step, world_state).await?;
+    }
+    assert_eq!(requests.single_request().body_json()["model"], "gpt-5.4");
+    Ok(())
+}
+
 #[test_case(FirstAttempt::Succeeds; "primary succeeds")]
 #[test_case(FirstAttempt::Retries; "fallback executes")]
 #[test_case(FirstAttempt::ToolRejection; "structured rejection is terminal")]
@@ -12807,6 +12889,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
         .capture_step_context(primary_turn, &CancellationToken::new())
         .await
         .expect("capture primary step");
+    let (capture, _guard) = step_preparation_tests::capture_preparation_logs().unwrap();
     let fallback = session
         .capture_speculative_step_context(turn, &CancellationToken::new())
         .await
@@ -12913,6 +12996,45 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             .map(Arc::as_ptr),
         Some(Arc::as_ptr(expected)),
     );
+    if matches!(first_attempt, FirstAttempt::Retries) {
+        assert!(
+            fallback
+                .extension_data
+                .get::<super::PendingPreparation>()
+                .is_none()
+        );
+        // Retaining the same candidate again must not log it twice.
+        session.set_last_known_step_context(&fallback).await;
+    }
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    let summaries = logs
+        .lines()
+        .filter(|line| line.contains("step_preparation_us"))
+        .collect::<Vec<_>>();
+    match first_attempt {
+        FirstAttempt::Succeeds
+        | FirstAttempt::ToolRejection
+        | FirstAttempt::StreamRejection
+        | FirstAttempt::RetryDisabled => assert!(summaries.is_empty()),
+        FirstAttempt::Retries => {
+            assert_eq!(summaries.len(), 1);
+            assert!(summaries[0].contains("retained=true"));
+            assert!(summaries[0].contains("deferred_us="));
+            assert!(summaries[0].contains(&format!("thread_id={}", session.thread_id)));
+            assert!(summaries[0].contains(&format!("turn_id={}", fallback.turn.sub_id)));
+            let id = fallback
+                .extension_data
+                .get::<super::PreparationId>()
+                .unwrap()
+                .0;
+            let key = format!("preparation_id={id}");
+            assert!(summaries[0].contains(&key));
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("world_state.build") && line.contains(&key))
+            );
+        }
+    }
     assert_eq!(
         requests
             .requests()
@@ -13184,9 +13306,10 @@ async fn turn_aborted_flushes_terminal_event_after_delivery() {
     assert_eq!(3, calls.flush_thread);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[test_log::test]
-async fn abort_regular_task_emits_marker_before_turn_aborted() {
+#[test_case(false; "forced")]
+#[test_case(true; "cooperative")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn abort_regular_task_emits_marker_before_turn_aborted(listen_to_cancellation_token: bool) {
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
     let input = vec![TurnInput::UserInput {
         metadata: Default::default(),
@@ -13198,14 +13321,19 @@ async fn abort_regular_task_emits_marker_before_turn_aborted() {
         input,
         NeverEndingTask {
             kind: TaskKind::Regular,
-            listen_to_cancellation_token: false,
+            listen_to_cancellation_token,
         },
     )
     .await;
 
+    let started = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout waiting for turn start")
+        .expect("event");
+    assert!(matches!(started.msg, EventMsg::TurnStarted(_)));
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
 
-    // Interrupts surface the model-visible `<turn_aborted>` marker before the abort event.
+    // The model-visible marker must precede the abort event.
     let marker_evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
         .expect("timeout waiting for marker event")
@@ -13224,43 +13352,37 @@ async fn abort_regular_task_emits_marker_before_turn_aborted() {
     assert!(rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn abort_gracefully_emits_marker_before_turn_aborted() {
-    let (sess, tc, rx) = make_session_and_context_with_rx().await;
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![ResolvedUserInput::text("hello".to_string())],
-        client_id: None,
-    }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+fn gate_host_admission(session: &mut Arc<Session>) -> async_channel::Receiver<oneshot::Sender<()>> {
+    use crate::AgentExecutionGuard;
+    use crate::AgentTurnAdmission;
+    use crate::AgentTurnAdmissionRequest;
+    use futures::future::BoxFuture;
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
-
-    // Gracefully cancelled tasks surface the model-visible marker before the abort event too.
-    let marker_evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timeout waiting for marker event")
-        .expect("event");
-    assert!(matches!(marker_evt.msg, EventMsg::RawResponseItem(_)));
-
-    let evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timeout waiting for event")
-        .expect("event");
-    match evt.msg {
-        EventMsg::TurnAborted(e) => assert_eq!(TurnAbortReason::Interrupted, e.reason),
-        other => panic!("unexpected event: {other:?}"),
+    struct Host(async_channel::Sender<oneshot::Sender<()>>);
+    impl AgentTurnAdmission for Host {
+        fn admit_turn(
+            &self,
+            _: AgentTurnAdmissionRequest,
+        ) -> BoxFuture<'_, CodexResult<AgentExecutionGuard>> {
+            Box::pin(async move {
+                let (grant, wait) = oneshot::channel();
+                self.0.try_send(grant).expect("host listening");
+                wait.await.expect("host decision");
+                Ok(AgentExecutionGuard::new(()))
+            })
+        }
     }
-    // No extra events should be emitted after an abort.
-    assert!(rx.try_recv().is_err());
+    let (tx, rx) = async_channel::unbounded();
+    let host: Arc<dyn AgentTurnAdmission> = Arc::new(Host(tx));
+    let data = &session.services.thread_extension_data;
+    data.insert(crate::AgentRuntimeOwnership::Host);
+    data.insert(host);
+    let runtime = crate::agent::host::AgentRuntimeServices::from_extensions(data)
+        .expect("host admission installed");
+    Arc::get_mut(session)
+        .expect("unshared session")
+        .agent_runtime = runtime;
+    rx
 }
 
 pub(super) async fn submit_steer_only(
@@ -13316,7 +13438,10 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
     )
     .await;
 
-    while rx.try_recv().is_ok() {}
+    assert!(matches!(
+        rx.recv().await.unwrap().msg,
+        EventMsg::TurnStarted(_)
+    ));
 
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgba8(/*w*/ 8, /*h*/ 8)
@@ -13334,7 +13459,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: image_url.clone(),
+                image_url: Arc::from(image_url.as_str()),
             },
             detail: Some(ImageDetail::High),
         },
@@ -13370,7 +13495,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url.clone(),
+                    image_url: Arc::from(image_url.as_str()),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -13428,7 +13553,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             local_images,
             ..
         }) if message == "late pending input"
-            && images == Some(vec![image_url])
+            && images == Some(vec![Arc::from(image_url)])
             && text_elements == vec![text_element]
             && local_images.is_empty()
     ));
@@ -14010,13 +14135,14 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![ResolvedUserInput::text("start review".to_string())],
-        client_id: None,
-    }];
-    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new())
-        .await;
+    sess.spawn_task(
+        Arc::clone(&tc),
+        Vec::new(),
+        ReviewTask {
+            prompt: ResolvedUserInput::text("start review".into()),
+        },
+    )
+    .await;
 
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
 
@@ -14107,7 +14233,7 @@ async fn fatal_tool_error_stops_turn_and_reports_error() {
     };
 
     let call = router
-        .build_tool_call(item.clone())
+        .build_tool_call(&item)
         .expect("build tool call")
         .expect("tool call present");
     let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
@@ -14257,7 +14383,6 @@ async fn unified_exec_rejects_escalated_permissions_when_policy_not_on_request()
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::clone(&tracker),
