@@ -1,6 +1,7 @@
 //! Scope the routing token and HTTP pool to one owner and turn. Rebuild and sign every request.
 
 use super::CurrentClientSetup;
+use super::compaction::CompactionDispatch;
 use codex_api::ReqwestTransport;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
@@ -8,6 +9,7 @@ use codex_http_client::HttpClientReuseKey;
 use codex_login::AuthOwner;
 use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::create_responses_client_for_route;
+use codex_login::default_client::create_single_attempt_responses_client_for_route;
 use codex_login::default_client::default_headers;
 use codex_model_provider::ResponsesConnectionKey;
 use codex_protocol::error::Result;
@@ -19,6 +21,7 @@ pub(crate) struct ResponsesTurnState {
     pub(super) owner: Option<AuthOwner>,
     pub(super) token: Arc<OnceLock<String>>,
     pub(super) http: ResponsesTransportCache,
+    pub(super) compaction: CompactionDispatch,
 }
 
 impl ResponsesTurnState {
@@ -27,6 +30,7 @@ impl ResponsesTurnState {
             owner,
             token: Arc::new(token.map(OnceLock::from).unwrap_or_default()),
             http: ResponsesTransportCache::default(),
+            compaction: CompactionDispatch::default(),
         }
     }
 }
@@ -55,6 +59,7 @@ struct TransportKey {
     connection: ResponsesConnectionKey,
     runtime_id: Option<String>,
     redirects: ClientRedirectPolicy,
+    prevent_replay: bool,
     factory: HttpClientFactory,
 }
 
@@ -76,6 +81,7 @@ impl ResponsesTransportCache {
     pub(super) async fn for_request(
         &mut self,
         setup: &CurrentClientSetup,
+        compaction: &CompactionDispatch,
     ) -> Result<(ReqwestTransport, TransportPreparation)> {
         let settings = setup.http_client_factory.reuse_key().await;
         let key = TransportKey {
@@ -83,6 +89,7 @@ impl ResponsesTransportCache {
             connection: ResponsesConnectionKey::new(&setup.api_provider, setup.auth_revision),
             runtime_id: setup.runtime_id.clone(),
             redirects: setup.http_redirect_policy(),
+            prevent_replay: compaction.is_bound(),
             factory: setup.http_client_factory.clone(),
         };
         let mut previous = self.0.take();
@@ -114,7 +121,11 @@ impl ResponsesTransportCache {
         let settings = settings.map(Arc::new);
         let build_settings = settings.clone();
         let client = tokio::task::spawn_blocking(move || {
-            create_responses_client_for_route(&factory, &url, key.redirects, build_settings)
+            if key.prevent_replay {
+                create_single_attempt_responses_client_for_route(&factory, &url, build_settings)
+            } else {
+                create_responses_client_for_route(&factory, &url, key.redirects, build_settings)
+            }
         })
         .await?
         .map_err(std::io::Error::from)?;

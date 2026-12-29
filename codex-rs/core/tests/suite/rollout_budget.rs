@@ -59,7 +59,7 @@ enum HostAccountingBehavior {
     #[default]
     Continue,
     Exhausted,
-    ExhaustedForTurnOnce,
+    ExhaustedForTurnAt(usize),
     Fail,
 }
 
@@ -69,6 +69,15 @@ pub(super) struct HostAccounting {
     behavior: HostAccountingBehavior,
     controller_owned: bool,
     pause_report: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+}
+
+impl HostAccounting {
+    pub(super) fn exhaust_turn_on_report(number: usize) -> Self {
+        Self {
+            behavior: HostAccountingBehavior::ExhaustedForTurnAt(number),
+            ..Default::default()
+        }
+    }
 }
 
 impl AgentUsageAccounting for HostAccounting {
@@ -90,11 +99,13 @@ impl AgentUsageAccounting for HostAccounting {
             match self.behavior {
                 HostAccountingBehavior::Continue => Ok(UsageAccountingDecision::Continue),
                 HostAccountingBehavior::Exhausted => Ok(UsageAccountingDecision::Exhausted),
-                HostAccountingBehavior::ExhaustedForTurnOnce => Ok(if report_count == 1 {
-                    UsageAccountingDecision::ExhaustedForTurn
-                } else {
-                    UsageAccountingDecision::Continue
-                }),
+                HostAccountingBehavior::ExhaustedForTurnAt(number) => {
+                    Ok(if report_count == number {
+                        UsageAccountingDecision::ExhaustedForTurn
+                    } else {
+                        UsageAccountingDecision::Continue
+                    })
+                }
                 HostAccountingBehavior::Fail => {
                     Err(CodexErr::Stream("accounting unavailable".into()))
                 }
@@ -316,10 +327,7 @@ async fn host_turn_exhaustion_posts_response_state_and_allows_a_later_turn() -> 
         ],
     )
     .await;
-    let accounting = Arc::new(HostAccounting {
-        behavior: HostAccountingBehavior::ExhaustedForTurnOnce,
-        ..Default::default()
-    });
+    let accounting = Arc::new(HostAccounting::exhaust_turn_on_report(1));
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.thread_lifecycle_contributor(accounting.clone());
     let test = test_codex()
@@ -836,7 +844,7 @@ async fn restates_the_current_remainder_after_compaction() -> Result<()> {
 
 #[tokio::test]
 #[test_case(HostAccountingBehavior::Exhausted, false ; "host exhausts budget")]
-#[test_case(HostAccountingBehavior::ExhaustedForTurnOnce, false ; "host exhausts steered turn")]
+#[test_case(HostAccountingBehavior::ExhaustedForTurnAt(1), false ; "host exhausts steered turn")]
 #[test_case(HostAccountingBehavior::Fail, false ; "accounting failure never retries inference")]
 #[test_case(HostAccountingBehavior::Fail, true ; "incomplete response keeps original error")]
 async fn host_accounting_reports_raw_usage_and_preserves_error_semantics(
@@ -846,7 +854,7 @@ async fn host_accounting_reports_raw_usage_and_preserves_error_semantics(
     skip_if_no_network!(Ok(()));
     let exhausts_budget = matches!(
         behavior,
-        HostAccountingBehavior::Exhausted | HostAccountingBehavior::ExhaustedForTurnOnce
+        HostAccountingBehavior::Exhausted | HostAccountingBehavior::ExhaustedForTurnAt(_)
     );
     let server = start_mock_server().await;
     let mut response = json!({

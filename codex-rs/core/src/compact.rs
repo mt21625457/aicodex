@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::client::SamplingOptions;
+use crate::client_common::ChargePosting;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
 use crate::compact_pending_input::is_retained_pending_mail;
@@ -65,6 +66,7 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ContentItemMetadata;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout_trace::InferenceTraceContext;
@@ -78,6 +80,9 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 /// Thread-local policy that preserves inherited context without changing model or skill budgets.
 /// Insert into `StartThreadOptions::thread_extension_init` to disable automatic compaction.
 pub struct AutoCompactionDisabled;
+
+#[path = "compact_local.rs"]
+mod local;
 
 /// Metadata for a new compaction checkpoint, kept separate from its replacement history.
 ///
@@ -271,219 +276,27 @@ async fn run_compact_task_inner_impl(
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<String> {
     let turn_context = Arc::clone(&step_context.turn);
-    // A downshift can deliberately summarize with a different step than the
-    // replacement. Keep the prompt and transport on the captured compactor.
-    let model_info = &step_context.settings.model_info;
-    let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
-        codex_hooks::SamplingKind::ForegroundCompaction,
-    );
     let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
     let defer_start = sess.defer_compaction_start(&turn_context, compaction_metadata.phase());
     if !defer_start {
         sess.emit_turn_item_started(&turn_context, &compaction_item)
             .await;
     }
-    let prompt = RenderedFragment::new(
-        "user",
-        AnnotatedContent::text(
-            turn_context
-                .config
-                .compact_prompt
-                .as_deref()
-                .unwrap_or(SUMMARIZATION_PROMPT),
-            ContentItemKind("compaction.prompt".to_string()),
-            ContentItemMetadata::harness(),
-        ),
-    );
-    let mut initial_input_for_turn = ResponseItem::from(prompt);
-    append_deepseek_compaction_directive(&mut initial_input_for_turn, &model_info.slug);
 
-    let mut history = sess.clone_history().await;
-    let retained_reasoning = last_turn_reasoning_for_raw_replay(
-        history.annotated_items(),
-        &model_info.slug,
-        turn_context.provider.info().is_openai(),
-    );
-    let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
-    history.record_items(
-        &[initial_input_for_turn],
-        model_info.truncation_policy.into(),
-    );
-    let mut fallback_instructions = sess.get_prompt_base_instructions().await;
-    if let Some(text) = history
-        .raw_items()
-        .find_map(BaseInstructionsFragment::text_from_item)
-    {
-        fallback_instructions.text = text.to_owned();
-    } else if history.has_tool_declarations() {
-        // An incremental window has no recorded base item when its instructions are empty.
-        fallback_instructions.text.clear();
-    }
-
-    let mut retry_state = ResponsesStreamRetryState::default();
-    let mut audio_retries = 0;
-    let budget_audio = crate::compact_audio::applies(&turn_context, &model_info.input_modalities);
-    // Reuse one client session so turn-scoped routing and incremental state survive retries.
-    let mut client_session =
-        if sess.services.model_client.provider_info() == turn_context.provider.info() {
-            sess.services.model_client.new_session()
-        } else {
-            sess.services
-                .model_client
-                .new_session_for_provider(Arc::clone(&turn_context.provider))
-        };
-    let mut allow_deepseek_prefix_reuse = true;
-    let mut watchdog = crate::compaction_watchdog::CompactionWatchdog::new();
-    let compaction_response = 'rebuild_prompt: loop {
-        // Clone is required because of the loop
-        let mut turn_input = history
-            .clone()
-            .for_prompt_annotated(
-                &model_info.input_modalities,
-                sess.services.image_store.as_ref(),
-            )
-            .await;
-        if budget_audio {
-            crate::compact_audio::trim_request(&mut turn_input, &history.file_audio_durations);
-        }
-        let (mut turn_input, mut metadata): (Vec<_>, Vec<_>) = turn_input
-            .into_iter()
-            .map(|entry| (entry.item, entry.metadata))
-            .unzip();
-        sess.services
-            .executed_tool_calls
-            .attach_to_compaction_prompt(&mut turn_input);
-        let turn_input_len = turn_input.len();
-        let base_instructions = if turn_input
-            .iter()
-            .any(|item| BaseInstructionsFragment::text_from_item(item).is_some())
-        {
-            BaseInstructions {
-                text: String::new(),
-                provenance: None,
-            }
-        } else {
-            fallback_instructions.clone()
-        };
-        let mut prompt = Prompt {
-            input: turn_input,
-            base_instructions,
-            prompt_cache_ttl: turn_context.prompt_cache_ttl,
-            cyber_access_program: turn_context.cyber_access_program,
-            saved_program: turn_context.extension_data.get(),
-            ..Default::default()
-        };
-        let reused_deepseek_tools = allow_deepseek_prefix_reuse
-            && client_session.reuse_deepseek_compaction_prefix(&mut prompt, &model_info.slug);
-        let responses_metadata = sess
-            .compaction_responses_metadata(&step_context, compaction_metadata)
-            .await;
-        let mut prompt = Arc::new(prompt);
-        loop {
-            watchdog.begin_attempt()?;
-            let result = drain_to_completed(
-                &mut request,
-                &sess,
-                &step_context,
-                &mut client_session,
-                &responses_metadata,
-                &prompt,
-                compaction_metadata.phase(),
-                &mut watchdog,
-            )
-            .await;
-            if let Err(error) = &result {
-                watchdog.record_error(error);
-            }
-            match result {
-                Ok(CompactionAttemptOutcome::Completed(response)) => {
-                    break 'rebuild_prompt response;
-                }
-                Ok(CompactionAttemptOutcome::InvalidDeepSeekSummary(invalid)) => {
-                    // 无效摘要是本地语义校验结果，不是可重试的传输错误。
-                    // 携带工具声明时仅撤销一次前缀优化，完整历史保持不变；
-                    // 基线请求仍无摘要则立即失败，避免反复计费且不能改善结果。
-                    if reused_deepseek_tools {
-                        allow_deepseek_prefix_reuse = false;
-                        retry_state = ResponsesStreamRetryState::default();
-                        continue 'rebuild_prompt;
-                    }
-                    return Err(invalid.into_error());
-                }
-                Err(err) if err.retry_disabled() => return Err(err),
-                Err(error)
-                    if budget_audio
-                        && crate::compact_audio::retry_compaction(
-                            error.details(),
-                            &mut audio_retries,
-                            turn_context.history_sequence_at_start,
-                            &mut Arc::make_mut(&mut prompt).input,
-                            &mut metadata,
-                        ) =>
-                {
-                    client_session.discard_websocket_continuation("audio_retry");
-                    continue;
-                }
-                Err(err)
-                    if matches!(
-                        err.details(),
-                        CodexErrorDetails::Interrupted | CodexErrorDetails::TurnAborted
-                    ) =>
-                {
-                    return Err(err);
-                }
-                Err(e)
-                    if matches!(
-                        e.details(),
-                        CodexErrorDetails::SessionBudgetExceeded
-                            | CodexErrorDetails::CompactionTimeout
-                            | CodexErrorDetails::ResponseIncomplete(_)
-                    ) =>
-                {
-                    return Err(e);
-                }
-                Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
-                    // 新增的 schema 可能挤占摘要空间；先撤销优化重试同一份历史，
-                    // 确认基线也放不下后才按原策略移除历史。每次压缩最多撤销一次。
-                    if reused_deepseek_tools {
-                        allow_deepseek_prefix_reuse = false;
-                        retry_state = ResponsesStreamRetryState::default();
-                        continue 'rebuild_prompt;
-                    }
-                    if turn_input_len > 1 {
-                        // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
-                        error!(
-                            "Context window exceeded while compacting; removing oldest history item. Error: {e}"
-                        );
-                        history.remove_first_item();
-                        retry_state = ResponsesStreamRetryState::default();
-                        continue 'rebuild_prompt;
-                    }
-                    sess.set_total_tokens_full(turn_context.as_ref()).await;
-                    return Err(e);
-                }
-                Err(e) => {
-                    handle_response_stream_error_with_watchdog(
-                        &mut retry_state,
-                        e,
-                        &mut client_session,
-                        &sess,
-                        &step_context,
-                        ResponsesStreamRequest::LocalCompaction(compaction_metadata.phase()),
-                        Some(&watchdog),
-                    )
-                    .or_cancel(&step_context.turn_cancellation)
-                    .await??;
-                    // A transport retry must not restore audio the provider already rejected.
-                    // Otherwise rebuild as usual to revalidate the current provider prefix.
-                    if audio_retries == 0 {
-                        continue 'rebuild_prompt;
-                    }
-                }
-            }
-        }
-    };
-
+    // 一次压缩只产生一个可见条目和一个检查点。仅在摘要完整后安装替换窗口。
+    let local::Summary {
+        response: compaction_response,
+        history,
+        retained_reasoning,
+        input_goal_ids,
+        model_hash,
+    } = local::generate(
+        &sess,
+        &step_context,
+        &replacement_step_context,
+        compaction_metadata,
+    )
+    .await?;
     let history_snapshot = sess.clone_history().await;
     let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
         get_last_assistant_message_from_turn(compaction_response.output.iter())
@@ -561,7 +374,7 @@ async fn run_compact_task_inner_impl(
             window_number,
             window_ids,
             compaction_response_id: Some(compaction_response.response_id),
-            compaction_model_hash: model_info.comp_hash.clone(),
+            compaction_model_hash: model_hash,
             reviewer_compaction_hash: None,
         },
     )
@@ -1013,6 +826,8 @@ struct CompactionResponse {
 /// 将已完成但语义无效的 DeepSeek 摘要与网络/服务端失败分开处理。
 enum CompactionAttemptOutcome {
     Completed(CompactionResponse),
+    // 仅请求打开时的明确余额拒绝具有换模型资格，流内错误走原有终态处理。
+    BalanceRefused(Box<CodexErr>, crate::client::GatewayBinding),
     InvalidDeepSeekSummary(InvalidDeepSeekSummary),
 }
 
@@ -1042,6 +857,40 @@ fn validate_deepseek_compaction_output(
     Ok(())
 }
 
+/// 接手请求不能继续生成。只接受最后一条助手消息，避免空的最终消息回溯到进度说明。
+/// 兼容未提供 phase、status 或 end_turn 的端点。
+fn validate_compaction_output(
+    output: &[ResponseItem],
+    handoff: bool,
+    end_turn: Option<bool>,
+) -> Result<(), InvalidDeepSeekSummary> {
+    if !handoff {
+        return validate_deepseek_compaction_output(output);
+    }
+    let mut last_message = None;
+    for item in output {
+        match item {
+            ResponseItem::Reasoning { .. } => {}
+            ResponseItem::Message {
+                role,
+                phase,
+                status,
+                ..
+            } if role == "assistant" && status.as_deref().is_none_or(|s| s == "completed") => {
+                last_message =
+                    matches!(phase, None | Some(MessagePhase::FinalAnswer)).then_some(item);
+            }
+            _ => return Err(InvalidDeepSeekSummary),
+        }
+    }
+    if end_turn == Some(false)
+        || get_last_assistant_message_from_turn(last_message.into_iter()).is_none()
+    {
+        return Err(InvalidDeepSeekSummary);
+    }
+    Ok(())
+}
+
 async fn drain_to_completed(
     request: &mut crate::hook_runtime::sampling::SamplingRequest,
     sess: &Arc<Session>,
@@ -1049,40 +898,38 @@ async fn drain_to_completed(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     prompt: &Arc<Prompt>,
-    phase: CompactionPhase,
+    attempt: local::Attempt<'_>,
     watchdog: &mut crate::compaction_watchdog::CompactionWatchdog,
 ) -> CodexResult<CompactionAttemptOutcome> {
     let turn_context = step_context.turn.as_ref();
     let settings = &step_context.settings;
     let mut includes_reasoning = settings.model_info.use_responses_lite;
     let cancellation = &step_context.turn_cancellation;
-    let trace_context = InferenceTraceContext::disabled();
-    request.prepare_transport(client_session);
-    let stream_request = request
-        .open(
-            sess,
-            step_context,
-            &settings.model_info.slug,
-            cancellation,
-            client_session.open_model_response(
-                prompt,
-                &settings.model_info,
-                &step_context.session_telemetry,
-                SamplingOptions {
-                    reasoning_effort: sess
-                        .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
-                        .await,
-                    reasoning_summary: settings.reasoning_summary,
-                    service_tier: settings.service_tier.clone(),
-                },
-                responses_metadata,
-                // Rollout tracing currently models remote compaction only; local compaction streams
-                // are left untraced until the reducer has a first-class local compaction lifecycle.
-                &trace_context,
-            ),
-        )
-        .or_cancel(cancellation);
-    let mut stream = watchdog.wait("connecting", stream_request).await???;
+    let stream_request = local::open_stream(
+        request,
+        sess,
+        step_context,
+        client_session,
+        responses_metadata,
+        prompt,
+        attempt,
+    )
+    .or_cancel(cancellation);
+    let opened = watchdog.wait("connecting", stream_request).await??;
+    let rejection = client_session.take_compaction_rejection();
+    let mut stream = match (opened, rejection) {
+        (Err(error), Some(binding))
+            if matches!(attempt, local::Attempt::Previous(_))
+                && crate::compact_model_fallback::is_insufficient_balance(&error) =>
+        {
+            return Ok(CompactionAttemptOutcome::BalanceRefused(
+                Box::new(error),
+                binding,
+            ));
+        }
+        (opened, _) => opened?,
+    };
+    let phase = attempt.phase();
     let mut output = Vec::new();
     loop {
         let Some(SamplingEvent { event, hook_output }) = watchdog
@@ -1109,10 +956,18 @@ async fn drain_to_completed(
                 response_id,
                 token_usage,
                 usage_metadata,
+                end_turn,
                 ..
             }) => {
                 let is_deepseek =
                     crate::client::is_deepseek_compaction_model(&settings.model_info.slug);
+                let handoff = matches!(attempt, local::Attempt::Selected(..));
+                let validation = (is_deepseek || handoff)
+                    .then(|| validate_compaction_output(&output, handoff, end_turn));
+                // The host can settle a valid summary but stop the turn before installation.
+                let spending_only = handoff
+                    && (matches!(validation, Some(Err(_)))
+                        || matches!(hook_output.posting, ChargePosting::PostedTurnExhausted));
                 let record_completion = async {
                     sess.record_observed_response_completed(
                         turn_context,
@@ -1122,15 +977,26 @@ async fn drain_to_completed(
                         usage_metadata.as_ref(),
                     )
                     .await;
-                    sess.update_token_usage_info(
-                        turn_context,
-                        crate::client_common::SamplingUsage {
-                            provider: token_usage,
-                            charge: hook_output,
-                        },
-                        includes_reasoning,
-                    )
-                    .await
+                    let usage = crate::client_common::SamplingUsage {
+                        provider: token_usage,
+                        charge: hook_output,
+                    };
+                    if spending_only {
+                        // 未安装摘要时仅累计消费，保留下一轮缩窗判定所需的原始上下文占用。
+                        let result = sess
+                            .record_token_usage_info(
+                                turn_context,
+                                settings,
+                                usage,
+                                crate::session::TokenUsageContext::SpendingOnly,
+                            )
+                            .await;
+                        sess.send_token_count_event(turn_context).await;
+                        result
+                    } else {
+                        sess.update_token_usage_info(turn_context, usage, includes_reasoning)
+                            .await
+                    }
                 };
                 let record_output = async |output: &mut Vec<ResponseItem>| {
                     if !matches!(phase, CompactionPhase::PostTurn) {
@@ -1150,10 +1016,15 @@ async fn drain_to_completed(
                         }
                     }
                 };
-                if is_deepseek {
-                    // Charge completed attempts even if the summary must be retried.
+                if let Some(validation) = validation {
+                    // 完成用量必须结算。目标模型只有一次机会，工具调用和空摘要都不得写入历史。
                     record_completion.await?;
-                    if let Err(invalid) = validate_deepseek_compaction_output(&output) {
+                    if let Err(invalid) = validation {
+                        if handoff {
+                            return Err(CodexErr::Stream(
+                                "Compaction with the selected model returned tools or no complete assistant summary".to_string(),
+                            ));
+                        }
                         return Ok(CompactionAttemptOutcome::InvalidDeepSeekSummary(invalid));
                     }
                     record_output(&mut output).await;

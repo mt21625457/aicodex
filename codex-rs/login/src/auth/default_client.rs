@@ -289,6 +289,7 @@ pub fn create_client_for_route_with_settings(
         redirect_policy,
         settings,
         default_http_client_builder(),
+        /*allow_legacy_fallback*/ true,
     )
 }
 
@@ -306,6 +307,27 @@ pub fn create_responses_client_for_route(
         redirect_policy,
         settings,
         default_http_client_builder().probe_model_socket(),
+        /*allow_legacy_fallback*/ true,
+    )
+}
+
+/// Keep a single Responses dispatch from replaying its body below the API retry layer.
+pub fn create_single_attempt_responses_client_for_route(
+    http_client_factory: &HttpClientFactory,
+    request_url: &str,
+    settings: Option<Arc<HttpClientReuseKey>>,
+) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
+    // The legacy fallback can replace a failed build with an unrestricted default client.
+    create_client_for_route_with_settings_and_builder(
+        http_client_factory,
+        request_url,
+        ClientRouteClass::Api,
+        ClientRedirectPolicy::Reject,
+        settings,
+        default_http_client_builder()
+            .probe_model_socket()
+            .without_request_retries(),
+        /*allow_legacy_fallback*/ false,
     )
 }
 
@@ -316,9 +338,11 @@ fn create_client_for_route_with_settings_and_builder(
     redirect_policy: ClientRedirectPolicy,
     settings: Option<Arc<HttpClientReuseKey>>,
     builder: HttpClientBuilder,
+    allow_legacy_fallback: bool,
 ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
-    let legacy_fallback = redirect_policy == ClientRedirectPolicy::Default
-        || !http_client_factory.protects_sensitive_headers();
+    let legacy_fallback = allow_legacy_fallback
+        && (redirect_policy == ClientRedirectPolicy::Default
+            || !http_client_factory.protects_sensitive_headers());
     let builder = match redirect_policy {
         ClientRedirectPolicy::Default => builder,
         ClientRedirectPolicy::Reject => builder.without_redirects(),

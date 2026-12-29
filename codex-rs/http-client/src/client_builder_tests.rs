@@ -4,6 +4,66 @@ use std::io::Read;
 use std::io::Write;
 use std::path::PathBuf;
 
+/// Count complete POST bodies on the wire, including invisible retries within reqwest.
+async fn refuse_h2_streams(
+    listener: tokio::net::TcpListener,
+    attempts: &mut usize,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut stream, _) = listener.accept().await?;
+    let mut preface = [0; 24];
+    stream.read_exact(&mut preface).await?;
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    // Empty SETTINGS, followed by an acknowledgement of the client's SETTINGS.
+    stream
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0])
+        .await?;
+    loop {
+        let mut frame = [0; 9];
+        stream.read_exact(&mut frame).await?;
+        let length = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
+        let mut payload = vec![0; length as usize];
+        stream.read_exact(&mut payload).await?;
+        if frame[3] == 0 && frame[4] & 1 != 0 {
+            // DATA + END_STREAM. Reply with RST_STREAM(REFUSED_STREAM) on the same stream.
+            *attempts += 1;
+            let mut reset = [0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+            reset[5..9].copy_from_slice(&frame[5..9]);
+            stream.write_all(&reset).await?;
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_attempt_disables_http2_refused_stream_replays()
+-> Result<(), Box<dyn std::error::Error>> {
+    for single_attempt in [false, true] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/responses", listener.local_addr()?);
+        let mut builder = HttpClientBuilder::new()
+            .http2_prior_knowledge()
+            .without_redirects();
+        if single_attempt {
+            builder = builder.without_request_retries();
+        }
+        let request = builder.build_direct()?.post(url).body("synthetic").send();
+        let mut attempts = 0;
+        let response = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), request) => result?,
+            result = refuse_h2_streams(listener, &mut attempts) => panic!("HTTP/2 fixture exited: {result:?}"),
+        };
+        assert!(response.is_err());
+        if single_attempt {
+            assert_eq!(attempts, 1);
+        } else {
+            assert!(attempts > 1);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn custom_ca_fallback_preserves_builder_configuration() {
     let listener =

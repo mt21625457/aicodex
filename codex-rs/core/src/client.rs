@@ -30,7 +30,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+mod compaction;
 mod http_transport;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
@@ -39,6 +42,8 @@ mod tool_metadata;
 #[path = "client_output_token_budget.rs"]
 mod output_token_budget;
 
+use compaction::CompactionDispatch;
+pub(crate) use compaction::GatewayBinding;
 pub(crate) use http_transport::ResponsesTurnState;
 use http_transport::TransportPreparation;
 use response_delivery::ResponseDelivery;
@@ -2721,6 +2726,11 @@ impl ModelClientSession {
         let owner_changed = self.websocket_session.auth_owner != auth_owner || stale_owner;
         // HTTP fallback may already have installed the new owner's routing token.
         if self.turn_state.owner != auth_owner || stale_owner {
+            // A stale compactor cannot adopt new credentials. HTTP fallback rechecks the
+            // original binding before sending anything, even if it changed during is_closed().
+            if self.turn_state.compaction.is_bound() {
+                return Ok(None);
+            }
             self.turn_state = ResponsesTurnState::new(auth_owner.clone(), /*token*/ None);
         }
 
@@ -2848,10 +2858,13 @@ impl ResponsesHttpExecutor<'_> {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            // 账号可能在 PreModelRequest 钩子等待期间发生变化，无账号绑定也必须保持一致。
+            let single_dispatch = matches!(turn_state.compaction, CompactionDispatch::Selected(_));
+            turn_state.check_compaction_owner(client_setup.auth_owner.as_ref())?;
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
@@ -2861,6 +2874,9 @@ impl ResponsesHttpExecutor<'_> {
                 *turn_state =
                     ResponsesTurnState::new(client_setup.auth_owner.clone(), /*token*/ None);
             }
+            let binding = turn_state
+                .compaction
+                .prepare(self.client.state.provider.info(), &mut client_setup)?;
             let include_internal = self
                 .client
                 .state
@@ -2954,7 +2970,10 @@ impl ResponsesHttpExecutor<'_> {
             let kind = codex_extension_api::ModelRequestKind::Generation;
             let contributors = &self.client.request_contributors;
             crate::model_request::check_budget(contributors, &thread_id, kind).await?;
-            let (transport, preparation) = turn_state.http.for_request(&client_setup).await?;
+            let (transport, preparation) = turn_state
+                .http
+                .for_request(&client_setup, &turn_state.compaction)
+                .await?;
             // Another turn may have exhausted the budget during blocking work.
             if preparation == TransportPreparation::Blocking {
                 crate::model_request::check_budget(contributors, &thread_id, kind).await?;
@@ -2992,7 +3011,7 @@ impl ResponsesHttpExecutor<'_> {
                 with_default_stream_exclusions(client_setup.api_provider),
                 client_setup.api_auth,
             )
-            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            .with_telemetry(Some(request_telemetry.clone()), Some(sse_telemetry));
             options.tool_results = self.client.sampling_result_bodies(
                 responses_metadata,
                 result_body_destination.as_ref(),
@@ -3025,11 +3044,12 @@ impl ResponsesHttpExecutor<'_> {
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
-                    if self
-                        .client
-                        .state
-                        .provider
-                        .is_recoverable_auth_error(&unauthorized_transport) =>
+                    if !single_dispatch
+                        && self
+                            .client
+                            .state
+                            .provider
+                            .is_recoverable_auth_error(&unauthorized_transport) =>
                 {
                     let response_debug_context =
                         extract_response_debug_context(&unauthorized_transport);
@@ -3053,6 +3073,15 @@ impl ResponsesHttpExecutor<'_> {
                     continue;
                 }
                 Err(err) => {
+                    if let Some(binding) = binding
+                        && matches!(turn_state.compaction, CompactionDispatch::Previous)
+                        && !pending_retry.retry_after_unauthorized
+                        && request_telemetry
+                            .first_http_rejection
+                            .load(Ordering::Relaxed)
+                    {
+                        turn_state.compaction = CompactionDispatch::Rejected(binding);
+                    }
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
                     let err = self.client.state.provider.map_api_error(err);
@@ -3061,6 +3090,11 @@ impl ResponsesHttpExecutor<'_> {
                         response_debug_context.request_id.as_deref(),
                         /*output_items*/ &[],
                     );
+                    if turn_state.compaction.is_bound()
+                        && matches!(err.http_status_code_value(), Some(300..=399))
+                    {
+                        return Err(err.without_retry());
+                    }
                     return Err(err);
                 }
             }
@@ -3117,6 +3151,8 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            self.turn_state
+                .check_compaction_owner(client_setup.auth_owner.as_ref())?;
             let include_internal = self
                 .client
                 .state
@@ -3485,14 +3521,14 @@ impl ModelClientSession {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
-    ) -> (Arc<dyn RequestTelemetry>, Arc<dyn SseTelemetry>) {
+    ) -> (Arc<ApiTelemetry>, Arc<dyn SseTelemetry>) {
         let telemetry = Arc::new(ApiTelemetry::new(
             session_telemetry.clone(),
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
         ));
-        let request_telemetry: Arc<dyn RequestTelemetry> = telemetry.clone();
+        let request_telemetry = telemetry.clone();
         let sse_telemetry: Arc<dyn SseTelemetry> = telemetry;
         (request_telemetry, sse_telemetry)
     }
@@ -4443,6 +4479,7 @@ fn api_error_http_status(error: &ApiError) -> Option<u16> {
 }
 
 struct ApiTelemetry {
+    first_http_rejection: AtomicBool,
     session_telemetry: SessionTelemetry,
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
@@ -4457,6 +4494,7 @@ impl ApiTelemetry {
         auth_env_telemetry: AuthEnvTelemetry,
     ) -> Self {
         Self {
+            first_http_rejection: AtomicBool::new(false),
             session_telemetry,
             auth_context,
             request_route_telemetry,
@@ -4473,6 +4511,11 @@ impl RequestTelemetry for ApiTelemetry {
         error: Option<&TransportError>,
         duration: Duration,
     ) {
+        // 回调对每次真实的 HTTP 尝试同步执行，后续尝试必须清除首发标记。
+        self.first_http_rejection.store(
+            attempt == 0 && status == Some(StatusCode::PAYMENT_REQUIRED),
+            Ordering::Relaxed,
+        );
         let error_message = error.map(telemetry_transport_error_message);
         let status = status.map(|s| s.as_u16());
         let debug = error

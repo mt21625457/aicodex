@@ -41,6 +41,7 @@ pub struct HttpClientBuilder {
     disable_pool_idle_timeout: bool,
     pub(crate) default_headers: Option<HeaderMap>,
     follow_redirects: bool,
+    disable_request_retries: bool,
     pub(crate) redirect_observed: Option<Arc<AtomicBool>>,
     pub(crate) connect_timeout: Option<Duration>,
     chatgpt_cloudflare_cookie_store: bool,
@@ -163,6 +164,13 @@ impl HttpClientBuilder {
 
     pub fn without_redirects(mut self) -> Self {
         self.follow_redirects = false;
+        self
+    }
+
+    /// Disable reqwest's transparent retries on HTTP/2 protocol rejections.
+    /// Connection setup can still recover before an HTTP request is sent.
+    pub fn without_request_retries(mut self) -> Self {
+        self.disable_request_retries = true;
         self
     }
 
@@ -417,6 +425,9 @@ impl HttpClientBuilder {
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
         let mut builder = reqwest::Client::builder();
+        if self.disable_request_retries {
+            builder = builder.retry(reqwest::retry::never());
+        }
         if self
             .reuse_key
             .as_ref()
@@ -498,6 +509,7 @@ impl Default for HttpClientBuilder {
             disable_pool_idle_timeout: false,
             default_headers: None,
             follow_redirects: true,
+            disable_request_retries: false,
             redirect_observed: None,
             connect_timeout: None,
             chatgpt_cloudflare_cookie_store: false,

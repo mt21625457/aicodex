@@ -14,6 +14,12 @@ use wiremock::matchers::path;
 #[test_case::test_case("timeout")]
 #[test_case::test_case("cancel")]
 #[test_case::test_case("incomplete")]
+#[test_case::test_case("owner_changed")]
+#[test_case::test_case("owner_added")]
+#[test_case::test_case("previous_owner_changed")]
+#[test_case::test_case("previous_owner_added")]
+#[test_case::test_case("selected_timeout")]
+#[test_case::test_case("selected_cancel")]
 #[tokio::test]
 async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
@@ -29,9 +35,14 @@ async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Res
     } else {
         ResponseTemplate::new(200).set_delay(Duration::from_secs(30))
     };
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let observed = Arc::clone(&sent);
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .respond_with(response)
+        .respond_with(move |_: &wiremock::Request| {
+            observed.notify_one();
+            response.clone()
+        })
         .mount(&server)
         .await;
     let provider = ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
@@ -75,7 +86,7 @@ async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Res
         input: items,
         ..Default::default()
     });
-    let mut watchdog = if mode == "timeout" {
+    let mut watchdog = if matches!(mode, "timeout" | "selected_timeout") {
         crate::compaction_watchdog::CompactionWatchdog::almost_expired()
     } else {
         // incomplete验证服务端终态，不让200ms测试截止与本机调度竞争。
@@ -84,6 +95,22 @@ async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Res
     let mut sampling = crate::hook_runtime::sampling::SamplingRequest::new(
         codex_hooks::SamplingKind::ForegroundCompaction,
     );
+    // 模拟准备请求后切换账号，或从没有绑定账号切换到已登录账号。
+    let prior_owner = codex_login::AuthManager::from_auth_for_testing(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+    )
+    .auth_owner();
+    let owner = codex_model_provider::request_auth_owner(turn.provider.as_ref());
+    let attempt = match mode {
+        "owner_changed" => local::Attempt::Selected(Some(&prior_owner), Default::default()),
+        "owner_added" => local::Attempt::Selected(None, Default::default()),
+        "previous_owner_changed" => local::Attempt::Previous(Some(&prior_owner)),
+        "previous_owner_added" => local::Attempt::Previous(None),
+        "selected_cancel" | "selected_timeout" => {
+            local::Attempt::Selected(owner.as_ref(), Default::default())
+        }
+        _ => local::Attempt::Regular(CompactionPhase::MidTurn),
+    };
     let request = drain_to_completed(
         &mut sampling,
         &session,
@@ -91,7 +118,7 @@ async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Res
         &mut client,
         &metadata,
         &prompt,
-        CompactionPhase::MidTurn,
+        attempt,
         &mut watchdog,
     );
     // 取消通过丢弃网络future传播；晚到的响应不能再触及历史提交。
@@ -101,9 +128,30 @@ async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Res
                 .await
                 .is_err()
         );
+    } else if mode == "selected_cancel" {
+        // 等模拟服务收到接手请求再取消，避免在请求发出前误判通过。
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, async {
+                sent.notified().await;
+                cancellation.cancel();
+            })
+        })
+        .await?;
+        let error = result.err().expect("cancelled request must stop");
+        assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
     } else {
         let error = request.await.err().expect("failure must remain observable");
-        if mode == "incomplete" {
+        if mode.contains("owner_") {
+            assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
+            assert!(
+                !server
+                    .received_requests()
+                    .await
+                    .expect("requests")
+                    .iter()
+                    .any(|r| r.url.path() == "/v1/responses")
+            );
+        } else if mode == "incomplete" {
             assert!(matches!(
                 error.details(),
                 CodexErrorDetails::ResponseIncomplete(_)
@@ -120,5 +168,27 @@ async fn failed_compaction_preserves_original_history(mode: &str) -> anyhow::Res
         serde_json::to_value(before.raw_items().collect::<Vec<_>>())?,
         serde_json::to_value(after.raw_items().collect::<Vec<_>>())?
     );
+    Ok(())
+}
+
+/// 不能把图片占位符当作原始证据移交给纯文本模型。
+#[test]
+fn selected_model_must_support_message_and_tool_media() -> anyhow::Result<()> {
+    use codex_protocol::openai_models::InputModality;
+    let image = json!({"type":"input_image","image_url":"data:image/png;base64,aA=="});
+    for item in [
+        json!({"type":"message","role":"user","content":[image]}),
+        json!({"type":"function_call_output","call_id":"media","output":[image]}),
+    ] {
+        let item: ResponseItem = serde_json::from_value(item)?;
+        assert!(!local::supports_history(
+            std::iter::once(&item),
+            &[InputModality::Text]
+        ));
+        assert!(local::supports_history(
+            std::iter::once(&item),
+            &[InputModality::Text, InputModality::Image]
+        ));
+    }
     Ok(())
 }

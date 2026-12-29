@@ -2,6 +2,7 @@
 mod runtime_auth_tests;
 
 use super::AuthRequestTelemetryContext;
+use super::CompactionDispatch;
 use super::ModelClient;
 use super::NonIncrementalReason;
 use super::PendingUnauthorizedRetry;
@@ -258,7 +259,10 @@ async fn responses_follow_proxy_and_network_policy_changes_within_a_turn() {
         setup.http_client_factory = factory;
         for (route, expected) in [(None, "direct"), (Some(proxy.uri()), "proxy")] {
             cache_system_proxy_route_for_test(&request.url, route);
-            let (transport, _) = cache.for_request(&setup).await.unwrap();
+            let (transport, _) = cache
+                .for_request(&setup, &CompactionDispatch::Normal)
+                .await
+                .unwrap();
             let response = transport.execute(request.clone()).await.unwrap();
             assert_eq!(response.body.as_ref(), expected.as_bytes());
         }
@@ -268,7 +272,10 @@ async fn responses_follow_proxy_and_network_policy_changes_within_a_turn() {
     // would reject the restricted request even if the key ignored the policy.
     setup.http_client_factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault)
         .with_network_policy(policy.clone());
-    let (original, _) = cache.for_request(&setup).await.unwrap();
+    let (original, _) = cache
+        .for_request(&setup, &CompactionDispatch::Normal)
+        .await
+        .unwrap();
     original.execute(request.clone()).await.unwrap();
     cache
         .start_request()
@@ -277,7 +284,10 @@ async fn responses_follow_proxy_and_network_policy_changes_within_a_turn() {
         .unwrap();
     let restricted = policy.clone().restrict_to_endpoints(Default::default());
     setup.http_client_factory = setup.http_client_factory.with_network_policy(restricted);
-    let (restricted, _) = cache.for_request(&setup).await.unwrap();
+    let (restricted, _) = cache
+        .for_request(&setup, &CompactionDispatch::Normal)
+        .await
+        .unwrap();
     assert!(matches!(
         restricted.execute(request.clone()).await,
         Err(TransportError::Policy(NetworkPolicyDenied::Destination))
@@ -389,9 +399,15 @@ async fn workspace_routed_http_rejects_redirects_without_a_routing_header(
         let mut cache = super::http_transport::ResponsesTransportCache::default();
         let redirects = setup.redirect_policy;
         setup.redirect_policy = codex_login::default_client::ClientRedirectPolicy::Default;
-        cache.for_request(&setup).await.unwrap();
+        cache
+            .for_request(&setup, &CompactionDispatch::Normal)
+            .await
+            .unwrap();
         setup.redirect_policy = redirects;
-        let (transport, _) = cache.for_request(&setup).await.unwrap();
+        let (transport, _) = cache
+            .for_request(&setup, &CompactionDispatch::Normal)
+            .await
+            .unwrap();
         let request = setup
             .api_provider
             .build_request(http::Method::POST, "/responses")
