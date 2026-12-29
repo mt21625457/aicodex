@@ -693,13 +693,16 @@ pub(crate) async fn run_turn(
         skip_pre_sampling_admission_once = false;
         // The pre-turn check owns explicit auto-compaction thresholds. Recheck after
         // tool output, while allowing the initial request's full-window safety check.
+        // TokenBudget resets discard unsampled input. Its initial check must run only
+        // before recording the new prompt and the remaining-window reminder.
         // Guardian enforces its own complete-prompt budget and single recovery attempt.
         let should_run_pre_sampling_admission = auto_compaction_enabled
             && !skip_pre_sampling_admission
             && !post_compaction_model_follow_up_active
             && !crate::guardian::is_basic_session_source(&turn_context.session_source)
             && (next_step_context.is_none()
-                || turn_context.config.model_auto_compact_token_limit.is_none())
+                || (auto_summarization_enabled
+                    && turn_context.config.model_auto_compact_token_limit.is_none()))
             && pending_input.is_empty();
         if should_run_pre_sampling_admission
             && pre_sampling_admission_compactions < MAX_PRE_SAMPLING_ADMISSION_COMPACTIONS_PER_TURN

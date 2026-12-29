@@ -30,6 +30,7 @@
 | [CORE-022](CORE-022-desktop-wake.md) | 桌面睡眠后复用失效连接 | 本机回归通过，实际休眠和安装验收待完成 | stdio、连接池、连接退避 |
 | [CORE-023](CORE-023-legacy-dynamic-tool-history.md) | 旧格式历史恢复和分支丢失动态工具完成项 | 源码与本机 CLI 验证通过，未发布 | Rollout、App Server、动态工具 |
 | [CORE-024](CORE-024-model-switch-compaction-balance.md) | 旧模型余额不足阻断切换前压缩 | 本机聚焦通过，网关与安装待验收 | 本地压缩、Responses、会话恢复 |
+| [CORE-025](CORE-025-token-budget-unsampled-input.md) | TokenBudget 首次采样前重置窗口丢弃新输入 | 本机回归通过，网关与安装待验收 | 轮前压缩、窗口重置、剩余用量提醒 |
 
 ## 记录和关闭要求
 

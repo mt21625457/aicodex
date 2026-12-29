@@ -963,12 +963,22 @@ async fn token_budget_reminder_emits_after_crossing_compaction_threshold() -> Re
 
     test.submit_turn("cross threshold").await?;
     // The pending 1,000 tokens must not reset the window before the model sees the reminder.
-    test.submit_turn(&"x".repeat(4_000)).await?;
+    let pending = "x".repeat(4_000);
+    test.submit_turn(&pending).await?;
 
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
     let initial_context = token_budget_contexts(&requests[0]);
     assert_eq!(initial_context.len(), 1);
+    assert_eq!(
+        requests[1]
+            .message_input_texts("user")
+            .iter()
+            .filter(|text| **text == pending)
+            .count(),
+        1,
+        "the first request must sample the new input exactly once"
+    );
     let reminder = "Your context window is nearly exhausted (only 1000 tokens remaining) and will be automatically reset for you soon. Once reset, message items in current context window will be cleared in the new window, but notes and history items will be persistent across windows.";
     assert_eq!(
         requests[1]
